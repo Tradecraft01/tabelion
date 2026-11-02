@@ -1,9 +1,9 @@
 # SPEC-02 report — Key hierarchy and envelope
 
-Status: implemented on `spec-02-keys`, **awaiting review, not merged**. `cargo test` 111 passed / 0 failed / 8 ignored (6 Postgres suite cases + 2 frozen-fixture generators). `clippy -D warnings` and `fmt --check` are clean. No `unwrap`/`expect`/`panic!` outside tests.
+Status: approved and merged (`--no-ff`) with the review additions below. `cargo test` 118 passed / 0 failed / 9 ignored (6 Postgres suite cases + 3 frozen-fixture generators). `clippy -D warnings` and `fmt --check` are clean. No `unwrap`/`expect`/`panic!` outside tests.
 
 ## What shipped (`tabelion-core::keys`, vault, store)
-- **Master key.** Argon2id (libsodium; m=64 MiB, t=3, p=1, pinned by tests) or a `KeyProvider`. `SoftwareKeyProvider` is implemented; `MacKeychainProvider` is a stub that returns `Unavailable`. The sidecar `KeyFile` holds the salt, a verifier (so a wrong passphrase gives an explicit error) and master_key wrapped under the recovery code.
+- **Master key.** Random 32 bytes, wrapped by KEK = Argon2id(passphrase) (libsodium; m=64 MiB, t=3, p=1, pinned by tests; ADR-0007), or supplied by a `KeyProvider`. `SoftwareKeyProvider` is implemented; `MacKeychainProvider` is a stub that returns `Unavailable`. The sidecar `KeyFile` (v2) holds the salt, a verifier, the passphrase wrap and the recovery wrap of the same master_key. `change_passphrase` and `reset_passphrase` (via the recovery code) rewrap only the passphrase blob.
 - **Recovery code.** 12 words: the BIP39 English list (SHA-256 pinned) with its checksum, and the reference test vectors pass. `Vault::init` takes a `Setup`, which always carries a code, so a recovery code can't be skipped. A test restores master_key from the code and key file alone.
 - **Hierarchy.**
   - space_key is random per generation, wrapped per member with an X25519 sealed box.
@@ -25,7 +25,7 @@ Status: implemented on `spec-02-keys`, **awaiting review, not merged**. `cargo t
 - **Your item 2, frozen constants.** `keys::constants` is pinned by `key_derivation_v1.json`, with known answers for every info string, the kid, the Argon2id verifier and the legacy kid. A mutation test confirmed CI fails with the NEVER-BREAK §2 message.
 - **Performance.** 10k-event rebuild takes 164 ms in release and 590 ms in debug (budget 2 s).
 
-## Deviations — please review (ADR-0006, status *proposed*)
+## Deviations (ADR-0006, accepted)
 1. **Event schema v2** (NEVER-BREAK §1). (a) can't be met while content sits in the event payload, so `MemoryProposed` now carries `body: {sealed | inline}`. v1 events are upcast on replay, and both v1 and v2 fixtures are frozen.
 2. **New `KeyStore` trait** beside `Store`; the `Store` trait itself is unchanged. Store schema 1 → 2 adds a `key_records` table. `MemberAdded.wrapped_space_key` is left unused because wraps live in the KeyStore, and `pubkey` is now filled in.
 3. **Payload keys come from `space_key`, not master.** This lets family/team members read a space. The db key comes from master.
@@ -36,9 +36,20 @@ Status: implemented on `spec-02-keys`, **awaiting review, not merged**. `cargo t
    - The key file accepts only the exact pinned Argon2 parameters.
    - The recovery key-encryption key uses HKDF over 128-bit entropy, with no stretching.
 
+## Review additions (2026-11-02)
+- **ADR-0007:** random master_key under a passphrase KEK. A test changes the passphrase on a real vault and checks:
+  - all memories, search results and the signing key are readable with the new passphrase;
+  - the old passphrase is rejected;
+  - the database file is byte-identical, so nothing was re-encrypted;
+  - the setup recovery code still works.
+
+  A v1 key-file sample (`key_file_v1.json`), written by the pre-ADR-0007 code, still unlocks and upgrades to v2 on its first passphrase change, keeping its master_key. `key_file_v2.json` is frozen as well. `key_derivation_v1.json` is unchanged and still passes.
+- **Docs:**
+  - ADR-0006 is accepted.
+  - SPEC-02 and ARCHITECTURE §3 now say payload keys derive from the space key.
+  - SECURITY.md has a new "Known limitations (v0.1)" section: forget vs. disk remnants and backups, retained old key files, and legacy data.
+  - ROADMAP v0.2 gains key epochs and `share_history` (default: new members see no history).
+
 ## Open questions
-- **Erasure strength.** Deleting the wrapped object key relies on SQLite secure-delete and a WAL checkpoint. SSD wear-levelling, filesystem snapshots or backups may keep old SQLCipher-encrypted pages, and someone holding those plus master_key could recover a shredded key. A stronger design would wrap object keys under per-epoch keys that are themselves destroyed. Is this needed for v0.1?
-- **Passphrase change.** The spec defines master = Argon2id(passphrase), so changing the passphrase means re-keying everything. A random master wrapped by a passphrase key would avoid that, but needs a spec change.
-- **History for new members.** Should a new family member get retired generations, i.e. be able to read history?
-- **Legacy data.** v1 inline bodies, and the old file blocks left behind after a re-key, can't be shredded. This is development data only.
-- **Sync (v1.5)** must carry KeyStore wraps as well as events.
+- Key epochs (v0.2) close the disk-remnant gap for forget. Until then, the limitation is documented in SECURITY.md.
+- Sync (v1.5) must carry KeyStore wraps as well as events.

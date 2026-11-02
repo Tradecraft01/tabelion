@@ -28,8 +28,9 @@ pub mod signing;
 pub mod space;
 
 pub use master::{
-    recover, unlock_with_passphrase, KdfParams, KeyFile, KeyProvider, MacKeychainProvider,
-    MasterKey, Setup, SoftwareKeyProvider,
+    change_passphrase, passphrase_kek, recover, reset_passphrase, unlock_with_passphrase,
+    KdfParams, KeyFile, KeyProvider, MacKeychainProvider, MasterKey, Setup, SoftwareKeyProvider,
+    KEY_FILE_V1, KEY_FILE_V2,
 };
 pub use object::{MemoryBody, ObjectKey};
 pub use recovery::RecoveryCode;

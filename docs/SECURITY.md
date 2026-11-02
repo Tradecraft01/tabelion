@@ -17,6 +17,15 @@ T1 Over-reaching agent (reads beyond task, exfiltrates) · T2 Malicious MCP clie
 - T8: hash chain + signatures; optional anchoring of chain head (v1.5) so even the owner cannot backdate.
 - A5: metadata minimization; observability without content.
 
+## Known limitations (v0.1)
+- **Forget and disk remnants.** `forget` crypto-shreds a memory: its object key is deleted from the key store, the snapshot is rewritten, and SQLite overwrites the freed pages (`secure_delete`, WAL checkpoint).
+  - What this does not cover: SSD wear-levelling, filesystem snapshots (APFS/Time Machine, btrfs/ZFS), and backups made before the forget can still hold old database pages.
+  - Those pages are SQLCipher-encrypted. But anyone holding such a copy *and* the master key (passphrase or recovery code) could recover the wrapped object key and read the forgotten memory.
+  - In v0.1, forget is reliable against anyone who gets the current device state after the forget. It is not reliable against older copies of the disk.
+  - Mitigation planned for v0.2: key epochs (see ROADMAP).
+- **Retained key files.** Changing the passphrase rewrites the key file. A copy of the *old* key file still opens with the old passphrase, so delete old copies (backups, sync folders).
+- **Legacy data.** Memories written before schema v2 (SPEC-01 development builds) are not sealed per object and cannot be crypto-shredded.
+
 ## Out of scope (v0.1)
 Unlocked-device malware; side channels; formal verification. Documented, not mitigated.
 

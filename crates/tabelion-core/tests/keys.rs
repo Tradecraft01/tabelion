@@ -321,3 +321,73 @@ async fn only_one_personal_space_and_members_need_32_byte_keys() {
         .expect("reopen");
     assert_eq!(v.personal_space(), sp);
 }
+
+#[tokio::test]
+async fn change_passphrase_keeps_all_data_readable_and_retires_old_passphrase() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let setup = Setup::with_passphrase(b"first passphrase").expect("setup");
+    let words = setup.recovery_code.words().to_string();
+    let (sp, ids, signer_pk) = {
+        let mut v = Vault::init(file_store(dir.path(), &setup.master_key), &setup)
+            .await
+            .expect("init");
+        let sp = v.personal_space();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let id = v
+                .propose_memory(&sp, new_memory(&format!("memory {i}"), &["x"]))
+                .await
+                .expect("p");
+            v.accept_memory(&sp, id).await.expect("a");
+            ids.push(id);
+        }
+        v.rotate_space_key(&sp).await.expect("rotate");
+        v.snapshot().await.expect("snap");
+        (sp, ids, v.signer().public_key())
+    };
+    let kf_json_before = setup.key_file.to_json().expect("json");
+    drop(setup);
+
+    // Change the passphrase: only the key file changes; the database is not touched.
+    let db_before = std::fs::read(dir.path().join("vault.db")).expect("db");
+    let kf = KeyFile::from_json(&kf_json_before).expect("kf");
+    let new_kf =
+        keys::change_passphrase(b"first passphrase", b"second passphrase", &kf).expect("change");
+    assert_eq!(
+        std::fs::read(dir.path().join("vault.db")).expect("db"),
+        db_before,
+        "no data re-encrypted"
+    );
+
+    // Old passphrase no longer opens the new key file.
+    let old = SoftwareKeyProvider::new(b"first passphrase".to_vec(), new_kf.clone());
+    assert_eq!(old.master_key().err(), Some(CryptoError::WrongPassphrase));
+
+    // New passphrase opens everything: memories, search, signing key.
+    let m = SoftwareKeyProvider::new(b"second passphrase".to_vec(), new_kf.clone())
+        .master_key()
+        .expect("unlock");
+    let v = Vault::open(file_store(dir.path(), &m), &m)
+        .await
+        .expect("open");
+    let st = v.state(&sp).expect("state");
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            st.memories[id].content.as_deref(),
+            Some(format!("memory {i}").as_str())
+        );
+    }
+    assert_eq!(
+        v.search(&sp, &[l("x")], "memory", 10)
+            .await
+            .expect("q")
+            .len(),
+        5
+    );
+    assert_eq!(v.signer().public_key(), signer_pk);
+    drop(v);
+
+    // The recovery code from setup still restores the same master key from the new key file.
+    let r = keys::recover(&RecoveryCode::parse(&words).expect("code"), &new_kf).expect("recover");
+    assert_eq!(r.verifier().expect("v"), m.verifier().expect("v"));
+}

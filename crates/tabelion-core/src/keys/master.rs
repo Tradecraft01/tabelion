@@ -1,9 +1,14 @@
-//! master_key: Argon2id(passphrase) or supplied by a [`KeyProvider`]; recovery code; key file.
+//! master_key, passphrase and recovery wrapping, key file (ADR-0007).
 //!
-//! The key file is a small sidecar the caller stores *outside* the encrypted database (it is
-//! needed before the database can be opened). It holds nothing usable without the passphrase
-//! or the recovery code: Argon2id parameters + salt, a verifier, and master_key wrapped under
-//! the recovery-code key.
+//! master_key is 32 random bytes (or comes from a [`KeyProvider`]). The key file is a small
+//! sidecar the caller stores *outside* the encrypted database (it is needed before the
+//! database can be opened). It holds nothing usable without the passphrase or the recovery
+//! code: Argon2id parameters + salt, a verifier, master_key sealed under
+//! KEK = Argon2id(passphrase), and master_key sealed under the recovery-code key. Changing the
+//! passphrase rewraps only the passphrase blob; master_key, and therefore all data, is untouched.
+//!
+//! Key file v1 (SPEC-02, before ADR-0007) derived master_key directly as Argon2id(passphrase).
+//! v1 files still unlock and are upgraded to v2 by the first passphrase change.
 
 use libsodium_rs::crypto_pwhash::argon2id;
 use serde::{Deserialize, Serialize};
@@ -31,26 +36,11 @@ impl MasterKey {
         random32().map(Self)
     }
 
-    /// Argon2id(passphrase, salt) with the pinned v1 parameters.
+    /// Key-file **v1** semantics only: master_key = Argon2id(passphrase, salt). Kept so v1 key
+    /// files stay readable (frozen, NEVER-BREAK §2). New key files use a random master_key
+    /// wrapped under [`passphrase_kek`].
     pub fn from_passphrase(passphrase: &[u8], params: &KdfParams) -> Result<Self, CryptoError> {
-        params.check()?;
-        sodium_init()?;
-        let out = Zeroizing::new(
-            argon2id::pwhash(
-                KEY_LEN,
-                passphrase,
-                &params.salt,
-                params.opslimit,
-                ARGON2_MEMLIMIT,
-            )
-            .map_err(|_| CryptoError::Encrypt)?,
-        );
-        if out.len() != KEY_LEN {
-            return Err(CryptoError::Encrypt);
-        }
-        let mut k = [0u8; KEY_LEN];
-        k.copy_from_slice(&out);
-        Ok(Self(k))
+        Ok(Self(*argon2id32(passphrase, params)?))
     }
 
     /// SQLCipher key: `HKDF(master, "tabelion/v1/db")`.
@@ -74,6 +64,36 @@ impl MasterKey {
     pub(crate) fn bytes(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
+}
+
+/// Argon2id(passphrase, salt) → 32 bytes, pinned parameters only.
+fn argon2id32(
+    passphrase: &[u8],
+    params: &KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+    params.check()?;
+    sodium_init()?;
+    let out = Zeroizing::new(
+        argon2id::pwhash(
+            KEY_LEN,
+            passphrase,
+            &params.salt,
+            params.opslimit,
+            ARGON2_MEMLIMIT,
+        )
+        .map_err(|_| CryptoError::Encrypt)?,
+    );
+    if out.len() != KEY_LEN {
+        return Err(CryptoError::Encrypt);
+    }
+    let mut k = Zeroizing::new([0u8; KEY_LEN]);
+    k.copy_from_slice(&out);
+    Ok(k)
+}
+
+/// Key-encryption key for the passphrase wrap (key file v2): `Argon2id(passphrase, salt)`.
+pub fn passphrase_kek(passphrase: &[u8], params: &KdfParams) -> Result<SealingKey, CryptoError> {
+    SealingKey::new(*argon2id32(passphrase, params)?)
 }
 
 impl std::fmt::Debug for MasterKey {
@@ -128,8 +148,10 @@ impl KdfParams {
     }
 }
 
-/// Key-file format version.
+/// Key-file format v1: master_key = Argon2id(passphrase). Read-only (frozen).
 pub const KEY_FILE_V1: u8 = 1;
+/// Key-file format v2 (ADR-0007): random master_key sealed under the passphrase KEK.
+pub const KEY_FILE_V2: u8 = 2;
 
 /// Sidecar stored next to (not inside) the encrypted database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +164,9 @@ pub struct KeyFile {
     pub verifier: Kid,
     /// master_key sealed under the recovery-code key.
     pub recovery: Encrypted,
+    /// v2: master_key sealed under `Argon2id(passphrase)`. Absent in v1 and provider files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_wrap: Option<Encrypted>,
 }
 
 impl KeyFile {
@@ -153,8 +178,13 @@ impl KeyFile {
     /// Parse from JSON.
     pub fn from_json(s: &str) -> Result<Self, CryptoError> {
         let kf: Self = serde_json::from_str(s).map_err(|_| CryptoError::Decrypt)?;
-        if kf.v != KEY_FILE_V1 {
-            return Err(CryptoError::UnknownVersion(kf.v));
+        let consistent = match kf.v {
+            KEY_FILE_V1 => kf.passphrase_wrap.is_none(),
+            KEY_FILE_V2 => kf.kdf.is_some() == kf.passphrase_wrap.is_some(),
+            other => return Err(CryptoError::UnknownVersion(other)),
+        };
+        if !consistent {
+            return Err(CryptoError::Decrypt);
         }
         Ok(kf)
     }
@@ -173,26 +203,32 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Passphrase-based setup: random salt, Argon2id, recovery code.
+    /// Passphrase-based setup: random master_key wrapped under Argon2id(passphrase), plus a
+    /// recovery code wrapping the same master_key.
     pub fn with_passphrase(passphrase: &[u8]) -> Result<Self, CryptoError> {
-        let params = KdfParams::generate()?;
-        let master_key = MasterKey::from_passphrase(passphrase, &params)?;
-        Self::build(master_key, Some(params))
+        let master_key = MasterKey::generate()?;
+        let (kdf, wrap) = wrap_for_passphrase(&master_key, passphrase)?;
+        Self::build(master_key, Some(kdf), Some(wrap))
     }
 
     /// Setup around a master key from a [`KeyProvider`] (keychain, Secure Enclave, tests).
     pub fn with_master_key(master_key: MasterKey) -> Result<Self, CryptoError> {
-        Self::build(master_key, None)
+        Self::build(master_key, None, None)
     }
 
-    fn build(master_key: MasterKey, kdf: Option<KdfParams>) -> Result<Self, CryptoError> {
+    fn build(
+        master_key: MasterKey,
+        kdf: Option<KdfParams>,
+        passphrase_wrap: Option<Encrypted>,
+    ) -> Result<Self, CryptoError> {
         let recovery_code = RecoveryCode::generate()?;
         let recovery = Encrypted::seal(&recovery_code.kek()?, master_key.bytes(), AD_RECOVERY)?;
         let key_file = KeyFile {
-            v: KEY_FILE_V1,
+            v: KEY_FILE_V2,
             kdf,
             verifier: master_key.verifier()?,
             recovery,
+            passphrase_wrap,
         };
         Ok(Self {
             master_key,
@@ -200,6 +236,25 @@ impl Setup {
             recovery_code,
         })
     }
+}
+
+/// Fresh salt; seal master_key under Argon2id(passphrase).
+fn wrap_for_passphrase(
+    master: &MasterKey,
+    passphrase: &[u8],
+) -> Result<(KdfParams, Encrypted), CryptoError> {
+    let kdf = KdfParams::generate()?;
+    let wrap = Encrypted::seal(
+        &passphrase_kek(passphrase, &kdf)?,
+        master.bytes(),
+        AD_PASSPHRASE_WRAP,
+    )?;
+    Ok((kdf, wrap))
+}
+
+fn master_from(pt: &[u8], err: CryptoError) -> Result<MasterKey, CryptoError> {
+    let k: [u8; KEY_LEN] = pt.try_into().map_err(|_| err)?;
+    Ok(MasterKey(k))
 }
 
 fn verify(master: &MasterKey, key_file: &KeyFile, err: CryptoError) -> Result<(), CryptoError> {
@@ -216,17 +271,12 @@ pub fn recover(code: &RecoveryCode, key_file: &KeyFile) -> Result<MasterKey, Cry
         .recovery
         .open(&code.kek()?, AD_RECOVERY)
         .map_err(|_| CryptoError::InvalidRecoveryCode)?;
-    if pt.len() != KEY_LEN {
-        return Err(CryptoError::InvalidRecoveryCode);
-    }
-    let mut k = [0u8; KEY_LEN];
-    k.copy_from_slice(&pt);
-    let master = MasterKey(k);
+    let master = master_from(&pt, CryptoError::InvalidRecoveryCode)?;
     verify(&master, key_file, CryptoError::InvalidRecoveryCode)?;
     Ok(master)
 }
 
-/// Derive master_key from a passphrase using the key file's parameters.
+/// Unlock master_key with a passphrase (key file v2: unwrap; v1: derive).
 pub fn unlock_with_passphrase(
     passphrase: &[u8],
     key_file: &KeyFile,
@@ -235,9 +285,59 @@ pub fn unlock_with_passphrase(
         .kdf
         .as_ref()
         .ok_or(CryptoError::Unavailable("passphrase unlock"))?;
-    let master = MasterKey::from_passphrase(passphrase, params)?;
+    let master = match (key_file.v, &key_file.passphrase_wrap) {
+        (KEY_FILE_V2, Some(wrap)) => {
+            let pt = wrap
+                .open(&passphrase_kek(passphrase, params)?, AD_PASSPHRASE_WRAP)
+                .map_err(|_| CryptoError::WrongPassphrase)?;
+            master_from(&pt, CryptoError::WrongPassphrase)?
+        }
+        (KEY_FILE_V1, None) => MasterKey::from_passphrase(passphrase, params)?,
+        _ => return Err(CryptoError::Decrypt),
+    };
     verify(&master, key_file, CryptoError::WrongPassphrase)?;
     Ok(master)
+}
+
+/// Replace the passphrase. Only the passphrase blob (salt + wrap) changes: master_key, the
+/// recovery wrap, the verifier and all data stay as they are. Returns the new (v2) key file,
+/// which the caller must persist in place of the old one; the old passphrase no longer opens
+/// the returned file. (A retained copy of the *old* file still opens with the old passphrase.)
+pub fn change_passphrase(
+    old_passphrase: &[u8],
+    new_passphrase: &[u8],
+    key_file: &KeyFile,
+) -> Result<KeyFile, CryptoError> {
+    let master = unlock_with_passphrase(old_passphrase, key_file)?;
+    rewrap_passphrase(&master, new_passphrase, key_file)
+}
+
+/// Set a new passphrase using the recovery code (forgotten passphrase).
+pub fn reset_passphrase(
+    code: &RecoveryCode,
+    new_passphrase: &[u8],
+    key_file: &KeyFile,
+) -> Result<KeyFile, CryptoError> {
+    if key_file.kdf.is_none() {
+        return Err(CryptoError::Unavailable("passphrase unlock"));
+    }
+    let master = recover(code, key_file)?;
+    rewrap_passphrase(&master, new_passphrase, key_file)
+}
+
+fn rewrap_passphrase(
+    master: &MasterKey,
+    new_passphrase: &[u8],
+    key_file: &KeyFile,
+) -> Result<KeyFile, CryptoError> {
+    let (kdf, wrap) = wrap_for_passphrase(master, new_passphrase)?;
+    Ok(KeyFile {
+        v: KEY_FILE_V2,
+        kdf: Some(kdf),
+        verifier: key_file.verifier,
+        recovery: key_file.recovery.clone(),
+        passphrase_wrap: Some(wrap),
+    })
 }
 
 /// Source of master_key. Platform keystores (keychain, Secure Enclave) implement this.
@@ -327,6 +427,71 @@ mod tests {
             recover(&other, &kf).err(),
             Some(CryptoError::InvalidRecoveryCode)
         );
+    }
+
+    #[test]
+    fn master_key_is_random_not_derived_from_passphrase() {
+        let setup = Setup::with_passphrase(b"pass").expect("setup");
+        assert_eq!(setup.key_file.v, KEY_FILE_V2);
+        let derived =
+            MasterKey::from_passphrase(b"pass", setup.key_file.kdf.as_ref().expect("kdf"))
+                .expect("argon");
+        assert_ne!(derived.bytes(), setup.master_key.bytes());
+    }
+
+    #[test]
+    fn change_passphrase_rewraps_only_the_passphrase_blob() {
+        let setup = Setup::with_passphrase(b"old pass").expect("setup");
+        let kf2 = change_passphrase(b"old pass", b"new pass", &setup.key_file).expect("change");
+        assert_eq!(
+            unlock_with_passphrase(b"new pass", &kf2)
+                .expect("new")
+                .bytes(),
+            setup.master_key.bytes()
+        );
+        assert_eq!(
+            unlock_with_passphrase(b"old pass", &kf2).err(),
+            Some(CryptoError::WrongPassphrase)
+        );
+        assert_eq!(
+            kf2.recovery, setup.key_file.recovery,
+            "recovery blob untouched"
+        );
+        assert_eq!(kf2.verifier, setup.key_file.verifier);
+        assert_ne!(kf2.kdf, setup.key_file.kdf, "fresh salt");
+        assert_eq!(
+            change_passphrase(b"wrong", b"x", &setup.key_file).err(),
+            Some(CryptoError::WrongPassphrase)
+        );
+        // The recovery code still restores the same master_key, and can reset the passphrase.
+        assert_eq!(
+            recover(&setup.recovery_code, &kf2)
+                .expect("recover")
+                .bytes(),
+            setup.master_key.bytes()
+        );
+        let kf3 = reset_passphrase(&setup.recovery_code, b"third", &kf2).expect("reset");
+        assert_eq!(
+            unlock_with_passphrase(b"third", &kf3)
+                .expect("unlock")
+                .bytes(),
+            setup.master_key.bytes()
+        );
+        assert_eq!(
+            unlock_with_passphrase(b"new pass", &kf3).err(),
+            Some(CryptoError::WrongPassphrase)
+        );
+    }
+
+    #[test]
+    fn inconsistent_key_files_are_refused() {
+        let setup = Setup::with_passphrase(b"p").expect("setup");
+        let mut kf = setup.key_file.clone();
+        kf.passphrase_wrap = None;
+        assert!(KeyFile::from_json(&serde_json::to_string(&kf).expect("ser")).is_err());
+        let mut kf = setup.key_file.clone();
+        kf.v = KEY_FILE_V1;
+        assert!(KeyFile::from_json(&serde_json::to_string(&kf).expect("ser")).is_err());
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub const BIP39_WORDLIST_SHA256: &str =
 
 /// Associated data for the recovery wrap of master_key.
 pub const AD_RECOVERY: &[u8] = b"tabelion.recovery.v1";
+/// Associated data for master_key sealed under the passphrase KEK (key file v2, ADR-0007).
+pub const AD_PASSPHRASE_WRAP: &[u8] = b"tabelion.passphrase-wrap.v2";
 /// Associated data for the sealed X25519 identity seed.
 pub const AD_DEVICE_X25519: &[u8] = b"tabelion.device.x25519.v1";
 /// Associated data for the sealed Ed25519 signing seed.

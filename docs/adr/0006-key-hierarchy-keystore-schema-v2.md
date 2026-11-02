@@ -1,5 +1,5 @@
 # ADR 0006 — Key hierarchy implementation: KeyStore, sealed memory bodies (schema v2), HKDF tree
-Date: 2026-11-02 · Status: proposed (pending SPEC-02 review) · Touches: NEVER-BREAK §1 (event schema), §2 (keys), §6 (store)
+Date: 2026-11-02 · Status: accepted · Touches: NEVER-BREAK §1 (event schema), §2 (keys), §6 (store)
 
 ## Context
 SPEC-02 requires `forget` to crypto-shred each memory's object key. It also requires the db and payload keys to come from the hierarchy via HKDF, while the SPEC-01 fixture stays readable. Three constraints follow:
