@@ -23,7 +23,9 @@ use crate::model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, Sp
 /// - v1 (SPEC-01): `MemoryProposed` carries `content` and `labels` inline.
 /// - v2 (SPEC-02, ADR-0006): they move into `body`, sealed under the memory's object key so
 ///   `forget` can crypto-shred them. v1 events are upcast by [`upcast_v1_to_v2`] on replay.
-pub const CURRENT_SCHEMA_VERSION: u16 = 2;
+/// - v3 (SPEC-04 review, ADR-0010): adds the kind `ForgetProposed`. No existing payload
+///   changes; [`upcast_v2_to_v3`] is the identity.
+pub const CURRENT_SCHEMA_VERSION: u16 = 3;
 
 /// One immutable entry in a space's log. `seq` is monotonic per space, starting at 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,11 +63,13 @@ pub enum EventKind {
     GrantRevoked,
     /// A policy value was set.
     PolicySet,
+    /// An agent asked to forget a memory; pending owner review (v3).
+    ForgetProposed,
 }
 
 impl EventKind {
-    /// All v1 kinds.
-    pub const ALL: [EventKind; 9] = [
+    /// All kinds.
+    pub const ALL: [EventKind; 10] = [
         EventKind::SpaceCreated,
         EventKind::MemberAdded,
         EventKind::MemberRevoked,
@@ -75,6 +79,7 @@ impl EventKind {
         EventKind::GrantIssued,
         EventKind::GrantRevoked,
         EventKind::PolicySet,
+        EventKind::ForgetProposed,
     ];
 
     /// Stable storage name.
@@ -89,6 +94,7 @@ impl EventKind {
             EventKind::GrantIssued => "GrantIssued",
             EventKind::GrantRevoked => "GrantRevoked",
             EventKind::PolicySet => "PolicySet",
+            EventKind::ForgetProposed => "ForgetProposed",
         }
     }
 
@@ -171,6 +177,16 @@ pub struct MemoryForgotten {
     pub memory_id: MemoryId,
 }
 
+/// Payload of `ForgetProposed` (v3): an agent asked to forget a memory it did not create under
+/// its current grant. The owner approves by forgetting it (`MemoryForgotten`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetProposed {
+    /// Memory to forget.
+    pub memory_id: MemoryId,
+    /// Requesting agent.
+    pub proposed_by: AgentId,
+}
+
 /// Payload of `GrantIssued`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantIssued {
@@ -227,6 +243,8 @@ pub enum EventPayload {
     GrantRevoked(GrantRevoked),
     /// See [`PolicySet`].
     PolicySet(PolicySet),
+    /// See [`ForgetProposed`].
+    ForgetProposed(ForgetProposed),
 }
 
 impl EventPayload {
@@ -242,6 +260,7 @@ impl EventPayload {
             EventPayload::GrantIssued(_) => EventKind::GrantIssued,
             EventPayload::GrantRevoked(_) => EventKind::GrantRevoked,
             EventPayload::PolicySet(_) => EventKind::PolicySet,
+            EventPayload::ForgetProposed(_) => EventKind::ForgetProposed,
         }
     }
 
@@ -256,6 +275,7 @@ impl EventPayload {
             EventPayload::GrantIssued(p) => serde_json::to_vec(p),
             EventPayload::GrantRevoked(p) => serde_json::to_vec(p),
             EventPayload::PolicySet(p) => serde_json::to_vec(p),
+            EventPayload::ForgetProposed(p) => serde_json::to_vec(p),
         }
     }
 
@@ -274,6 +294,7 @@ impl EventPayload {
             EventKind::GrantIssued => EventPayload::GrantIssued(d(v)?),
             EventKind::GrantRevoked => EventPayload::GrantRevoked(d(v)?),
             EventKind::PolicySet => EventPayload::PolicySet(d(v)?),
+            EventKind::ForgetProposed => EventPayload::ForgetProposed(d(v)?),
         })
     }
 }
@@ -366,9 +387,11 @@ impl Default for Migrations {
 }
 
 impl Migrations {
-    /// The chain used by this build: v1 → v2.
+    /// The chain used by this build: v1 → v2 → v3.
     pub fn current() -> Self {
-        Self::new(CURRENT_SCHEMA_VERSION).with_step(1, upcast_v1_to_v2)
+        Self::new(CURRENT_SCHEMA_VERSION)
+            .with_step(1, upcast_v1_to_v2)
+            .with_step(2, upcast_v2_to_v3)
     }
 
     /// Build a chain targeting `target`. Used by future schema bumps and fixture tests.
@@ -420,6 +443,11 @@ impl Migrations {
         }
         Ok(v)
     }
+}
+
+/// v2 → v3: identity. v3 only adds the kind `ForgetProposed`; no v2 payload changes.
+pub fn upcast_v2_to_v3(_kind: EventKind, v: serde_json::Value) -> Result<serde_json::Value> {
+    Ok(v)
 }
 
 /// v1 → v2: move `content` and `labels` of `MemoryProposed` into `body.inline`.
@@ -498,14 +526,16 @@ mod tests {
         // AD mismatch fires first; check upcast directly too.
         assert!(e.open(&s, &key(), &Migrations::current()).is_err());
         let err = Migrations::current()
-            .upcast(EventKind::PolicySet, 3, serde_json::Value::Null)
+            .upcast(
+                EventKind::PolicySet,
+                CURRENT_SCHEMA_VERSION + 1,
+                serde_json::Value::Null,
+            )
             .expect_err("must fail");
         assert!(matches!(
             err,
-            CoreError::UnsupportedSchemaVersion {
-                found: 3,
-                supported: 2
-            }
+            CoreError::UnsupportedSchemaVersion { found, supported }
+                if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
         ));
     }
 

@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
-use super::{KeyStore, Snapshot, Store, StoreError};
+use super::{KeyStore, KvOp, Snapshot, Store, StoreError};
 use crate::envelope::Encrypted;
 use crate::event::{Event, EventKind};
 use crate::ids::{MemoryId, SpaceId};
@@ -118,6 +118,16 @@ fn fts_query(text: &str) -> Option<String> {
 /// tokio runtime the call runs inline on the current thread.
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+}
+
+/// A clone is another handle to the *same* connection (calls are serialised by its mutex), so
+/// a component such as the door's ledger writer can share the vault's database.
+impl Clone for SqliteStore {
+    fn clone(&self) -> Self {
+        Self {
+            conn: Arc::clone(&self.conn),
+        }
+    }
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -852,6 +862,34 @@ impl KeyStore for SqliteStore {
         .await
     }
 
+    async fn kv_batch(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
+        self.run(move |c| {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(be)?;
+            {
+                let mut put = tx
+                    .prepare_cached(
+                        "INSERT INTO key_records (ns, k, v) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(ns, k) DO UPDATE SET v = excluded.v",
+                    )
+                    .map_err(be)?;
+                let mut del = tx
+                    .prepare_cached("DELETE FROM key_records WHERE ns = ?1 AND k = ?2")
+                    .map_err(be)?;
+                for op in &ops {
+                    match op {
+                        KvOp::Put { ns, key, value } => put.execute(params![ns, key, value]),
+                        KvOp::Delete { ns, key } => del.execute(params![ns, key]),
+                    }
+                    .map_err(be)?;
+                }
+            }
+            tx.commit().map_err(be)
+        })
+        .await
+    }
+
     async fn purge(&mut self) -> Result<(), StoreError> {
         // secure_delete is on, so freed cells are zeroed; checkpoint so no older page image
         // survives in the WAL.
@@ -937,6 +975,53 @@ mod tests {
         let mut s = SqliteStore::open(&p, &k).expect("upgrade");
         s.kv_put("n", "k", b"v").await.expect("put");
         assert_eq!(s.kv_get("n", "k").await.expect("get"), Some(b"v".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn kv_batch_is_atomic() {
+        let mut s = SqliteStore::open_in_memory(&DbKey::from_bytes([1; 32])).expect("open");
+        s.kv_put("a", "old", b"0").await.expect("put");
+        let put = |k: &str, v: &[u8]| KvOp::Put {
+            ns: "a".into(),
+            key: k.into(),
+            value: v.to_vec(),
+        };
+        s.kv_batch(vec![
+            put("x", b"1"),
+            put("y", b"2"),
+            KvOp::Delete {
+                ns: "a".into(),
+                key: "old".into(),
+            },
+            KvOp::Delete {
+                ns: "a".into(),
+                key: "absent".into(),
+            },
+        ])
+        .await
+        .expect("batch");
+        assert_eq!(s.kv_list("a", "").await.expect("list").len(), 2);
+
+        // A failing op aborts the whole batch.
+        s.conn
+            .lock()
+            .expect("lock")
+            .execute_batch(
+                "CREATE TEMP TRIGGER boom BEFORE INSERT ON key_records WHEN NEW.k = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .expect("trigger");
+        assert!(s
+            .kv_batch(vec![put("z", b"3"), put("x", b"9"), put("boom", b"!")])
+            .await
+            .is_err());
+        assert_eq!(s.kv_get("a", "z").await.expect("get"), None);
+        assert_eq!(s.kv_get("a", "x").await.expect("get"), Some(b"1".to_vec()));
+
+        // Clones share the connection.
+        let mut c = s.clone();
+        c.kv_put("a", "via-clone", b"c").await.expect("put");
+        assert!(s.kv_get("a", "via-clone").await.expect("get").is_some());
     }
 
     #[tokio::test]

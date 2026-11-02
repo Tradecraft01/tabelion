@@ -10,6 +10,32 @@ Works with every model. Owned by none of them.
 
 Pre-alpha. v0.1 target: January 2027. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## Connect a client (v0.1, local)
+
+```sh
+cargo install --path crates/tabelion-cli        # installs `tabelion`
+tabelion init                                   # passphrase on stdin; key goes to the macOS Keychain; recovery code shown once
+tabelion remember "Prefers green tea" --labels food
+tabelion agent add claude-desktop               # prints a key (once) and the config below
+tabelion grant claude-desktop --labels food --read --ttl 86400
+```
+
+Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`) and Cursor (`~/.cursor/mcp.json`) take the same entry:
+
+```json
+{
+  "mcpServers": {
+    "tabelion": {
+      "command": "/Users/you/.cargo/bin/tabelion",
+      "args": ["door", "--agent", "claude-desktop"],
+      "env": { "TABELION_AGENT_KEY": "<agent key printed by tabelion agent add>" }
+    }
+  }
+}
+```
+
+The door unlocks with the master key from the macOS Keychain (service `tabelion`); your passphrase never goes in a client config. The agent key only identifies that client: it unlocks nothing, its reach is whatever you grant, and removing the agent revokes it. Use one agent name per client (`tabelion agent add cursor`); without a valid key a client can only call `request_grant`. Every call is in the signed ledger: `tabelion ledger export > ledger.jsonl`, then `tabelion-verify --pubkey <hex> ledger.jsonl`. Linux/CI: set `TABELION_PASSPHRASE` in the door's environment instead (documented fallback; it prints a warning).
+
 ## Principles
 
 1. **Local-first.** Your data lives on your device. Sync is optional, zero-knowledge, EU-hosted.

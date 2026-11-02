@@ -105,6 +105,18 @@ pub struct Memory {
     pub accepted_at: Option<i64>,
     /// When forgotten.
     pub forgotten_at: Option<i64>,
+    /// Pending agent request to forget this memory (owner review), if any.
+    #[serde(default)]
+    pub forget_proposed: Option<ForgetProposal>,
+}
+
+/// A pending agent request to forget a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetProposal {
+    /// Requesting agent.
+    pub by: AgentId,
+    /// When (unix ms).
+    pub at: i64,
 }
 
 /// Grant lifecycle.
@@ -360,6 +372,16 @@ impl SpaceState {
                 )
             }
             P::PolicySet(p) => require(is_valid_name(&p.name), E::Invalid("policy name")),
+            P::ForgetProposed(p) => {
+                let m = self
+                    .memories
+                    .get(&p.memory_id)
+                    .ok_or(E::Unknown("memory"))?;
+                require(
+                    m.status != MemoryStatus::Forgotten && m.forget_proposed.is_none(),
+                    E::InvalidTransition("memory"),
+                )
+            }
         }
     }
 
@@ -448,6 +470,7 @@ impl SpaceState {
                         proposed_at: ts,
                         accepted_at: None,
                         forgotten_at: None,
+                        forget_proposed: None,
                     },
                 );
             }
@@ -506,6 +529,14 @@ impl SpaceState {
             EventPayload::PolicySet(p) => {
                 if let Some(s) = self.space.as_mut() {
                     s.policies.insert(p.name.clone(), p.value.clone());
+                }
+            }
+            EventPayload::ForgetProposed(p) => {
+                if let Some(m) = self.memories.get_mut(&p.memory_id) {
+                    m.forget_proposed = Some(ForgetProposal {
+                        by: p.proposed_by,
+                        at: ts,
+                    });
                 }
             }
         }

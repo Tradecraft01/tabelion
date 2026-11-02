@@ -1,3 +1,27 @@
-//! tabelion-door — see docs/ARCHITECTURE.md and docs/NEVER-BREAK.md
+//! tabelion-door — the door: a local MCP server (`tabelion.v1`) with grants, scopes, limits,
+//! redaction and default deny; every call is recorded in the signed ledger.
+//! See docs/ARCHITECTURE.md §4–5, docs/NEVER-BREAK.md §3 and §5, docs/specs/SPEC-04-door.md.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
+#![warn(missing_docs)]
+
+pub mod clock;
+pub mod config;
+pub mod door;
+pub mod error;
+pub mod ledger;
+pub mod mcp;
+pub mod pack;
+pub mod policy;
+pub mod redact;
+pub mod schema;
+
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use config::{AgentEntry, DoorConfig, Identity};
+pub use door::{
+    Approver, Decision, DeferToOwner, Door, DoorOptions, GrantRequest, JsonObject, ToolResponse,
+};
+pub use error::DoorError;
+pub use ledger::{load_chain, DoorLedger, LedgerHead, NS_LEDGER};
+pub use mcp::{serve_stdio, to_mcp_result, DoorServer};
+pub use policy::DenyReason;

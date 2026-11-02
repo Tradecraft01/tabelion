@@ -816,6 +816,24 @@ impl<S: Store + KeyStore> Vault<S> {
         Ok(seq)
     }
 
+    /// Record an agent's request to forget a memory, pending owner review. The owner approves
+    /// with [`Vault::forget_memory`]. Fails if the memory is forgotten or already pending.
+    pub async fn propose_forget(
+        &mut self,
+        space: &SpaceId,
+        memory_id: MemoryId,
+        by: AgentId,
+    ) -> Result<u64> {
+        self.commit(
+            space,
+            EventPayload::ForgetProposed(ForgetProposed {
+                memory_id,
+                proposed_by: by,
+            }),
+        )
+        .await
+    }
+
     /// Issue a grant.
     pub async fn issue_grant(&mut self, space: &SpaceId, g: NewGrant) -> Result<GrantId> {
         let id = GrantId::new();

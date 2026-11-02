@@ -19,6 +19,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::CryptoError;
 
 pub mod constants;
+pub mod keychain;
 pub mod layout;
 pub mod legacy_v0;
 pub mod master;
@@ -27,10 +28,11 @@ pub mod recovery;
 pub mod signing;
 pub mod space;
 
+pub use keychain::{MacKeychainProvider, SecretBackend, SystemKeychain, KEYCHAIN_SERVICE};
 pub use master::{
     change_passphrase, passphrase_kek, recover, reset_passphrase, unlock_with_passphrase,
-    KdfParams, KeyFile, KeyProvider, MacKeychainProvider, MasterKey, Setup, SoftwareKeyProvider,
-    KEY_FILE_V1, KEY_FILE_V2,
+    KdfParams, KeyFile, KeyProvider, MasterKey, Setup, SoftwareKeyProvider, KEY_FILE_V1,
+    KEY_FILE_V2,
 };
 pub use object::{MemoryBody, ObjectKey};
 pub use recovery::RecoveryCode;

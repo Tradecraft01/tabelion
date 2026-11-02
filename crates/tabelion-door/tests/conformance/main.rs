@@ -1,0 +1,164 @@
+//! Door conformance suite — see README.md in this directory for the behaviours (C1–C9).
+
+#[path = "../common/mod.rs"]
+mod common;
+
+use common::*;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::ServiceExt;
+use serde_json::{json, Value};
+use tabelion_core::SqliteStore;
+use tabelion_door::*;
+
+async fn connect(f: &Fixture, who: Identity) -> RunningService<RoleClient, ()> {
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let server = DoorServer::<SqliteStore>::new(f.door.clone(), who);
+    tokio::spawn(async move {
+        if let Ok(s) = server.serve(server_io).await {
+            let _ = s.waiting().await;
+        }
+    });
+    ().serve(client_io).await.expect("client connects")
+}
+
+async fn tool(c: &RunningService<RoleClient, ()>, name: &'static str, a: Value) -> CallToolResult {
+    let mut p = CallToolRequestParams::new(name);
+    if let Value::Object(m) = a {
+        p = p.with_arguments(m);
+    }
+    c.call_tool(p)
+        .await
+        .expect("a tool result, never a protocol error")
+}
+
+fn structured(r: &CallToolResult) -> Value {
+    let s = r.structured_content.clone().expect("structured content");
+    let text = r.content[0].as_text().expect("text block").text.clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).expect("json text"),
+        s,
+        "text mirrors structured"
+    );
+    s
+}
+
+#[tokio::test]
+async fn c1_c2_initialize_and_tools_list() {
+    let f = fixture().await;
+    let c = connect(&f, f.alice.clone()).await;
+    let info = c.peer_info().expect("server info");
+    assert_eq!(
+        info.server_info.as_ref().map(|i| i.name.as_str()),
+        Some("tabelion.v1")
+    );
+    assert!(info.capabilities.tools.is_some());
+    assert!(info
+        .instructions
+        .as_deref()
+        .is_some_and(|i| i.contains("default-deny")));
+
+    let listed = c.list_all_tools().await.expect("tools/list");
+    let contract: Value = serde_json::from_str(tabelion_door::schema::TOOLS_V1_JSON).expect("json");
+    let want = contract["tools"].as_array().expect("tools");
+    assert_eq!(listed.len(), want.len());
+    for (t, w) in listed.iter().zip(want) {
+        assert_eq!(t.name, w["name"].as_str().expect("name"));
+        assert_eq!(Value::Object((*t.input_schema).clone()), w["inputSchema"]);
+    }
+    c.cancel().await.expect("close");
+}
+
+#[tokio::test]
+async fn c3_c4_unidentified_client() {
+    let f = fixture().await;
+    let c = connect(&f, Identity::Unknown).await;
+    for (name, a) in [
+        ("search_context", json!({"query": "tea"})),
+        ("get_context_pack", json!({"task": "x"})),
+        ("log_action", json!({"description": "x"})),
+    ] {
+        let r = tool(&c, name, a).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(
+            structured(&r),
+            json!({"error": "access_denied", "reason": "unknown_agent"})
+        );
+    }
+    let r = tool(
+        &c,
+        "request_grant",
+        json!({"labels": ["food"], "ops": {"read": true}, "ttl": 600}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(false));
+    assert_eq!(structured(&r)["status"], "pending");
+    c.cancel().await.expect("close");
+}
+
+#[tokio::test]
+async fn c5_c6_grants_scope_results() {
+    let f = fixture().await;
+    let bob = connect(&f, f.bob.clone()).await;
+    let r = tool(&bob, "search_context", json!({"query": "tea"})).await;
+    assert_eq!(
+        structured(&r),
+        json!({"error": "access_denied", "reason": "no_grant"})
+    );
+
+    let alice = connect(&f, f.alice.clone()).await;
+    let r = tool(&alice, "search_context", json!({"query": ""})).await;
+    assert_eq!(r.is_error, Some(false));
+    let s = structured(&r);
+    let results = s["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2);
+    for m in results {
+        for k in [
+            "memory_id",
+            "content",
+            "labels",
+            "memory_type",
+            "confidence",
+            "provenance",
+            "accepted_at",
+        ] {
+            assert!(m.get(k).is_some(), "missing {k}");
+        }
+        assert!(m["labels"]
+            .as_array()
+            .expect("labels")
+            .iter()
+            .all(|l| l == "food" || l == "contact"));
+    }
+    bob.cancel().await.expect("close");
+    alice.cancel().await.expect("close");
+}
+
+#[tokio::test]
+async fn c7_c8_c9_invalid_calls_and_ledger() {
+    let f = fixture().await;
+    let c = connect(&f, f.alice.clone()).await;
+    let before = chain(&f).await.len();
+    for a in [
+        json!({}),
+        json!({"query": "x", "bogus": true}),
+        json!({"query": "x", "limit": 500}),
+    ] {
+        let r = tool(&c, "search_context", a).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(
+            structured(&r),
+            json!({"error": "invalid_request", "reason": "invalid_arguments"})
+        );
+    }
+    let r = tool(&c, "no_such_tool", json!({})).await;
+    assert_eq!(
+        structured(&r),
+        json!({"error": "invalid_request", "reason": "unknown_tool"})
+    );
+    tool(&c, "search_context", json!({"query": "tea"})).await;
+    let after = chain(&f).await;
+    assert_eq!(after.len(), before + 5, "one entry per call");
+    assert!(tabelion_ledger::verify(after.entries(), &[f.door.ledger().public_key()]).ok);
+    c.cancel().await.expect("close");
+}

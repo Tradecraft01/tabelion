@@ -1,1 +1,140 @@
-{ "namespace": "tabelion.v1", "tools": [], "note": "source of truth for door tool schemas — filled in SPEC-04" }
+{
+  "namespace": "tabelion.v1",
+  "note": "Source of truth for door tool schemas (NEVER-BREAK §5, ADR-0009). Additive changes only; a breaking change is a new namespace served alongside this one. Versioning: the version lives in the MCP server name (serverInfo.name = \"tabelion.v1\"); tool names are plain (no namespace prefix). A breaking change is served as a new server name (e.g. tabelion.v2) alongside this one; tools are never renamed.",
+  "tools": [
+    {
+      "name": "search_context",
+      "title": "Search context",
+      "description": "Search the memories you have been granted. Returns only memories whose labels are all inside one of your read grants, optionally narrowed to memories carrying every requested label. Text may be redacted.",
+      "op": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "maxLength": 512, "description": "Free text. Empty matches everything in scope." },
+          "labels": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_:./-]{0,63}$" },
+            "maxItems": 16,
+            "description": "Only memories carrying all of these labels. Labels outside your grants are ignored; if none remain the call is denied."
+          },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_context_pack",
+      "title": "Get context pack",
+      "description": "A precomputed briefing of everything you have been granted to read, truncated to max_tokens. The pack does not depend on the task text; the task is recorded (hashed) in the ledger.",
+      "op": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": { "type": "string", "maxLength": 1024 },
+          "max_tokens": { "type": "integer", "minimum": 64, "maximum": 32000, "default": 2000 }
+        },
+        "required": ["task"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "remember",
+      "title": "Remember",
+      "description": "Propose a memory. It enters the owner's review queue unless the space's review policy auto-accepts. Labels must all be inside one of your write grants.",
+      "op": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "content": { "type": "string", "minLength": 1, "maxLength": 8192 },
+          "labels": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_:./-]{0,63}$" },
+            "maxItems": 16
+          },
+          "memory_type": { "type": "string", "enum": ["fact", "preference", "event", "decision", "document_ref"], "default": "fact" },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+          "provenance": {
+            "type": "object",
+            "properties": {
+              "derivation": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_:./-]{0,63}$", "description": "How you derived it, e.g. verbatim, summary, inferred." }
+            },
+            "required": ["derivation"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["content", "provenance"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "forget",
+      "title": "Forget",
+      "description": "Forget a memory inside one of your write grants. A memory you created under a grant you still hold is forgotten at once (tombstone plus crypto-shredding); any other is proposed to the owner for review (status forget_proposed).",
+      "op": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "memory_id": { "type": "string", "format": "uuid" }
+        },
+        "required": ["memory_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "log_action",
+      "title": "Log action",
+      "description": "Declare an action you performed. Recorded in the signed ledger (the text is hashed, not stored). Referenced memories must be inside one of your act grants.",
+      "op": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "description": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "object_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "maxItems": 64 },
+          "external_ref": { "type": "string", "maxLength": 512 }
+        },
+        "required": ["description"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "request_grant",
+      "title": "Request grant",
+      "description": "Ask the owner for access. Callable by any agent, including unidentified ones. The owner approves or denies on their device; until then the request is pending.",
+      "op": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "labels": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_:./-]{0,63}$" },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "ops": {
+            "type": "object",
+            "properties": {
+              "read": { "type": "boolean", "default": false },
+              "write": { "type": "boolean", "default": false },
+              "act": { "type": "boolean", "default": false }
+            },
+            "additionalProperties": false
+          },
+          "ttl": { "type": "integer", "minimum": 60, "maximum": 2592000, "description": "Seconds (max 30 days)." },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "rate_per_min": { "type": "integer", "minimum": 1 },
+              "count": { "type": "integer", "minimum": 1 },
+              "budget": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": false
+          },
+          "reason": { "type": "string", "maxLength": 512 }
+        },
+        "required": ["labels", "ops", "ttl"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
