@@ -10,3 +10,10 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
+libsodium-rs = "0.3"
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
