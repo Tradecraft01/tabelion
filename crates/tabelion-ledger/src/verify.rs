@@ -4,6 +4,7 @@
 use libsodium_rs::crypto_hash::sha256;
 
 use crate::entry::{decode_chain, ActorKind, Hash, Id, LedgerEntry, Op, PublicKey};
+use crate::keys::KeySet;
 use crate::signer::{device_id, verify_sig};
 
 /// Verification result.
@@ -21,6 +22,8 @@ pub struct Report {
     pub space: Option<Id>,
     /// Hash of the last entry, when `ok`.
     pub head: Option<Hash>,
+    /// Keys allowed to sign the next entry after key rotations, when `ok`.
+    pub active_keys: Vec<PublicKey>,
 }
 
 impl Report {
@@ -32,6 +35,7 @@ impl Report {
             reason: Some(reason.into()),
             space,
             head: None,
+            active_keys: Vec::new(),
         }
     }
 }
@@ -61,12 +65,14 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync)
     })
 }
 
-/// Verify a whole chain against the allowed signer keys.
+/// Verify a whole chain against the trusted signer keys.
 ///
 /// Checks: genesis shape (seq 0, op Genesis, zero prev_hash, one object id = space,
 /// actor/content_hash bound to the signing key); every later entry has `seq == position`,
-/// is not a genesis, and `prev_hash == hash(previous)`; every signature verifies under one of
-/// `pubkeys` (genesis: under the key it names).
+/// is not a genesis, and `prev_hash == hash(previous)`; every signature verifies under a key
+/// active at that seq (genesis: under the key it names). The active set starts as `pubkeys`;
+/// each `KeyRotated` entry, which must be signed by an active key, replaces that key with the
+/// new one from the next seq onward (see [`crate::keys`]).
 pub fn verify(entries: &[LedgerEntry], pubkeys: &[PublicKey]) -> Report {
     let n = entries.len() as u64;
     let Some(g) = entries.first() else {
@@ -121,15 +127,38 @@ pub fn verify(entries: &[LedgerEntry], pubkeys: &[PublicKey]) -> Report {
         return Report::bad(n, 0, "genesis not signed by a supplied key", space);
     }
 
-    // Parallel signature pass over the structurally valid prefix.
-    let idx: Vec<usize> = (1..limit).collect();
+    // Key rotations are rare and change the key set: walk them sequentially. `epochs[k]` is
+    // the key set in force from entry index `starts[k]`.
+    let mut keys = KeySet::new(pubkeys);
+    let mut starts = vec![1usize];
+    let mut epochs = vec![keys.clone()];
+    let mut rotation_failure: Option<(usize, &str)> = None;
+    for i in 1..limit {
+        if entries[i].op == Op::KeyRotated {
+            if let Err(reason) = keys.apply_rotation(&entries[i], &hashes[i]) {
+                rotation_failure = Some((i, reason));
+                break;
+            }
+            starts.push(i + 1);
+            epochs.push(keys.clone());
+        }
+    }
+    let sig_limit = rotation_failure.map_or(limit, |(i, _)| i);
+
+    // Parallel signature pass over the structurally valid prefix (rotations already checked).
+    let idx: Vec<usize> = (1..sig_limit).collect();
     let sig_ok = par_map(&idx, |&i| {
-        pubkeys
-            .iter()
-            .any(|pk| verify_sig(pk, &hashes[i], &entries[i].sig))
+        if entries[i].op == Op::KeyRotated {
+            return true;
+        }
+        let epoch = starts.partition_point(|&s| s <= i) - 1;
+        epochs[epoch].verifies(&hashes[i], &entries[i].sig)
     });
     if let Some(pos) = sig_ok.iter().position(|ok| !ok) {
         return Report::bad(n, idx[pos] as u64, "bad signature", space);
+    }
+    if let Some((i, reason)) = rotation_failure {
+        return Report::bad(n, i as u64, reason, space);
     }
     if let Some((seq, reason)) = structural {
         return Report::bad(n, seq, reason, space);
@@ -141,6 +170,7 @@ pub fn verify(entries: &[LedgerEntry], pubkeys: &[PublicKey]) -> Report {
         reason: None,
         space,
         head: hashes.last().copied(),
+        active_keys: keys.active().to_vec(),
     }
 }
 

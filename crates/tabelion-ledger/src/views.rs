@@ -47,7 +47,7 @@ pub fn by_label(
 ) -> BTreeMap<String, Vec<&LedgerEntry>> {
     let mut m: BTreeMap<String, Vec<&LedgerEntry>> = BTreeMap::new();
     for e in entries {
-        let mut labels: Vec<String> = e.object_ids.iter().flat_map(&labels_of).collect();
+        let mut labels: Vec<String> = e.objects().iter().flat_map(&labels_of).collect();
         labels.sort();
         labels.dedup();
         for l in labels {

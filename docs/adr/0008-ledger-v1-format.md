@@ -1,5 +1,5 @@
 # ADR 0008 — Ledger v1 format
-Date: 2026-11-02 · Status: proposed (pending SPEC-03 review) · Touches: NEVER-BREAK §3
+Date: 2026-11-02 · Status: accepted (2026-11-02; §8 added at review) · Touches: NEVER-BREAK §3
 
 Context: NEVER-BREAK §3 fixes the entry fields `{seq, ts, actor, op, object_ids, content_hash, prev_hash, sig}`, deterministic CBOR or canonical JSON, SHA-256 and Ed25519. It leaves the concrete encoding, the hash input, the genesis entry and the code tables open. Those details are frozen from v1, so they are recorded here.
 
@@ -17,10 +17,19 @@ Decision:
    - CSV is export only.
 6. **Independence.** The verifier (`tabelion-verify`) depends only on `tabelion-ledger` and libsodium. The core implements the ledger's `Signer` trait for its device key; the ledger never depends on the core.
 7. **Freeze.** `tests/fixtures/ledger_v1.{tlc,jsonl}`, the pubkey and the head hash are pinned, and were cross-checked with hashlib and OpenSSL Ed25519. Any change fails CI with a pointer to NEVER-BREAK §3.
+8. **Signing-key rotation (op 15 `KeyRotated`, added at review).** Fields, within the frozen entry:
+   - `actor = Device(device_id(previous key))`;
+   - `object_ids = [device_id(new key)]`;
+   - `content_hash = the new Ed25519 public key` (raw 32 bytes: the entry's payload is the key itself);
+   - signed by the previous key.
+
+   The verifier starts with the supplied (trusted) keys as the active set. A rotation must be signed by an active key; from the next seq onward that key is **retired** (never valid again in this chain, even if supplied) and the new key is active. Other active keys are unaffected. A rotation not signed by an active key, malformed, or back to a retired key fails at its own seq. `Chain::rotate_key` appends one; batches can't contain rotations. The addition is pinned by `ledger_v1_key_rotated.{tlc,jsonl}`, whose first 16 entries are byte-identical to `ledger_v1.*` (cross-checked with hashlib and OpenSSL).
+9. **Clock-adjusted marker (added at review).** The reserved object id `CLOCK_ADJUSTED_ID = b"tabelion:clk-adj"`, when it is the last element of `object_ids`, means the writer raised `ts` to keep timestamps non-decreasing (`clock_adjusted = true`). No real object id can collide: ids are RFC 9562 UUIDs, and byte 8 of this value (`0x3a`) does not carry the RFC 9562 variant bits. Old verifiers see an ordinary id.
 
 Consequences:
-- Truncating the tail of a chain is not detectable from the chain alone. Callers compare against a known head, and chain-head anchoring (v1.5) closes this.
-- Timestamps are not required to increase.
+- Truncating the tail of a chain is not detectable from the chain alone. The door persists the head `{seq, hash}` in the KeyStore with each append and refuses to open a chain that doesn't reach it (ARCHITECTURE §5). Chain-head anchoring (v1.5) closes the remaining gap: an attacker who can rewrite both.
+- The format does not require timestamps to increase; the door clamps them and marks clamped entries (ARCHITECTURE §5).
+- A verifier built before op 15 decodes rotations as `Other(15)` and only verifies post-rotation entries if it is given the new key as well.
 - The ledger stores ids only. Labels are resolved by the caller at query time.
 
 Migration path: none; this is the first ledger format. A future format is a new version beside v1, never an edit.

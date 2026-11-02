@@ -1,7 +1,9 @@
 //! FROZEN FORMAT guard — NEVER-BREAK §3.
 //!
 //! `tests/fixtures/ledger_v1.tlc` (canonical CBOR) and `ledger_v1.jsonl` were produced once
-//! from the deterministic chain below. If this test fails, the ledger serialization, hashing
+//! from the deterministic chain below. `ledger_v1_key_rotated.{tlc,jsonl}` were added later
+//! for op `KeyRotated` (code 15): they extend that chain byte-for-byte (the original files are a
+//! strict prefix) with a rotation and entries signed by the new key. If this test fails, the ledger serialization, hashing
 //! or signing changed: existing ledgers and published verifiers would disagree. Do NOT update
 //! the fixtures to make it pass; add a new format version alongside via an ADR.
 
@@ -16,6 +18,9 @@ version via an ADR; never edit tests/fixtures/ledger_v1.* to make this pass.";
 /// Pinned independently of the fixture files, so editing both together still fails.
 const PUBKEY_HEX: &str = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
 const HEAD_HEX: &str = "70b126f60b53a62850a175b8eb438a4bd56e7faf39a3c7c8e63e964c608a2f5e";
+/// Key-rotation addition (ADR-0008 §8).
+const ROTATED_PUBKEY_HEX: &str = "22fc297792f0b6ffc0bfcfdb7edb0c0aa14e025a365ec0e342e86e3829cb74b6";
+const ROTATED_HEAD_HEX: &str = "c39d52cdc96624efa5a0fb45c96658e3f5b5308a4174055126b7652c98825c7a";
 
 fn path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -61,6 +66,32 @@ fn fixture_chain() -> (Chain, Ed25519Signer) {
     (c, s)
 }
 
+/// The v1 fixture chain + `KeyRotated` (seq 16, signed by the genesis key) + 3 entries by the
+/// new key.
+fn rotated_fixture_chain() -> (Chain, Ed25519Signer) {
+    let (mut c, s) = fixture_chain();
+    let n = Ed25519Signer::from_seed([0x43; 32]).expect("new signer");
+    c.rotate_key(&s, n.public_key(), 1_793_577_700_000)
+        .expect("rotate");
+    for i in 0..3u8 {
+        c.record(
+            &n,
+            Draft {
+                ts: 1_793_577_701_000 + i as i64,
+                actor: ActorId {
+                    kind: ActorKind::Agent,
+                    id: [0xe0 | i; 16],
+                },
+                op: Op::from_code(1 + i as u64),
+                object_ids: vec![[0xd0 | i; 16]],
+                content_hash: [0xb0 | i; 32],
+            },
+        )
+        .expect("record");
+    }
+    (c, n)
+}
+
 #[test]
 fn binary_and_jsonl_formats_match_frozen_fixtures() {
     let (c, s) = fixture_chain();
@@ -85,6 +116,50 @@ fn frozen_fixtures_verify() {
     assert_eq!(
         decode_chain(&tlc).expect("decode"),
         from_jsonl(std::str::from_utf8(&jsonl).expect("utf8")).expect("parse")
+    );
+}
+
+#[test]
+fn key_rotation_fixture_extends_v1_and_matches() {
+    let (c, n) = rotated_fixture_chain();
+    let tlc = std::fs::read(path("ledger_v1_key_rotated.tlc")).expect("fixture present");
+    let jsonl =
+        std::fs::read_to_string(path("ledger_v1_key_rotated.jsonl")).expect("fixture present");
+    let v1_tlc = std::fs::read(path("ledger_v1.tlc")).expect("fixture present");
+    let v1_jsonl = std::fs::read_to_string(path("ledger_v1.jsonl")).expect("fixture present");
+    assert!(tlc.starts_with(&v1_tlc), "{GUARD}");
+    assert!(jsonl.starts_with(&v1_jsonl), "{GUARD}");
+    assert_eq!(encode_chain(c.entries()), tlc, "{GUARD}");
+    assert_eq!(to_jsonl(c.entries()), jsonl, "{GUARD}");
+    assert_eq!(Op::KeyRotated.code(), 15, "{GUARD}");
+    assert_eq!(hex::encode(&n.public_key()), ROTATED_PUBKEY_HEX, "{GUARD}");
+    assert_eq!(hex::encode(&c.head()), ROTATED_HEAD_HEX, "{GUARD}");
+
+    let pk = [hex::decode_array::<32>(PUBKEY_HEX).expect("pk")];
+    let r = verify_bytes(&tlc, &pk);
+    assert!(r.ok, "{GUARD} {r:?}");
+    assert_eq!(r.entries, 20);
+    assert_eq!(
+        r.active_keys,
+        vec![hex::decode_array::<32>(ROTATED_PUBKEY_HEX).expect("pk")]
+    );
+    assert!(verify_jsonl(&jsonl, &pk).ok, "{GUARD}");
+}
+
+#[test]
+#[ignore = "generator: run once to create the frozen key-rotation fixtures; never to update them"]
+fn generate_key_rotation_fixtures() {
+    assert!(
+        !path("ledger_v1_key_rotated.tlc").exists(),
+        "fixture is frozen; refusing to overwrite"
+    );
+    let (c, n) = rotated_fixture_chain();
+    std::fs::write(path("ledger_v1_key_rotated.tlc"), encode_chain(c.entries())).expect("write");
+    std::fs::write(path("ledger_v1_key_rotated.jsonl"), to_jsonl(c.entries())).expect("write");
+    println!(
+        "ROTATED_PUBKEY_HEX={}\nROTATED_HEAD_HEX={}",
+        hex::encode(&n.public_key()),
+        hex::encode(&c.head())
     );
 }
 

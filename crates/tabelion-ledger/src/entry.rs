@@ -15,7 +15,7 @@
 //!
 //! `hash(entry) = SHA-256(canonical CBOR of keys 0..=6)`; `sig = Ed25519(hash)`;
 //! `entry[n].prev_hash = hash(entry[n-1])`. Codes are append-only: never renumber.
-//! `tests/fixtures/ledger_v1.cbor` pins this format; CI fails on any change.
+//! `tests/fixtures/ledger_v1*.{tlc,jsonl}` pin this format; CI fails on any change.
 
 use libsodium_rs::crypto_hash::sha256;
 
@@ -29,6 +29,11 @@ pub type Hash = [u8; 32];
 pub type Sig = [u8; 64];
 /// Ed25519 public key.
 pub type PublicKey = [u8; 32];
+
+/// Reserved object id marking `clock_adjusted = true` when it is the last element of
+/// `object_ids`: the writer raised `ts` so timestamps never decrease (ADR-0008 §9). Frozen.
+/// Not an RFC 9562 UUID (byte 8 lacks the variant bits), so no real id collides with it.
+pub const CLOCK_ADJUSTED_ID: Id = *b"tabelion:clk-adj";
 
 /// Kind of actor. Unknown codes are preserved (`Other`) so old verifiers accept new chains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -149,6 +154,9 @@ ops! {
     PolicySet = 13, "policy_set";
     /// Door: a call was denied (default deny).
     AccessDenied = 14, "access_denied";
+    /// The device signing key was rotated: `content_hash` carries the new public key,
+    /// signed by the previous key (ADR-0008 §8, [`crate::keys`]).
+    KeyRotated = 15, "key_rotated";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.
@@ -182,6 +190,20 @@ const K_PREV: u64 = 6;
 const K_SIG: u64 = 7;
 
 impl LedgerEntry {
+    /// True iff the writer clamped `ts` upward (last object id is [`CLOCK_ADJUSTED_ID`]).
+    pub fn clock_adjusted(&self) -> bool {
+        self.object_ids.last() == Some(&CLOCK_ADJUSTED_ID)
+    }
+
+    /// Object ids without the clock-adjusted marker.
+    pub fn objects(&self) -> &[Id] {
+        if self.clock_adjusted() {
+            &self.object_ids[..self.object_ids.len() - 1]
+        } else {
+            &self.object_ids
+        }
+    }
+
     #[cfg(test)]
     fn fields(&self) -> Vec<(Value, Value)> {
         vec![
@@ -442,6 +464,23 @@ mod tests {
             LedgerEntry::from_cbor(&mut Decoder::new(&enc)).expect("decode"),
             e
         );
+    }
+
+    #[test]
+    fn clock_adjusted_marker() {
+        let mut e = sample();
+        assert!(!e.clock_adjusted());
+        assert_eq!(e.objects(), &e.object_ids[..]);
+        e.object_ids.push(CLOCK_ADJUSTED_ID);
+        assert!(e.clock_adjusted());
+        assert_eq!(e.objects(), &[[0x01; 16], [0x02; 16]]);
+        assert_eq!(
+            CLOCK_ADJUSTED_ID[8] & 0xc0,
+            0x00,
+            "not the RFC 9562 variant"
+        );
+        e.object_ids = vec![CLOCK_ADJUSTED_ID, [3; 16]];
+        assert!(!e.clock_adjusted(), "only as the last element");
     }
 
     #[test]

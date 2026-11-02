@@ -1,6 +1,6 @@
 # SPEC-03 report — Ledger: hash chain, signatures, verifier
 
-Status: implemented on `spec-03-ledger`, **awaiting review, not merged**. Workspace `cargo test` 154 passed / 0 failed / 10 ignored. The ledger crate has 35 tests and 1 ignored fixture generator, and core gained 1 test (device-key signing). `clippy -D warnings` and `fmt --check` are clean. No `unwrap`/`expect`/`panic!` outside tests.
+Status: approved and merged (`--no-ff`) with the review additions below. Workspace `cargo test` 163 passed / 0 failed / 11 ignored. The ledger crate has 44 tests and 2 ignored fixture generators, and core gained 1 test (device-key signing). `clippy -D warnings` and `fmt --check` are clean. No `unwrap`/`expect`/`panic!` outside tests.
 
 ## What shipped (`crates/tabelion-ledger`)
 - **`LedgerEntry`** has exactly the NEVER-BREAK §3 fields. Ops are append-only codes 0–14 (door tools, vault mutations, `AccessDenied`). Unknown op and actor codes decode as `Other(n)`, so they still verify.
@@ -19,13 +19,20 @@ Status: implemented on `spec-03-ledger`, **awaiting review, not merged**. Worksp
 - **Flip one byte anywhere → exact seq.** This is tested exhaustively, every byte with masks `0x01` and `0xff`, over a 12-entry `.tlc` chain. It is also tested over every byte of a JSONL export, and at 23 spread positions in the 100k chain.
 - **Serialization fixture.** `tests/fixtures/ledger_v1.{tlc,jsonl}` plus the pinned public key and head hash. I cross-checked them independently: a separate Python CBOR walker and hashlib produce the same head, and OpenSSL verifies all 16 Ed25519 signatures. Changing a field key makes CI fail with the NEVER-BREAK §3 message (mutation-tested).
 
-## Deviations and decisions (ADR-0008, *proposed*)
+## Deviations and decisions (ADR-0008, accepted)
 1. **Concrete v1 format** (NEVER-BREAK §3 left it open): integer map keys, signature outside the hash, the genesis definition, and the code tables.
 2. **Parallel batch signing and verification.** Done sequentially, Ed25519 (8 µs to sign, 18 µs to verify) would take about 2.7 s for 100k, against the 1 s budget. Single `record` calls remain sequential.
 3. **Persistence is not in this crate.** The door (SPEC-04) stores entries within its own transaction boundary (write after respond). `Chain` is the in-memory validator.
 4. **`verify` accepts any of the supplied keys** for non-genesis entries (multi-device later). The genesis entry must be signed by the key it names.
 
+## Review additions (2026-11-02)
+- **Op 15 `KeyRotated { new_pubkey }`** (ADR-0008 §8). The new key rides in `content_hash`; `actor` and `object_ids` name the old and new device ids; the entry is signed by the previous key. The verifier tracks the active key set per seq: from the next seq the old key is retired for good (even if the caller supplies it), the new one is active. `Chain::rotate_key`, `Chain::active_keys`, `Report::active_keys`. Tests (`tests/key_rotation.rs`):
+  - rotate + append + verify passes with only the genesis key (two rotations, `.tlc`, JSONL, reload-and-continue, CLI);
+  - a rotation signed by a wrong key fails at that seq (stranger key, retired key), and `append` refuses it;
+  - a retired key signing after its rotation fails at that entry; swapping the new key or a malformed rotation fails at the rotation; every flipped byte is still located exactly; the parallel path is covered.
+- **Fixture addition.** `ledger_v1_key_rotated.{tlc,jsonl}` = the v1 fixture chain, byte-identical as a prefix (asserted), plus a rotation and 3 entries by the new key; new pubkey and head pinned. Cross-checked independently: Python CBOR walk + hashlib reproduce the head, OpenSSL verifies all 20 signatures and rejects entry 17 under the retired key. The original `ledger_v1.*` files are unchanged.
+- **Budget test isolated.** Run alongside the 100k byte-flip test in one binary, the 1 s budget test failed in release (1.4 s, CPU contention; reproduced on the pre-review commit too). It now lives alone in `tests/perf_budget.rs`: 732 ms in a full `cargo test --release`.
+- **Door obligations** documented in ARCHITECTURE §5 and SPEC-04: (a) chain head `{seq, hash}` persisted in the KeyStore in the same transaction as each append, verified on open (`Truncated` otherwise); (b) `ts` clamped to `>=` previous with `clock_adjusted = true`. For (b) the ledger crate gains the frozen marker `CLOCK_ADJUSTED_ID` (ADR-0008 §9; last element of `object_ids`, since the entry has no spare field), `LedgerEntry::clock_adjusted()`/`objects()`, and a `clock_adjusted` CSV column.
+
 ## Open questions
-- **Truncation.** A chain with its tail removed still verifies. A test documents this. Callers must compare the head hash with a known value, and chain-head anchoring (v1.5) closes the gap. Should the door record the head hash somewhere outside the ledger in v0.1?
-- **Timestamps** are not required to increase (clock skew). Should the door clamp new timestamps to at least the previous one?
-- **Key rotation of the device signing key** isn't modelled yet. Should a `SigningKeyRotated` op carry the new key in the chain?
+- Verifiers built before op 15 see rotations as `Other(15)` and need the new key supplied too. Nothing has shipped, so this only matters for third-party verifiers written against the v1 docs.

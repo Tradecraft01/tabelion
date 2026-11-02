@@ -3,7 +3,8 @@
 use libsodium_rs::crypto_hash::sha256;
 
 use crate::entry::{ActorId, ActorKind, Hash, Id, LedgerEntry, Op, PublicKey};
-use crate::signer::{device_id, verify_sig, Signer};
+use crate::keys::{rotation_fields, KeySet};
+use crate::signer::{device_id, Signer};
 use crate::verify::{par_map, verify};
 use crate::LedgerError;
 
@@ -50,7 +51,7 @@ pub struct Chain {
     space: Id,
     entries: Vec<LedgerEntry>,
     head: Hash,
-    signers: Vec<PublicKey>,
+    keys: KeySet,
 }
 
 impl Chain {
@@ -61,11 +62,12 @@ impl Chain {
             space,
             head: g.hash(),
             entries: vec![g],
-            signers: vec![signer.public_key()],
+            keys: KeySet::new(&[signer.public_key()]),
         })
     }
 
-    /// Load existing entries after a full verification against `pubkeys`.
+    /// Load existing entries after a full verification against `pubkeys` (trusted keys; key
+    /// rotations recorded in the chain are honoured).
     pub fn from_entries(
         entries: Vec<LedgerEntry>,
         pubkeys: &[PublicKey],
@@ -87,7 +89,7 @@ impl Chain {
             space,
             entries,
             head,
-            signers: pubkeys.to_vec(),
+            keys: KeySet::new(&report.active_keys),
         })
     }
 
@@ -111,13 +113,19 @@ impl Chain {
         self.entries.len()
     }
 
+    /// Keys currently allowed to sign the next entry.
+    pub fn active_keys(&self) -> &[PublicKey] {
+        self.keys.active()
+    }
+
     /// Always false: a chain has at least its genesis.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Append a pre-signed entry. Validates `seq == len`, `prev_hash == hash(last)`, that it is
-    /// not a second genesis, and its signature against this chain's signer keys.
+    /// not a second genesis, and its signature against the active keys. A `KeyRotated` entry
+    /// must be well-formed and signed by the key it retires.
     pub fn append(&mut self, entry: LedgerEntry) -> Result<&LedgerEntry, LedgerError> {
         let seq = self.entries.len() as u64;
         let fail = |reason: &str| LedgerError::Invalid {
@@ -134,7 +142,11 @@ impl Chain {
             return Err(fail("genesis only at seq 0"));
         }
         let h = entry.hash();
-        if !self.signers.iter().any(|pk| verify_sig(pk, &h, &entry.sig)) {
+        if entry.op == Op::KeyRotated {
+            let mut keys = self.keys.clone();
+            keys.apply_rotation(&entry, &h).map_err(fail)?;
+            self.keys = keys;
+        } else if !self.keys.verifies(&h, &entry.sig) {
             return Err(fail("bad signature"));
         }
         self.head = h;
@@ -172,6 +184,28 @@ impl Chain {
         self.append(e)
     }
 
+    /// Rotate the device signing key: append a `KeyRotated` entry signed by `current` (an
+    /// active key) naming `new_pubkey`. From the next entry on, `current` is retired.
+    pub fn rotate_key(
+        &mut self,
+        current: &dyn Signer,
+        new_pubkey: PublicKey,
+        ts: i64,
+    ) -> Result<&LedgerEntry, LedgerError> {
+        let (actor, op, object_ids, content_hash) =
+            rotation_fields(&current.public_key(), &new_pubkey);
+        self.record(
+            current,
+            Draft {
+                ts,
+                actor,
+                op,
+                object_ids,
+                content_hash,
+            },
+        )
+    }
+
     /// Build and append many entries: hashes are chained sequentially (they do not depend on
     /// signatures), signatures are computed in parallel. All-or-nothing.
     pub fn record_batch(
@@ -179,10 +213,17 @@ impl Chain {
         signer: &dyn Signer,
         drafts: Vec<Draft>,
     ) -> Result<(), LedgerError> {
-        if !self.signers.contains(&signer.public_key()) {
+        let seq = self.entries.len() as u64;
+        if !self.keys.contains(&signer.public_key()) {
             return Err(LedgerError::Invalid {
-                seq: self.entries.len() as u64,
+                seq,
                 reason: "unknown signer".into(),
+            });
+        }
+        if drafts.iter().any(|d| d.op == Op::KeyRotated) {
+            return Err(LedgerError::Invalid {
+                seq,
+                reason: "key rotation is not batchable; use rotate_key".into(),
             });
         }
         let mut prev = self.head;

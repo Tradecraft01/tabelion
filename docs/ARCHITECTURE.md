@@ -82,6 +82,11 @@ v1 format (ADR-0008):
 - hash = SHA-256(entry without sig); sig = Ed25519(hash); prev_hash = hash(previous).
 - A genesis entry binds each chain to its space id and signing key.
 - `tabelion-verify` depends only on `tabelion-ledger`. The core's device key implements the ledger's `Signer` trait.
+- Signing-key rotation: op `KeyRotated` carries the new public key and is signed by the previous key; the verifier requires the new key from the next seq onward and the retired key never signs again (ADR-0008 §8).
+
+Door obligations when it writes a chain (SPEC-04):
+- **Head persistence (truncation).** With every append, the door writes the chain head `{seq, hash}` to the KeyStore (`ledger/head/<space>`) in the *same transaction* as the entries. On open it verifies the stored chain and requires it to reach that head (same seq and hash); otherwise it fails with `Truncated`. Deleting the tail of the chain, or the head record alone, is detected.
+- **Monotonic time.** `ts` is clamped to `>=` the previous entry's `ts`. When it had to be raised, the entry is marked `clock_adjusted = true`. The frozen entry has no spare field, so the mark is a reserved id appended last to `object_ids`: `CLOCK_ADJUSTED_ID = b"tabelion:clk-adj"` (16 bytes; ADR-0008 §9). It is signed like any other field. `LedgerEntry::clock_adjusted()` and the CSV export report it; the frozen JSONL shows it as an ordinary object id.
 
 ## 6. Import
 Parsers: ChatGPT export, Claude export (v1); Gemini, Copilot (v1.5). Pipeline: parse → candidate memories → LLM-suggested labels → human review → events.

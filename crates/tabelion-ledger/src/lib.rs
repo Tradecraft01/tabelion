@@ -12,6 +12,7 @@ pub mod chain;
 pub mod entry;
 pub mod export;
 pub mod hex;
+pub mod keys;
 pub mod signer;
 pub mod verify;
 pub mod views;
@@ -19,6 +20,7 @@ pub mod views;
 pub use chain::{genesis, Chain, Draft};
 pub use entry::{
     decode_chain, encode_chain, ActorId, ActorKind, Hash, Id, LedgerEntry, Op, PublicKey, Sig,
+    CLOCK_ADJUSTED_ID,
 };
 pub use export::{from_jsonl, to_csv, to_jsonl, verify_jsonl, verify_jsonl_bytes};
 pub use signer::{device_id, verify_sig, Ed25519Signer, Signer};
