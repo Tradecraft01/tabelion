@@ -10,7 +10,11 @@ const PASS: &str = "correct horse battery staple";
 
 fn tabelion(dir: &std::path::Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tabelion"));
-    c.env("TABELION_PASSPHRASE", PASS).arg("--dir").arg(dir);
+    // Never touch the developer's real Keychain from tests; use the documented CI fallback.
+    c.env("TABELION_PASSPHRASE", PASS)
+        .env("TABELION_NO_KEYCHAIN", "1")
+        .arg("--dir")
+        .arg(dir);
     c
 }
 
@@ -20,6 +24,12 @@ fn run(dir: &std::path::Path, args: &[&str]) -> String {
         out.status.success(),
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let unlocks = args[0] != "agent";
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).contains("warning: using TABELION_PASSPHRASE"),
+        unlocks,
+        "the env fallback warns exactly when it is used"
     );
     String::from_utf8(out.stdout).expect("utf8")
 }
@@ -113,6 +123,10 @@ fn claude_desktop_style_session_is_scoped_and_recorded() {
         .expect("key line")
         .to_owned();
     assert!(added.contains("\"mcpServers\""));
+    assert!(
+        !added.contains("TABELION_PASSPHRASE") && !added.contains(PASS),
+        "no passphrase in client config"
+    );
     run(d, &["remember", "Prefers green tea", "--labels", "food"]);
     run(
         d,

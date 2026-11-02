@@ -29,6 +29,7 @@ If a change touches one of these, stop and write an ADR first.
 
 ## 5. Door contract (MCP)
 - Tool schemas versioned (`tabelion.v1.*`). Additive changes only; breaking changes = new version alongside the old.
+- The version lives in the MCP server name (`serverInfo.name = "tabelion.v1"`); tool names are plain (`search_context`, …). A new version is a new server name served alongside, never renamed tools (ADR-0009).
 - Conformance test suite in-repo; any client integration must pass it.
 - Default deny. Grants carry: agent, labels, operations {read, write, act}, TTL, limits {rate, budget, count}.
 - Deprecation policy: 12 months notice minimum.

@@ -1,6 +1,6 @@
 {
   "namespace": "tabelion.v1",
-  "note": "Source of truth for door tool schemas (NEVER-BREAK §5, ADR-0009). Additive changes only; a breaking change is a new namespace served alongside this one. MCP tool names are the bare names below; the namespace is carried by the server identity.",
+  "note": "Source of truth for door tool schemas (NEVER-BREAK §5, ADR-0009). Additive changes only; a breaking change is a new namespace served alongside this one. Versioning: the version lives in the MCP server name (serverInfo.name = \"tabelion.v1\"); tool names are plain (no namespace prefix). A breaking change is served as a new server name (e.g. tabelion.v2) alongside this one; tools are never renamed.",
   "tools": [
     {
       "name": "search_context",
@@ -70,7 +70,7 @@
     {
       "name": "forget",
       "title": "Forget",
-      "description": "Forget a memory inside one of your write grants: tombstone event plus crypto-shredding of its content.",
+      "description": "Forget a memory inside one of your write grants. A memory you created under a grant you still hold is forgotten at once (tombstone plus crypto-shredding); any other is proposed to the owner for review (status forget_proposed).",
       "op": "write",
       "inputSchema": {
         "type": "object",

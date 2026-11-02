@@ -331,3 +331,62 @@ async fn generate_v2_fixture() {
     };
     std::fs::write(path, serde_json::to_string_pretty(&f).expect("ser") + "\n").expect("write");
 }
+
+// ---------------------------------------------------------------- v2 → v3 (ForgetProposed)
+
+#[tokio::test]
+async fn v2_fixture_replays_under_v3_and_takes_forget_proposals() {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    let (f, key) = load_v2();
+    let mut v = Vault::open(store_v2(&f, &key).await, &key)
+        .await
+        .expect("open v2 under v3");
+    let tea = {
+        let st = v.state(&f.space_id).expect("state");
+        st.memories
+            .values()
+            .find(|m| m.content.as_deref() == Some("Prefers green tea"))
+            .expect("tea")
+            .id
+    };
+    let agent = AgentId::new();
+    let seq = v
+        .propose_forget(&f.space_id, tea, agent)
+        .await
+        .expect("propose forget");
+    assert!(
+        v.propose_forget(&f.space_id, tea, agent).await.is_err(),
+        "already pending"
+    );
+    let log = v.store().read_from(&f.space_id, 1).await.expect("read");
+    assert!(
+        log[..f.events.len()].iter().all(|e| e.schema_version == 2),
+        "v2 events untouched"
+    );
+    let new = &log[seq as usize - 1];
+    assert_eq!(
+        (new.kind, new.schema_version),
+        (EventKind::ForgetProposed, 3)
+    );
+
+    // Mixed v2 + v3 log replays; the proposal survives; owner approval forgets.
+    let mut v = Vault::open(v.into_store(), &key).await.expect("reopen");
+    let m = &v.state(&f.space_id).expect("state").memories[&tea];
+    assert_eq!(m.forget_proposed.map(|p| p.by), Some(agent));
+    assert_eq!(
+        m.status,
+        MemoryStatus::Accepted,
+        "still readable until the owner decides"
+    );
+    v.forget_memory(&f.space_id, tea)
+        .await
+        .expect("owner approves");
+    assert_eq!(
+        v.state(&f.space_id).expect("state").memories[&tea].status,
+        MemoryStatus::Forgotten
+    );
+    assert!(
+        v.propose_forget(&f.space_id, tea, agent).await.is_err(),
+        "already forgotten"
+    );
+}

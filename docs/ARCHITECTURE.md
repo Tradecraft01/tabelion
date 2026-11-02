@@ -43,7 +43,7 @@ Local-first. Server never sees plaintext. Every AI read/write goes through one d
 **Invariant: events carry no `space_id`.** An event belongs to a space only through its storage key `(space_id, seq)`. Each space has its own gap-free `seq`, starting at 1. The payload envelope's associated data binds the ciphertext to `(space_id, seq, ts, schema_version, kind)`, so an event copied to another space or position fails to decrypt. Code that moves events (sync, export, import) must therefore carry the space id alongside them and must never re-sequence them. Adding `space_id` to `Event` would be an event-schema change (NEVER-BREAK §1).
 
 ## 3. Keys
-- master_key: 32 random bytes (ADR-0007), or supplied by a `KeyProvider` (OS keychain / passkey). A sidecar key file outside the database holds:
+- master_key: 32 random bytes (ADR-0007), or supplied by a `KeyProvider` (OS keychain / passkey). On macOS `MacKeychainProvider` stores it as a generic password (service `tabelion`, account = vault id = hex of the key-file verifier); `tabelion init` stores it and the door reads it. `TABELION_PASSPHRASE` is a Linux/CI fallback. A sidecar key file outside the database holds:
   - master_key wrapped under KEK = Argon2id(passphrase; m=64 MiB, t=3, p=1);
   - the same master_key wrapped under the 12-word recovery code;
   - the salt and a verifier.
@@ -67,7 +67,7 @@ Tools (`tabelion.v1`):
 - `search_context(query, labels?, limit)` → ranked memories within grant
 - `get_context_pack(task, max_tokens)` → precomputed scoped briefing
 - `remember(content, labels?, provenance)` → proposes a memory (review queue or auto-accept per policy)
-- `forget(memory_id)` → tombstone event
+- `forget(memory_id)` → tombstone + crypto-shred if the agent created the memory under a grant it still holds; otherwise a `ForgetProposed` event for owner review (ADR-0010)
 - `log_action(description, object_ids?, external_ref?)` → agent declares an action it performed
 - `request_grant(labels, ops, ttl, limits)` → human approval via tray prompt
 

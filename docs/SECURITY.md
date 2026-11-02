@@ -10,7 +10,7 @@ A1 Memory and document plaintext · A2 Keys (master, space, object, signing) · 
 T1 Over-reaching agent (reads beyond task, exfiltrates) · T2 Malicious MCP client impersonating a granted agent · T3 Compromised relay / hosting provider · T4 Compromised or stolen device, locked · T5 Compromised device, unlocked (out of scope for confidentiality; ledger still tamper-evident) · T6 Tabelion insider · T7 Legal compulsion against Tabelion · T8 Owner attempting to rewrite history (relevant for audit use)
 
 ## Controls
-- T1: default deny; label scoping; limits (rate/count/budget); redaction; every read logged.
+- T1: default deny; label scoping; limits (rate/count/budget); redaction; every read logged; existence hiding: a not-found object and a not-granted object get the identical response (`not_in_scope`), so an agent cannot probe what exists outside its grant; agent `forget` of anything it did not create under its current grant is only a proposal for owner review.
 - T2: agent identity bound to key / OAuth client; grants tied to identity; prompt on first connect.
 - T3/T6/T7: zero-knowledge relay — ciphertext only; keys never leave devices; nothing to hand over.
 - T4: SQLCipher at rest; master key in keychain / Argon2id; auto-lock.
@@ -24,7 +24,8 @@ T1 Over-reaching agent (reads beyond task, exfiltrates) · T2 Malicious MCP clie
   - In v0.1, forget is reliable against anyone who gets the current device state after the forget. It is not reliable against older copies of the disk.
   - Mitigation planned for v0.2: key epochs (see ROADMAP).
 - **Retained key files.** Changing the passphrase rewrites the key file. A copy of the *old* key file still opens with the old passphrase, so delete old copies (backups, sync folders).
-- **Door unlock.** `tabelion door` reads the passphrase from `TABELION_PASSPHRASE`, which ends up in the MCP client's config file. Until the keychain provider ships (macOS Keychain / Secure Enclave), protect that file like the passphrase itself.
+- **Door unlock.** On macOS the door takes the master key from the login Keychain (service `tabelion`, account = vault id), so no passphrase sits in client configs. Any process that can run the `tabelion` binary as the user while the Keychain is unlocked can obtain it (T5 territory). On Linux/CI the documented fallback `TABELION_PASSPHRASE` puts the passphrase in the process environment; it prints a warning. Secure Enclave binding is later work.
+- **Agent keys in client configs.** Each MCP client's config holds its agent key. It identifies the client only; anyone who reads that file can act as that agent within its grants until the agent is removed.
 - **Write-after-respond window.** A door response is sent before its ledger entry commits (NEVER-BREAK §3). A crash in between loses that entry; the window is one writer batch. Failed writes close the door.
 - **Rate limits restart.** Per-minute rate windows are in memory; call counts persist.
 - **Legacy data.** Memories written before schema v2 (SPEC-01 development builds) are not sealed per object and cannot be crypto-shredded.

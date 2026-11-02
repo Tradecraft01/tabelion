@@ -175,6 +175,13 @@ impl KeyFile {
         serde_json::to_string_pretty(self).map_err(|_| CryptoError::Encrypt)
     }
 
+    /// Stable public id of the vault this key file belongs to: hex of the master-key
+    /// verifier (never changes, including across passphrase changes). Used as the Keychain
+    /// account name.
+    pub fn vault_id(&self) -> String {
+        super::hex(&self.verifier)
+    }
+
     /// Parse from JSON.
     pub fn from_json(s: &str) -> Result<Self, CryptoError> {
         let kf: Self = serde_json::from_str(s).map_err(|_| CryptoError::Decrypt)?;
@@ -374,25 +381,6 @@ impl std::fmt::Debug for SoftwareKeyProvider {
     }
 }
 
-/// macOS Keychain provider. Stub until the desktop app (ARCHITECTURE §12).
-#[derive(Debug, Default)]
-pub struct MacKeychainProvider {
-    _private: (),
-}
-
-impl MacKeychainProvider {
-    /// New stub provider.
-    pub fn new() -> Self {
-        Self { _private: () }
-    }
-}
-
-impl KeyProvider for MacKeychainProvider {
-    fn master_key(&self) -> Result<MasterKey, CryptoError> {
-        Err(CryptoError::Unavailable("macOS keychain provider"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,14 +511,6 @@ mod tests {
         assert_eq!(
             MasterKey::from_passphrase(b"x", &p).err(),
             Some(CryptoError::KdfParams)
-        );
-    }
-
-    #[test]
-    fn keychain_stub_is_unavailable() {
-        assert_eq!(
-            MacKeychainProvider::new().master_key().err(),
-            Some(CryptoError::Unavailable("macOS keychain provider"))
         );
     }
 

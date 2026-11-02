@@ -321,21 +321,40 @@ async fn remember_goes_to_review_or_auto_accepts() {
     );
 }
 
-#[tokio::test]
-async fn forget_in_scope_only_and_indistinguishable_otherwise() {
-    let f = fixture().await;
-    let gus = agent("gus");
-    {
+async fn writer(f: &Fixture, name: &str, labels: &[&str]) -> (Identity, GrantId) {
+    let who = agent(name);
+    let gid = {
         let mut v = f.door.vault().write().await;
         grant(
             &mut v,
-            gus.agent_id().expect("id"),
-            &["food"],
+            who.agent_id().expect("id"),
+            labels,
             ops(true, true, false),
             Limits::default(),
         )
-        .await;
-    }
+        .await
+    };
+    (who, gid)
+}
+
+fn mem_id(r: &ToolResponse) -> MemoryId {
+    r.body["memory_id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid")
+}
+
+async fn memory_state(f: &Fixture, id: MemoryId) -> Memory {
+    let v = f.door.vault().read().await;
+    v.state(&v.personal_space()).expect("state").memories[&id].clone()
+}
+
+#[tokio::test]
+async fn forget_of_others_memories_is_proposed_for_owner_review() {
+    let f = fixture().await;
+    let (gus, _) = writer(&f, "gus", &["food"]).await;
+    // Out of scope and absent are indistinguishable.
     let out = call(
         &f,
         &gus,
@@ -363,25 +382,111 @@ async fn forget_in_scope_only_and_indistinguishable_otherwise() {
         "not_in_scope",
     );
 
+    // The owner's memory: a ForgetProposed event, nothing is forgotten yet.
     let r = call(&f, &gus, "forget", json!({"memory_id": f.tea.to_string()})).await;
-    assert_eq!(r.body["status"], "forgotten");
+    assert_eq!(
+        r.body,
+        json!({"memory_id": f.tea, "status": "forget_proposed"})
+    );
+    let m = memory_state(&f, f.tea).await;
+    assert_eq!(m.status, MemoryStatus::Accepted);
+    assert_eq!(m.forget_proposed.map(|p| p.by), gus.agent_id());
+    assert_eq!(
+        call(&f, &gus, "search_context", json!({"query": "tea"}))
+            .await
+            .body["count"],
+        1
+    );
+    // Asking again is idempotent (no second event).
+    let r = call(&f, &gus, "forget", json!({"memory_id": f.tea.to_string()})).await;
+    assert_eq!(r.body["status"], "forget_proposed");
+
+    // Another agent's memory is proposed too.
+    let (ivy, _) = writer(&f, "ivy", &["food"]).await;
+    let ivys = mem_id(&call(&f, &ivy, "remember", json!({
+        "content": "Ivy's note", "labels": ["food"], "provenance": {"derivation": "verbatim"}
+    })).await);
+    let r = call(&f, &gus, "forget", json!({"memory_id": ivys.to_string()})).await;
+    assert_eq!(r.body["status"], "forget_proposed");
+
+    // Owner approves: the memory is forgotten and shredded.
     {
-        let v = f.door.vault().read().await;
-        let m = &v.state(&v.personal_space()).expect("state").memories[&f.tea];
-        assert_eq!(m.status, MemoryStatus::Forgotten);
-        assert!(m.content.is_none());
+        let mut v = f.door.vault().write().await;
+        let sp = v.personal_space();
+        v.forget_memory(&sp, f.tea).await.expect("owner approves");
     }
+    assert_eq!(
+        memory_state(&f, f.tea).await.status,
+        MemoryStatus::Forgotten
+    );
     denied(
         &call(&f, &gus, "forget", json!({"memory_id": f.tea.to_string()})).await,
         "not_in_scope",
     );
+
     let c = chain(&f).await;
-    let forgot = c
+    let proposed: Vec<_> = c
         .entries()
         .iter()
-        .find(|e| e.op == Op::MemoryForgotten)
-        .expect("entry");
-    assert_eq!(forgot.object_ids, vec![*f.tea.as_bytes()]);
+        .filter(|e| e.op == Op::ForgetProposed)
+        .collect();
+    assert_eq!(proposed.len(), 3);
+    assert_eq!(proposed[0].object_ids, vec![*f.tea.as_bytes()]);
+    {
+        let v = f.door.vault().read().await;
+        let sp = v.personal_space();
+        let kinds: Vec<EventKind> = v
+            .store()
+            .read_from(&sp, 1)
+            .await
+            .expect("log")
+            .iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == EventKind::ForgetProposed)
+                .count(),
+            2,
+            "tea + ivy's"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_forgets_its_own_memory_directly_under_its_current_grant() {
+    let f = fixture().await;
+    let (gus, first) = writer(&f, "gus", &["food"]).await;
+    let remember = json!({"content": "Gus's draft", "labels": ["food"], "provenance": {"derivation": "verbatim"}});
+    let mine = mem_id(&call(&f, &gus, "remember", remember.clone()).await);
+    let r = call(&f, &gus, "forget", json!({"memory_id": mine.to_string()})).await;
+    assert_eq!(r.body, json!({"memory_id": mine, "status": "forgotten"}));
+    let m = memory_state(&f, mine).await;
+    assert_eq!(m.status, MemoryStatus::Forgotten);
+    assert!(m.content.is_none(), "shredded");
+    let c = chain(&f).await;
+    assert_eq!(c.entries().last().expect("e").op, Op::MemoryForgotten);
+
+    // Created under an earlier grant: after re-granting, it goes to review instead.
+    let older = mem_id(&call(&f, &gus, "remember", remember).await);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    {
+        let mut v = f.door.vault().write().await;
+        let sp = v.personal_space();
+        v.revoke_grant(&sp, first).await.expect("revoke");
+        grant(
+            &mut v,
+            gus.agent_id().expect("id"),
+            &["food"],
+            ops(true, true, false),
+            Limits::default(),
+        )
+        .await;
+    }
+    let r = call(&f, &gus, "forget", json!({"memory_id": older.to_string()})).await;
+    assert_eq!(r.body["status"], "forget_proposed");
+    assert_eq!(memory_state(&f, older).await.status, MemoryStatus::Proposed);
 }
 
 #[tokio::test]

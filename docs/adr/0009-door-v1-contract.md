@@ -1,5 +1,5 @@
 # ADR 0009 — Door v1 contract and enforcement
-Date: 2026-11-02 · Status: proposed (pending SPEC-04 review) · Touches: NEVER-BREAK §3, §5
+Date: 2026-11-02 · Status: accepted (2026-11-02) · Touches: NEVER-BREAK §3, §5
 
 Context: NEVER-BREAK §5 freezes the door contract once published, but `docs/door/tools.v1.json` was an empty placeholder "filled in SPEC-04". SPEC-04 also leaves open how scope, identity, refusals and the ledger mapping work. These are recorded here because they become part of what clients rely on.
 
@@ -17,7 +17,7 @@ Decision:
    | search_context | ContextSearched | ids served | SHA-256(response body) |
    | get_context_pack | ContextPackServed | ids in the rendered pack | SHA-256({task, pack}) |
    | remember | MemoryProposed (+ MemoryAccepted by System if auto-accepted) | [new id] | SHA-256(content) |
-   | forget | MemoryForgotten | [id] | SHA-256(id) |
+   | forget | MemoryForgotten (own memory) or ForgetProposed (op 16, review; ADR-0010) | [id] | SHA-256(id) |
    | log_action | ActionLogged | ids declared | SHA-256({description, external_ref}) |
    | request_grant | GrantRequested (+ GrantIssued by the owner when approved) | [request id] (+ grant id) | SHA-256(request) |
    | any refusal | AccessDenied | ids the call named | SHA-256("tabelion.v1/refused/{tool}/{reason}") |

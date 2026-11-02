@@ -132,6 +132,8 @@ fn key_rotation_fixture_extends_v1_and_matches() {
     assert_eq!(encode_chain(c.entries()), tlc, "{GUARD}");
     assert_eq!(to_jsonl(c.entries()), jsonl, "{GUARD}");
     assert_eq!(Op::KeyRotated.code(), 15, "{GUARD}");
+    assert_eq!(Op::ForgetProposed.code(), 16, "{GUARD}");
+    assert_eq!(Op::ForgetProposed.name(), "forget_proposed", "{GUARD}");
     assert_eq!(hex::encode(&n.public_key()), ROTATED_PUBKEY_HEX, "{GUARD}");
     assert_eq!(hex::encode(&c.head()), ROTATED_HEAD_HEX, "{GUARD}");
 

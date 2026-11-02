@@ -157,6 +157,8 @@ ops! {
     /// The device signing key was rotated: `content_hash` carries the new public key,
     /// signed by the previous key (ADR-0008 §8, [`crate::keys`]).
     KeyRotated = 15, "key_rotated";
+    /// Door: an agent asked to forget a memory; pending owner review.
+    ForgetProposed = 16, "forget_proposed";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.

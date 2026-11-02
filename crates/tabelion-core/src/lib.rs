@@ -32,7 +32,7 @@ pub use keys::{
     MemberKeyPair, MemoryBody, RecoveryCode, SealingKey, Setup, SpaceKey,
 };
 pub use model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind};
-pub use projection::{Grant, Member, Memory, MemoryStatus, Space, SpaceState};
+pub use projection::{ForgetProposal, Grant, Member, Memory, MemoryStatus, Space, SpaceState};
 pub use store::{
     KeyCustody, KeyStore, KvOp, PostgresStore, Snapshot, SqliteStore, Store, StoreError,
 };

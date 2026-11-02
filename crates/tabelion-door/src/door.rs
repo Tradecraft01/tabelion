@@ -665,40 +665,66 @@ where
         Ok(r)
     }
 
+    /// `forget`: a memory this agent created under a grant it still holds is forgotten
+    /// directly; any other in-scope memory gets a `ForgetProposed` event for owner review
+    /// (same path as `remember`).
     async fn forget(self: &Arc<Self>, who: &Identity, args: &JsonObject) -> Handled {
         let a: ForgetArgs = parse(args)?;
         let id = memory_id_arg(&a.memory_id)?;
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
         let now = self.clock.now_millis();
         let mut v = self.vault.write().await;
-        let charged = {
+        let (charged, direct, pending) = {
             let state = v.state(&self.space).ok_or(Fail::Internal)?;
             let grants = applicable(state, agent, OpKind::Write, now, &self.limiter)?;
-            let used: Vec<&Grant> = match state.memories.get(&id) {
-                Some(m) if m.status != MemoryStatus::Forgotten => grants
-                    .into_iter()
-                    .filter(|g| covers(g, &m.labels))
-                    .collect(),
-                _ => Vec::new(),
+            let Some(m) = state
+                .memories
+                .get(&id)
+                .filter(|m| m.status != MemoryStatus::Forgotten)
+            else {
+                return Err(Fail::Refused(DenyReason::NotInScope, vec![*id.as_bytes()]));
             };
+            let used: Vec<&Grant> = grants
+                .into_iter()
+                .filter(|g| covers(g, &m.labels))
+                .collect();
             if used.is_empty() {
                 return Err(Fail::Refused(DenyReason::NotInScope, vec![*id.as_bytes()]));
             }
+            // Created by this agent through the door, while one of the grants it holds now
+            // was already in force.
+            let own = m.provenance.source == "door"
+                && m.provenance.actor == agent.to_string()
+                && used.iter().any(|g| g.issued_at <= m.proposed_at);
             self.limiter.try_charge(&used, now)?;
-            used.iter().map(|g| g.id).collect::<Vec<_>>()
+            (
+                used.iter().map(|g| g.id).collect::<Vec<_>>(),
+                own,
+                m.forget_proposed.is_some(),
+            )
         };
-        v.forget_memory(&self.space, id).await?;
+        let (op, status) = if direct {
+            v.forget_memory(&self.space, id).await?;
+            (Op::MemoryForgotten, "forgotten")
+        } else {
+            if !pending {
+                v.propose_forget(&self.space, id, agent).await?;
+            }
+            (Op::ForgetProposed, "forget_proposed")
+        };
         drop(v);
-        let body = json!({"memory_id": id, "status": "forgotten"});
+        let body = json!({"memory_id": id, "status": status});
         let r = self.served(
             who,
-            Op::MemoryForgotten,
+            op,
             vec![*id.as_bytes()],
             hash(id.to_string().as_bytes()),
             charged,
             body,
         )?;
-        self.refresh_packs_in_background();
+        if direct {
+            self.refresh_packs_in_background();
+        }
         Ok(r)
     }
 

@@ -151,6 +151,7 @@ mod tests {
 
     fn mem(text: &str, labels: &[&str]) -> Memory {
         Memory {
+            forget_proposed: None,
             id: MemoryId::new(),
             space_id: SpaceId::new(),
             memory_type: MemoryType::Fact,

@@ -2,7 +2,10 @@
 //!
 //! The home directory (`--dir`, default `$TABELION_HOME` or `~/.tabelion`) holds `vault.db`
 //! (SQLCipher), `keyfile.json` (wrapped master key) and `door.json` (agents; no secrets).
-//! The passphrase is read from `TABELION_PASSPHRASE`, else from the first line of stdin.
+//! Unlocking: on macOS the master key comes from the Keychain (service `tabelion`, account =
+//! vault id), stored by `tabelion init` / `tabelion keychain add`. `TABELION_PASSPHRASE` is a
+//! fallback for Linux and CI and prints a warning; interactive commands also accept the
+//! passphrase on stdin. `TABELION_NO_KEYCHAIN=1` disables the Keychain (tests, CI).
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -10,6 +13,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use tabelion_core::keys::master::{unlock_with_passphrase, KeyFile};
+use tabelion_core::keys::{KeyProvider, MacKeychainProvider};
 use tabelion_core::{
     AgentId, Label, Limits, MasterKey, MemoryType, NewGrant, NewMemory, Ops, Provenance, Setup,
     SqliteStore, Vault,
@@ -22,7 +26,8 @@ const USAGE: &str = "usage:
   tabelion grant <agent> --labels a,b [--read] [--write] [--act] [--ttl SECS] [--rate N] [--count N]
   tabelion remember <text> --labels a,b           add an accepted memory as the owner
   tabelion ledger export [--format jsonl|cbor]    write the door ledger to stdout; pubkey to stderr
-  tabelion door [--agent <name>]                  serve tabelion.v1 over stdio (key: TABELION_AGENT_KEY)
+  tabelion door [--agent <name>]                  serve tabelion.v1 over stdio (agent key: TABELION_AGENT_KEY)
+  tabelion keychain add|remove                    store / remove the master key in the macOS Keychain
 options: --dir <path> (default $TABELION_HOME or ~/.tabelion)";
 
 struct Args {
@@ -86,8 +91,23 @@ impl Args {
     }
 }
 
+const ENV_WARNING: &str = "warning: using TABELION_PASSPHRASE (fallback for Linux/CI). \
+On macOS run `tabelion keychain add` and remove the variable.";
+
+fn keychain_enabled() -> bool {
+    cfg!(target_os = "macos") && std::env::var_os("TABELION_NO_KEYCHAIN").is_none()
+}
+
+fn env_passphrase() -> Option<String> {
+    let p = std::env::var("TABELION_PASSPHRASE").ok()?;
+    tracing::warn!("TABELION_PASSPHRASE fallback used");
+    eprintln!("{ENV_WARNING}");
+    Some(p)
+}
+
+/// Passphrase from the env fallback, else the first line of stdin.
 fn passphrase() -> Result<String> {
-    if let Ok(p) = std::env::var("TABELION_PASSPHRASE") {
+    if let Some(p) = env_passphrase() {
         return Ok(p);
     }
     let mut line = String::new();
@@ -99,16 +119,45 @@ fn passphrase() -> Result<String> {
     Ok(p)
 }
 
-fn unlock(dir: &Path) -> Result<MasterKey> {
+fn key_file(dir: &Path) -> Result<KeyFile> {
     let kf = std::fs::read_to_string(dir.join("keyfile.json"))
         .context("Tabelion is not set up here; run `tabelion init`")?;
-    let kf = KeyFile::from_json(&kf).map_err(|e| anyhow::anyhow!("key file: {e}"))?;
-    unlock_with_passphrase(passphrase()?.as_bytes(), &kf)
-        .map_err(|e| anyhow::anyhow!("unlock: {e}"))
+    KeyFile::from_json(&kf).map_err(|e| anyhow::anyhow!("key file: {e}"))
+}
+
+fn with_passphrase(kf: &KeyFile, p: &str) -> Result<MasterKey> {
+    unlock_with_passphrase(p.as_bytes(), kf).map_err(|e| anyhow::anyhow!("unlock: {e}"))
+}
+
+/// Keychain first (macOS); then the `TABELION_PASSPHRASE` fallback; then, for interactive
+/// commands only, stdin (the door's stdin is the MCP channel).
+fn unlock(dir: &Path, interactive: bool) -> Result<MasterKey> {
+    let kf = key_file(dir)?;
+    if keychain_enabled() {
+        match MacKeychainProvider::new(kf.vault_id()).master_key() {
+            Ok(k) if k.verifier()? == kf.verifier => return Ok(k),
+            Ok(_) => bail!("the Keychain item does not match this Tabelion home"),
+            Err(e) => tracing::info!(error = %e, "no usable keychain item"),
+        }
+    }
+    if let Some(p) = env_passphrase() {
+        return with_passphrase(&kf, &p);
+    }
+    if interactive {
+        return with_passphrase(&kf, &passphrase()?);
+    }
+    bail!(
+        "cannot unlock: no key in the macOS Keychain (run `tabelion keychain add`); \
+         on Linux/CI set TABELION_PASSPHRASE"
+    )
 }
 
 async fn open_vault(dir: &Path) -> Result<Vault<SqliteStore>> {
-    let mk = unlock(dir)?;
+    open_vault_with(dir, true).await
+}
+
+async fn open_vault_with(dir: &Path, interactive: bool) -> Result<Vault<SqliteStore>> {
+    let mk = unlock(dir, interactive)?;
     let store = SqliteStore::open_with_master(dir.join("vault.db"), &mk)?;
     Ok(Vault::open(store, &mk).await?)
 }
@@ -128,6 +177,17 @@ async fn init(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("keyfile.json"), setup.key_file.to_json()?)?;
     DoorConfig::default().save(&dir.join("door.json"))?;
     println!("Tabelion is set up in {}.", dir.display());
+    if keychain_enabled() {
+        match MacKeychainProvider::new(setup.key_file.vault_id()).store(&setup.master_key) {
+            Ok(()) => println!(
+                "Key stored in the macOS Keychain (service \"tabelion\", account {}).",
+                setup.key_file.vault_id()
+            ),
+            Err(e) => eprintln!(
+                "warning: could not store the key in the Keychain ({e}); run `tabelion keychain add`"
+            ),
+        }
+    }
     println!("Recovery code (write it down; it is shown only once):");
     println!("  {}", setup.recovery_code.words().as_str());
     Ok(())
@@ -143,7 +203,7 @@ fn agent_add(dir: &Path, name: &str) -> Result<()> {
             "tabelion": {
                 "command": exe,
                 "args": ["door", "--dir", dir.display().to_string(), "--agent", entry.name],
-                "env": {"TABELION_AGENT_KEY": key, "TABELION_PASSPHRASE": "<your passphrase>"}
+                "env": {"TABELION_AGENT_KEY": key}
             }
         }
     });
@@ -151,6 +211,40 @@ fn agent_add(dir: &Path, name: &str) -> Result<()> {
     println!("Key (shown once): {key}");
     println!("MCP client config (Claude Desktop / Cursor):");
     println!("{}", serde_json::to_string_pretty(&snippet)?);
+    if !cfg!(target_os = "macos") {
+        println!("(Linux/CI: the door also needs TABELION_PASSPHRASE in its environment.)");
+    }
+    Ok(())
+}
+
+fn keychain(dir: &Path, action: Option<&str>) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!("the Keychain is macOS only; use TABELION_PASSPHRASE");
+    }
+    let kf = key_file(dir)?;
+    let provider = MacKeychainProvider::new(kf.vault_id());
+    match action {
+        Some("add") => {
+            let mk = with_passphrase(&kf, &passphrase()?)?;
+            provider.store(&mk)?;
+            println!(
+                "Key stored in the macOS Keychain (account {}).",
+                kf.vault_id()
+            );
+        }
+        Some("remove") => {
+            let existed = provider.remove()?;
+            println!(
+                "{}",
+                if existed {
+                    "Key removed from the Keychain."
+                } else {
+                    "No key in the Keychain."
+                }
+            );
+        }
+        _ => bail!("usage: tabelion keychain add|remove"),
+    }
     Ok(())
 }
 
@@ -248,7 +342,7 @@ async fn door(dir: &Path, a: &Args) -> Result<()> {
     let cfg = config(dir)?;
     let key = std::env::var("TABELION_AGENT_KEY").ok();
     let identity = cfg.identify(a.flag("agent"), key.as_deref());
-    let v = open_vault(dir).await?;
+    let v = open_vault_with(dir, false).await?;
     let door = Door::open(
         v,
         DoorOptions {
@@ -275,6 +369,7 @@ async fn main() -> Result<()> {
         (Some("remember"), _) => remember(&dir, &a).await,
         (Some("ledger"), Some("export")) => ledger_export(&dir, &a).await,
         (Some("door"), _) => door(&dir, &a).await,
+        (Some("keychain"), action) => keychain(&dir, action),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
