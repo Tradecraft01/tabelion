@@ -12,6 +12,7 @@ T1 Over-reaching agent (reads beyond task, exfiltrates) · T2 Malicious MCP clie
 ## Controls
 - T1: default deny; label scoping; limits (rate/count/budget); redaction; every read logged; existence hiding: a not-found object and a not-granted object get the identical response (`not_in_scope`), so an agent cannot probe what exists outside its grant; agent `forget` of anything it did not create under its current grant is only a proposal for owner review.
 - T2: agent identity bound to key / OAuth client; grants tied to identity; prompt on first connect.
+  - Agent keys are identities, not credentials: stealing one yields only that agent's current grants (nothing else is unlocked), and revocation = remove the agent. Keys stay in each client's config by decision (2026-11-02).
 - T3/T6/T7: zero-knowledge relay — ciphertext only; keys never leave devices; nothing to hand over.
 - T4: SQLCipher at rest; master key in keychain / Argon2id; auto-lock.
 - T8: hash chain + signatures; optional anchoring of chain head (v1.5) so even the owner cannot backdate.

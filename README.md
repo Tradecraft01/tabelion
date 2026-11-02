@@ -34,7 +34,7 @@ Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json
 }
 ```
 
-The door unlocks with the master key from the macOS Keychain (service `tabelion`); your passphrase never goes in a client config. The agent key only identifies that client: it unlocks nothing, its reach is whatever you grant, and removing the agent revokes it. Use one agent name per client (`tabelion agent add cursor`); without a valid key a client can only call `request_grant`. Every call is in the signed ledger: `tabelion ledger export > ledger.jsonl`, then `tabelion-verify --pubkey <hex> ledger.jsonl`. Linux/CI: set `TABELION_PASSPHRASE` in the door's environment instead (documented fallback; it prints a warning).
+The door unlocks with the master key from the macOS Keychain (service `tabelion`); your passphrase never goes in a client config. The agent key only identifies that client: it unlocks nothing, its reach is whatever you grant, and removing the agent revokes it. Use one agent name per client (`tabelion agent add cursor`); without a valid key a client can only call `request_grant`. Every call is in the signed ledger: `tabelion ledger export > ledger.jsonl`, then `tabelion-verify --pubkey <hex> ledger.jsonl`. Linux/CI: set `TABELION_PASSPHRASE` in the door's environment instead (documented fallback; it prints a warning). Step-by-step: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
 ## Principles
 
