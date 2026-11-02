@@ -56,6 +56,22 @@ impl DeviceSigningKey {
     }
 }
 
+/// The device key signs ledger entries (SPEC-03). The ledger crate stays independent of the
+/// core: it only knows the [`tabelion_ledger::Signer`] trait.
+impl tabelion_ledger::Signer for DeviceSigningKey {
+    fn public_key(&self) -> tabelion_ledger::PublicKey {
+        self.pk
+    }
+
+    fn sign_hash(
+        &self,
+        hash: &tabelion_ledger::Hash,
+    ) -> Result<tabelion_ledger::Sig, tabelion_ledger::LedgerError> {
+        self.sign(hash)
+            .map_err(|_| tabelion_ledger::LedgerError::Crypto)
+    }
+}
+
 impl std::fmt::Debug for DeviceSigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "DeviceSigningKey(pk={})", super::hex(&self.pk))
@@ -65,6 +81,28 @@ impl std::fmt::Debug for DeviceSigningKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_key_signs_a_verifiable_ledger_chain() {
+        use tabelion_ledger::{verify, ActorId, ActorKind, Chain, Draft, Op};
+        let k = DeviceSigningKey::generate().expect("k");
+        let mut c = Chain::new([1; 16], 0, &k).expect("genesis");
+        c.record(
+            &k,
+            Draft {
+                ts: 1,
+                actor: ActorId {
+                    kind: ActorKind::Agent,
+                    id: [2; 16],
+                },
+                op: Op::ContextSearched,
+                object_ids: vec![[3; 16]],
+                content_hash: [4; 32],
+            },
+        )
+        .expect("record");
+        assert!(verify(c.entries(), &[k.public_key()]).ok);
+    }
 
     #[test]
     fn sign_verify() {

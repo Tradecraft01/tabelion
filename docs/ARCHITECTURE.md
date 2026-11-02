@@ -77,6 +77,11 @@ Context packs: built in background by the curation model (pluggable: Apple FM / 
 
 ## 5. Ledger
 Hash-chained, Ed25519-signed, canonical serialization. Per-space chains, periodic chain-head anchoring (optional, v1.5). Views: per agent / day / label. Exports: JSON + CSV + verifier CLI (`tabelion-verify`).
+v1 format (ADR-0008):
+- Deterministic CBOR map with uint keys 0–7.
+- hash = SHA-256(entry without sig); sig = Ed25519(hash); prev_hash = hash(previous).
+- A genesis entry binds each chain to its space id and signing key.
+- `tabelion-verify` depends only on `tabelion-ledger`. The core's device key implements the ledger's `Signer` trait.
 
 ## 6. Import
 Parsers: ChatGPT export, Claude export (v1); Gemini, Copilot (v1.5). Pipeline: parse → candidate memories → LLM-suggested labels → human review → events.
