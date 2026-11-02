@@ -1,0 +1,42 @@
+{
+  "note": "FROZEN — NEVER-BREAK §2. Do not edit; see tests/key_derivation_fixture.rs.",
+  "hkdf_salt": "tabelion/v1/hkdf-salt",
+  "info": {
+    "db": "tabelion/v1/db",
+    "device_wrap": "tabelion/v1/device-wrap",
+    "kid": "tabelion/v1/kid",
+    "object_wrap": "tabelion/v1/object-wrap",
+    "payload": "tabelion/v1/payload",
+    "recovery": "tabelion/v1/recovery",
+    "verify": "tabelion/v1/verify"
+  },
+  "kat_ikm_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+  "hkdf_kat": {
+    "db": "379286db8429fec5649466c774e1c173d50f5ab88610c2e25a23071e784621db",
+    "device_wrap": "e9869d8072b7c4c22963682461e0f2901dfce4c2e5ee344b79a79c9c9c50c71c",
+    "kid": "9291613fde521c99fd5cdb81d1c82694fd550af601944f85122a64bb06e60e77",
+    "object_wrap": "16663045097f47e2e64d46acddad7325a9280dc06afe1c940cd5f69325bdbce7",
+    "payload": "0bcf4d0702bb5162219e0239e195479c99697e5ddddbcc532b38034e2af6a6a1",
+    "recovery": "8e6bb11f0846aa2f5fbecab0d727b20ba44114fdb2ca002b95ea331f560b7fe6",
+    "verify": "5778aa1c9c80a4b5b37b4ff5897e740b25ffabd1e90ec381f90b026a177cf3ba"
+  },
+  "kid_kat": "9291613fde521c99fd5cdb81d1c82694",
+  "argon2": {
+    "alg": "argon2id13",
+    "opslimit": 3,
+    "memlimit": 67108864,
+    "parallelism": 1,
+    "salt_len": 16,
+    "kat_passphrase": "tabelion known-answer passphrase",
+    "kat_salt_hex": "02020202020202020202020202020202",
+    "kat_verifier_hex": "cce1dfec287226ca6f65b1c29c038747"
+  },
+  "recovery": {
+    "words": 12,
+    "entropy_len": 16,
+    "wordlist_sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+    "kat_entropy_hex": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+    "kat_words": "legal winner thank year wave sausage worth useful legal winner thank yellow"
+  },
+  "legacy_v0_kid_kat": "706082c4d7c4a0f0eaa6525b3bd9a23b"
+}

@@ -43,11 +43,17 @@ Local-first. Server never sees plaintext. Every AI read/write goes through one d
 **Invariant: events carry no `space_id`.** An event belongs to a space only through its storage key `(space_id, seq)`. Each space has its own gap-free `seq`, starting at 1. The payload envelope's associated data binds the ciphertext to `(space_id, seq, ts, schema_version, kind)`, so an event copied to another space or position fails to decrypt. Code that moves events (sync, export, import) must therefore carry the space id alongside them and must never re-sequence them. Adding `space_id` to `Event` would be an event-schema change (NEVER-BREAK §1).
 
 ## 3. Keys
-- master_key: Argon2id(passphrase) or OS keychain / passkey-derived.
-- space_key per space, wrapped per member (X25519 sealed box). object_key per object, wrapped by space_key.
-- Envelope `{v, alg, kid, nonce, ct}`; v1 alg = XChaCha20-Poly1305.
+- master_key: Argon2id(passphrase; m=64 MiB, t=3, p=1) or a `KeyProvider` (OS keychain / passkey). A sidecar key file outside the database holds the salt, a verifier, and master_key wrapped under the 12-word recovery code.
+- space_key: random, one per space generation. It is wrapped per member with an X25519 sealed box. object_key: random, one per memory, wrapped by the space's object-wrap key. Wrapped keys live in the erasable `KeyStore` (ADR-0006), never in the event log.
+- HKDF-SHA-256 tree (frozen info strings in `keys::constants`, pinned by a fixture test):
+  - from master: `db` (SQLCipher), `device-wrap` (identity and signing seeds), `verify`;
+  - from space_key: `payload` (events, snapshots), `object-wrap`;
+  - from recovery entropy: `recovery`;
+  - kid = HKDF(key, `kid`)[..16].
+- Envelope `{v, alg, kid, nonce, ct}`; v1 alg = XChaCha20-Poly1305. Decryption is routed by `kid`. SPEC-01 data stays readable through `keys::legacy_v0`, which is decrypt-only.
+- `forget` destroys the object_key (crypto-shred). The sealed body stays in the log but cannot be opened.
 - Device signing key (Ed25519) for ledger entries; public keys exported for verification.
-- Recovery: 12-word recovery code at setup. Rotation: new space_key, rewrap members, old ciphertext re-encrypted lazily.
+- Rotation: a new space_key generation is wrapped for active members and the old one is retired. Revocation always rotates. Object keys are re-wrapped lazily; events keep their original generation.
 
 ## 4. The Door (MCP server)
 Transport: stdio (local), Streamable HTTP + OAuth 2.1 (remote).

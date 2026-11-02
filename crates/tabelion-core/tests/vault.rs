@@ -6,8 +6,9 @@ use tabelion_core::*;
 
 #[tokio::test]
 async fn init_creates_personal_space_with_one_owner() {
-    let key = vkey();
-    let v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let v = Vault::init(mem_store(&key), &s).await.expect("init");
     let st = v.state(&v.personal_space()).expect("state");
     let space = st.space.as_ref().expect("space");
     assert_eq!(space.kind, SpaceKind::Personal);
@@ -19,13 +20,14 @@ async fn init_creates_personal_space_with_one_owner() {
 
 #[tokio::test]
 async fn init_twice_is_refused_and_open_requires_init() {
-    let key = vkey();
-    let store = Vault::init(mem_store(&key), &key)
+    let s = setup();
+    let key = s.master_key.clone();
+    let store = Vault::init(mem_store(&key), &s)
         .await
         .expect("init")
         .into_store();
     assert!(matches!(
-        Vault::init(store, &key).await,
+        Vault::init(store, &s).await,
         Err(CoreError::AlreadyInitialised)
     ));
     assert!(matches!(
@@ -36,8 +38,9 @@ async fn init_twice_is_refused_and_open_requires_init() {
 
 #[tokio::test]
 async fn personal_space_refuses_second_member() {
-    let key = vkey();
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     assert!(matches!(
         v.add_member(&sp, Role::Member, None).await,
@@ -55,8 +58,9 @@ async fn personal_space_refuses_second_member() {
 
 #[tokio::test]
 async fn memory_lifecycle_search_and_forget() {
-    let key = vkey();
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     let id = v
         .propose_memory(
@@ -97,8 +101,9 @@ async fn memory_lifecycle_search_and_forget() {
 
 #[tokio::test]
 async fn invalid_commands_append_nothing() {
-    let key = vkey();
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     assert!(v.accept_memory(&sp, MemoryId::new()).await.is_err());
     assert!(v
@@ -132,8 +137,9 @@ async fn invalid_commands_append_nothing() {
 
 #[tokio::test]
 async fn grants_and_policies() {
-    let key = vkey();
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     let g = v
         .issue_grant(
@@ -178,8 +184,9 @@ async fn grants_and_policies() {
 #[tokio::test]
 async fn reopen_from_disk_with_and_without_snapshot() {
     let dir = tempfile::tempdir().expect("tmp");
-    let key = vkey();
-    let mut v = Vault::init(file_store(dir.path(), &key), &key)
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(file_store(dir.path(), &key), &s)
         .await
         .expect("init");
     let sp = v.personal_space();
@@ -215,13 +222,14 @@ async fn reopen_from_disk_with_and_without_snapshot() {
 #[tokio::test]
 async fn wrong_key_cannot_open() {
     let dir = tempfile::tempdir().expect("tmp");
-    let key = vkey();
+    let s = setup();
+    let key = s.master_key.clone();
     drop(
-        Vault::init(file_store(dir.path(), &key), &key)
+        Vault::init(file_store(dir.path(), &key), &s)
             .await
             .expect("init"),
     );
-    let other = VaultKey::from_bytes([0x22; 32]);
+    let other = MasterKey::from_bytes([0x22; 32]);
     let err = SqliteStore::open(dir.path().join("vault.db"), &other.db_key().expect("k"))
         .expect_err("must fail");
     assert_eq!(err, StoreError::WrongKey);
@@ -230,9 +238,10 @@ async fn wrong_key_cannot_open() {
 #[tokio::test]
 async fn no_plaintext_on_disk() {
     let dir = tempfile::tempdir().expect("tmp");
-    let key = vkey();
+    let s = setup();
+    let key = s.master_key.clone();
     let marker = "zebra-marker-7f3a91";
-    let mut v = Vault::init(file_store(dir.path(), &key), &key)
+    let mut v = Vault::init(file_store(dir.path(), &key), &s)
         .await
         .expect("init");
     let sp = v.personal_space();
@@ -260,8 +269,9 @@ async fn no_plaintext_on_disk() {
 
 #[tokio::test]
 async fn stale_index_is_repaired_on_open() {
-    let key = vkey();
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     let id = v
         .propose_memory(&sp, new_memory("gamma", &[]))
@@ -280,8 +290,9 @@ async fn stale_index_is_repaired_on_open() {
 
 #[tokio::test]
 async fn corrupt_snapshot_falls_back_to_replay() {
-    let key = vkey();
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     v.set_policy(&sp, "a", serde_json::json!(1))
         .await
@@ -290,7 +301,7 @@ async fn corrupt_snapshot_falls_back_to_replay() {
     let mut store = v.into_store();
     let mut snap = Snapshot {
         seq: 3,
-        state: Encrypted::seal(&key.payload_key().expect("k"), b"{}", b"x").expect("seal"),
+        state: Encrypted::seal(&SealingKey::new([9; 32]).expect("k"), b"{}", b"x").expect("seal"),
     };
     snap.state.ct[0] ^= 1;
     store.save_snapshot(&sp, &snap).await.expect("save");
@@ -300,9 +311,10 @@ async fn corrupt_snapshot_falls_back_to_replay() {
 
 #[tokio::test]
 async fn markdown_export() {
-    let key = vkey();
+    let s = setup();
+    let key = s.master_key.clone();
     let dir = tempfile::tempdir().expect("tmp");
-    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
     let sp = v.personal_space();
     let a = v
         .propose_memory(&sp, new_memory("exported one", &["b", "a"]))
@@ -444,8 +456,9 @@ proptest! {
     fn rebuild_produces_identical_state(cmds in prop::collection::vec(cmd(), 0..80), snap_at in 0usize..80) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
         rt.block_on(async {
-            let key = vkey();
-            let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
+            let s = setup();
+            let key = s.master_key.clone();
+            let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
             let (pre, post) = cmds.split_at(snap_at.min(cmds.len()));
             run(&mut v, pre).await;
             v.snapshot().await.expect("snapshot");
@@ -471,8 +484,9 @@ proptest! {
 #[test]
 fn vault_futures_are_send() {
     fn assert_send<T: Send>(_: &T) {}
-    let key = vkey();
-    let init = Vault::init(mem_store(&key), &key);
+    let s = setup();
+    let key = s.master_key.clone();
+    let init = Vault::init(mem_store(&key), &s);
     assert_send(&init);
     let rt = tokio::runtime::Runtime::new().expect("rt");
     let mut v = rt.block_on(init).expect("init");

@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::envelope::Encrypted;
 use crate::error::{ProjectionError, Result};
 use crate::event::{Event, EventPayload, Migrations};
+use crate::event::{MemoryBodyRef, MemoryProposed};
 use crate::ids::{AgentId, GrantId, MemberId, MemoryId, SpaceId};
-use crate::key::PayloadKey;
+use crate::keys::{KeyResolver, MemoryBody};
 use crate::model::{
     is_valid_name, normalize_labels, Label, Licence, Limits, MemoryType, Ops, Provenance, Role,
     SpaceKind,
@@ -236,6 +238,15 @@ impl SpaceState {
 
     /// Check that `payload` may be applied as the next event. Does not mutate.
     pub fn validate(&self, payload: &EventPayload) -> Result<(), ProjectionError> {
+        self.validate_with_body(payload, None)
+    }
+
+    /// [`SpaceState::validate`] with a decrypted body for a sealed `MemoryProposed`.
+    pub fn validate_with_body(
+        &self,
+        payload: &EventPayload,
+        resolved: Option<&MemoryBody>,
+    ) -> Result<(), ProjectionError> {
         use EventPayload as P;
         use ProjectionError as E;
         let space = match (payload, &self.space) {
@@ -289,11 +300,9 @@ impl SpaceState {
                     !self.memories.contains_key(&p.memory_id),
                     E::Duplicate("memory"),
                 )?;
-                require(!p.content.is_empty(), E::Invalid("empty content"))?;
-                require(
-                    p.labels == normalize_labels(p.labels.clone()),
-                    E::Invalid("labels not normalized"),
-                )?;
+                if let Some(b) = body_of(p, resolved) {
+                    b.validate()?;
+                }
                 p.provenance.validate()?;
                 require(
                     p.confidence.is_finite() && (0.0..=1.0).contains(&p.confidence),
@@ -363,11 +372,25 @@ impl SpaceState {
         schema_version: u16,
         payload: &EventPayload,
     ) -> Result<Vec<IndexOp>, ProjectionError> {
+        self.apply_with_body(seq, ts, schema_version, payload, None)
+    }
+
+    /// [`SpaceState::apply`] with the decrypted body of a sealed `MemoryProposed`. `None` for a
+    /// sealed body means it is unrecoverable (object key shredded): the memory is projected
+    /// without content or labels.
+    pub fn apply_with_body(
+        &mut self,
+        seq: u64,
+        ts: i64,
+        schema_version: u16,
+        payload: &EventPayload,
+        resolved: Option<&MemoryBody>,
+    ) -> Result<Vec<IndexOp>, ProjectionError> {
         require(
             seq == self.head.saturating_add(1),
             ProjectionError::Invalid("sequence gap"),
         )?;
-        self.validate(payload)?;
+        self.validate_with_body(payload, resolved)?;
         let space_id = self.space_id;
         let mut ops = Vec::new();
         match payload {
@@ -409,14 +432,15 @@ impl SpaceState {
                 }
             }
             EventPayload::MemoryProposed(p) => {
+                let body = body_of(p, resolved);
                 self.memories.insert(
                     p.memory_id,
                     Memory {
                         id: p.memory_id,
                         space_id,
                         memory_type: p.memory_type,
-                        content: Some(p.content.clone()),
-                        labels: p.labels.clone(),
+                        content: body.map(|b| b.content.clone()),
+                        labels: body.map(|b| b.labels.clone()).unwrap_or_default(),
                         provenance: p.provenance.clone(),
                         confidence: p.confidence,
                         status: MemoryStatus::Proposed,
@@ -489,15 +513,45 @@ impl SpaceState {
         Ok(ops)
     }
 
-    /// Decrypt and apply a stored event.
+    /// Decrypt and apply a stored event. `bodies` opens sealed memory bodies.
     pub fn apply_event(
         &mut self,
         event: &Event,
-        key: &PayloadKey,
+        keys: &(impl KeyResolver + ?Sized),
         migrations: &Migrations,
+        bodies: &BodyResolver<'_>,
     ) -> Result<Vec<IndexOp>> {
-        let payload = event.open(&self.space_id, key, migrations)?;
-        Ok(self.apply(event.seq, event.ts, event.schema_version, &payload)?)
+        let payload = event.open(&self.space_id, keys, migrations)?;
+        let resolved = match &payload {
+            EventPayload::MemoryProposed(MemoryProposed {
+                memory_id,
+                body: MemoryBodyRef::Sealed(env),
+                ..
+            }) => bodies(memory_id, env),
+            _ => None,
+        };
+        Ok(self.apply_with_body(
+            event.seq,
+            event.ts,
+            event.schema_version,
+            &payload,
+            resolved.as_ref(),
+        )?)
+    }
+}
+
+/// Opens a sealed memory body; `None` if its object key is gone.
+pub type BodyResolver<'a> = dyn Fn(&MemoryId, &Encrypted) -> Option<MemoryBody> + 'a;
+
+/// A resolver for when no object keys are available.
+pub fn no_bodies(_: &MemoryId, _: &Encrypted) -> Option<MemoryBody> {
+    None
+}
+
+fn body_of<'a>(p: &'a MemoryProposed, resolved: Option<&'a MemoryBody>) -> Option<&'a MemoryBody> {
+    match &p.body {
+        MemoryBodyRef::Inline(b) => Some(b),
+        MemoryBodyRef::Sealed(_) => resolved,
     }
 }
 
@@ -505,12 +559,13 @@ impl SpaceState {
 pub fn replay<'a>(
     space: SpaceId,
     events: impl IntoIterator<Item = &'a Event>,
-    key: &PayloadKey,
+    keys: &(impl KeyResolver + ?Sized),
     migrations: &Migrations,
+    bodies: &BodyResolver<'_>,
 ) -> Result<SpaceState> {
     let mut st = SpaceState::new(space);
     for e in events {
-        st.apply_event(e, key, migrations)?;
+        st.apply_event(e, keys, migrations, bodies)?;
     }
     Ok(st)
 }
@@ -545,8 +600,10 @@ mod tests {
         EventPayload::MemoryProposed(MemoryProposed {
             memory_id: id,
             memory_type: MemoryType::Fact,
-            content: "likes tea".into(),
-            labels: vec![l("food"), l("health")],
+            body: MemoryBodyRef::Inline(MemoryBody {
+                content: "likes tea".into(),
+                labels: vec![l("food"), l("health")],
+            }),
             provenance: Provenance {
                 source: "manual".into(),
                 actor: "me".into(),
@@ -693,8 +750,25 @@ mod tests {
         };
         assert!(step(&mut st, bad(&|p| p.confidence = 1.5)).is_err());
         assert!(step(&mut st, bad(&|p| p.confidence = f32::NAN)).is_err());
-        assert!(step(&mut st, bad(&|p| p.content.clear())).is_err());
-        assert!(step(&mut st, bad(&|p| p.labels.reverse())).is_err());
+        let with_body =
+            |b: MemoryBody| move |p: &mut MemoryProposed| p.body = MemoryBodyRef::Inline(b.clone());
+        let l2 = vec![l("b"), l("a")];
+        assert!(step(
+            &mut st,
+            bad(&with_body(MemoryBody {
+                content: String::new(),
+                labels: vec![]
+            }))
+        )
+        .is_err());
+        assert!(step(
+            &mut st,
+            bad(&with_body(MemoryBody {
+                content: "x".into(),
+                labels: l2
+            }))
+        )
+        .is_err());
         assert!(step(&mut st, bad(&|p| p.provenance.actor.clear())).is_err());
         assert_eq!(st.head, 2, "rejected events must not advance head");
     }
@@ -815,7 +889,7 @@ mod tests {
 
     #[test]
     fn replay_matches_incremental() {
-        let key = PayloadKey::from_bytes([5u8; 32]).expect("k");
+        let key = crate::keys::SealingKey::new([5u8; 32]).expect("k");
         let mut st = SpaceState::new(SpaceId::new());
         let mut events = Vec::new();
         let id = MemoryId::new();
@@ -827,11 +901,54 @@ mod tests {
         ] {
             let seq = st.head + 1;
             let e = Event::seal(&st.space_id, seq, seq as i64, &p, &key).expect("seal");
-            st.apply_event(&e, &key, &Migrations::current())
+            st.apply_event(&e, &key, &Migrations::current(), &no_bodies)
                 .expect("apply");
             events.push(e);
         }
-        let rebuilt = replay(st.space_id, &events, &key, &Migrations::current()).expect("replay");
+        let rebuilt = replay(
+            st.space_id,
+            &events,
+            &key,
+            &Migrations::current(),
+            &no_bodies,
+        )
+        .expect("replay");
         assert_eq!(rebuilt, st);
+    }
+
+    #[test]
+    fn sealed_body_is_projected_only_when_resolved() {
+        let (mut st, _) = personal();
+        let id = MemoryId::new();
+        let mut p = match propose(id) {
+            EventPayload::MemoryProposed(p) => p,
+            _ => unreachable!(),
+        };
+        p.body = MemoryBodyRef::Sealed(Encrypted {
+            v: 1,
+            alg: 1,
+            kid: [0; 16],
+            nonce: vec![],
+            ct: vec![],
+        });
+        let body = MemoryBody {
+            content: "secret".into(),
+            labels: vec![l("x")],
+        };
+        let mut shredded = st.clone();
+        st.apply_with_body(
+            3,
+            0,
+            2,
+            &EventPayload::MemoryProposed(p.clone()),
+            Some(&body),
+        )
+        .expect("resolved");
+        assert_eq!(st.memories[&id].content.as_deref(), Some("secret"));
+        shredded
+            .apply(3, 0, 2, &EventPayload::MemoryProposed(p))
+            .expect("unresolved");
+        assert!(shredded.memories[&id].content.is_none());
+        assert!(shredded.memories[&id].labels.is_empty());
     }
 }

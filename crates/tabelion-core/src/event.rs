@@ -15,11 +15,15 @@ use zeroize::Zeroizing;
 use crate::envelope::Encrypted;
 use crate::error::{CoreError, Result};
 use crate::ids::{AgentId, GrantId, MemberId, MemoryId, SpaceId};
-use crate::key::PayloadKey;
+use crate::keys::{KeyResolver, MemoryBody, SealingKey};
 use crate::model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind};
 
 /// Schema version written by this build.
-pub const CURRENT_SCHEMA_VERSION: u16 = 1;
+///
+/// - v1 (SPEC-01): `MemoryProposed` carries `content` and `labels` inline.
+/// - v2 (SPEC-02, ADR-0006): they move into `body`, sealed under the memory's object key so
+///   `forget` can crypto-shred them. v1 events are upcast by [`upcast_v1_to_v2`] on replay.
+pub const CURRENT_SCHEMA_VERSION: u16 = 2;
 
 /// One immutable entry in a space's log. `seq` is monotonic per space, starting at 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,21 +132,29 @@ pub struct MemberRevoked {
     pub member_id: MemberId,
 }
 
-/// Payload of `MemoryProposed`.
+/// Where a memory's body lives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryBodyRef {
+    /// Inline body: only produced by upcasting v1 events. Cannot be crypto-shredded.
+    Inline(MemoryBody),
+    /// Body sealed under the memory's object key (v2).
+    Sealed(Encrypted),
+}
+
+/// Payload of `MemoryProposed` (v2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryProposed {
     /// New memory id.
     pub memory_id: MemoryId,
     /// Memory type.
     pub memory_type: MemoryType,
-    /// Memory text.
-    pub content: String,
-    /// Labels (sorted, de-duplicated).
-    pub labels: Vec<Label>,
-    /// Provenance.
+    /// Provenance (NEVER-BREAK §9; kept outside the shreddable body).
     pub provenance: Provenance,
     /// Confidence in `[0, 1]`.
     pub confidence: f32,
+    /// Content and labels.
+    pub body: MemoryBodyRef,
 }
 
 /// Payload of `MemoryAccepted`.
@@ -288,7 +300,7 @@ impl Event {
         seq: u64,
         ts: i64,
         payload: &EventPayload,
-        key: &PayloadKey,
+        key: &SealingKey,
     ) -> Result<Self> {
         let kind = payload.kind();
         let schema_version = CURRENT_SCHEMA_VERSION;
@@ -308,9 +320,13 @@ impl Event {
     }
 
     /// Decrypt the payload to its raw JSON value at the event's own schema version.
-    pub fn open_raw(&self, space: &SpaceId, key: &PayloadKey) -> Result<serde_json::Value> {
+    pub fn open_raw(
+        &self,
+        space: &SpaceId,
+        keys: &(impl KeyResolver + ?Sized),
+    ) -> Result<serde_json::Value> {
         let ad = event_ad(space, self.seq, self.ts, self.kind, self.schema_version);
-        let pt = self.payload.open(key, &ad)?;
+        let pt = self.payload.open(keys, &ad)?;
         serde_json::from_slice(&pt).map_err(|_| CoreError::Codec {
             kind: self.kind,
             schema_version: self.schema_version,
@@ -321,10 +337,10 @@ impl Event {
     pub fn open(
         &self,
         space: &SpaceId,
-        key: &PayloadKey,
+        keys: &(impl KeyResolver + ?Sized),
         migrations: &Migrations,
     ) -> Result<EventPayload> {
-        let raw = self.open_raw(space, key)?;
+        let raw = self.open_raw(space, keys)?;
         let v = migrations.upcast(self.kind, self.schema_version, raw)?;
         EventPayload::from_value(self.kind, v).map_err(|_| CoreError::Codec {
             kind: self.kind,
@@ -350,12 +366,9 @@ impl Default for Migrations {
 }
 
 impl Migrations {
-    /// The chain used by this build (v1: no steps).
+    /// The chain used by this build: v1 → v2.
     pub fn current() -> Self {
-        Self {
-            target: CURRENT_SCHEMA_VERSION,
-            steps: Vec::new(),
-        }
+        Self::new(CURRENT_SCHEMA_VERSION).with_step(1, upcast_v1_to_v2)
     }
 
     /// Build a chain targeting `target`. Used by future schema bumps and fixture tests.
@@ -409,12 +422,31 @@ impl Migrations {
     }
 }
 
+/// v1 → v2: move `content` and `labels` of `MemoryProposed` into `body.inline`.
+pub fn upcast_v1_to_v2(kind: EventKind, mut v: serde_json::Value) -> Result<serde_json::Value> {
+    if kind != EventKind::MemoryProposed {
+        return Ok(v);
+    }
+    let codec = || CoreError::Codec {
+        kind,
+        schema_version: 1,
+    };
+    let obj = v.as_object_mut().ok_or_else(codec)?;
+    let content = obj.remove("content").ok_or_else(codec)?;
+    let labels = obj.remove("labels").ok_or_else(codec)?;
+    obj.insert(
+        "body".into(),
+        serde_json::json!({ "inline": { "content": content, "labels": labels } }),
+    );
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn key() -> PayloadKey {
-        PayloadKey::from_bytes([3u8; 32]).expect("key")
+    fn key() -> SealingKey {
+        SealingKey::new([3u8; 32]).expect("key")
     }
 
     fn payload() -> EventPayload {
@@ -466,13 +498,13 @@ mod tests {
         // AD mismatch fires first; check upcast directly too.
         assert!(e.open(&s, &key(), &Migrations::current()).is_err());
         let err = Migrations::current()
-            .upcast(EventKind::PolicySet, 2, serde_json::Value::Null)
+            .upcast(EventKind::PolicySet, 3, serde_json::Value::Null)
             .expect_err("must fail");
         assert!(matches!(
             err,
             CoreError::UnsupportedSchemaVersion {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             }
         ));
     }
@@ -489,6 +521,36 @@ mod tests {
             .is_ok());
         assert_eq!(m.target(), 3);
         assert_eq!(Migrations::default().target(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v1_memory_proposed_upcasts_to_inline_body() {
+        let id = MemoryId::new();
+        let v1 = serde_json::json!({
+            "memory_id": id, "memory_type": "fact", "content": "tea", "labels": ["food"],
+            "provenance": {"source": "s", "actor": "a", "ts": 1, "derivation": "verbatim"},
+            "confidence": 0.5
+        });
+        let v2 = Migrations::current()
+            .upcast(EventKind::MemoryProposed, 1, v1)
+            .expect("upcast");
+        let p = EventPayload::from_value(EventKind::MemoryProposed, v2).expect("decode");
+        let EventPayload::MemoryProposed(p) = p else {
+            panic!("kind")
+        };
+        assert_eq!(p.memory_id, id);
+        assert_eq!(
+            p.body,
+            MemoryBodyRef::Inline(MemoryBody {
+                content: "tea".into(),
+                labels: vec![Label::new("food").expect("l")]
+            })
+        );
+        assert!(upcast_v1_to_v2(EventKind::MemoryProposed, serde_json::json!({})).is_err());
+        assert_eq!(
+            upcast_v1_to_v2(EventKind::PolicySet, serde_json::json!(1)).expect("noop"),
+            serde_json::json!(1)
+        );
     }
 
     #[test]
