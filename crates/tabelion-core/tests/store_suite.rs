@@ -5,8 +5,8 @@ use tabelion_core::event::{EventPayload, MemoryAccepted, PolicySet};
 use tabelion_core::projection::IndexOp;
 use tabelion_core::*;
 
-fn pk() -> PayloadKey {
-    PayloadKey::from_bytes([9u8; 32]).expect("key")
+fn pk() -> SealingKey {
+    SealingKey::new([9u8; 32]).expect("key")
 }
 
 fn ev(space: &SpaceId, seq: u64) -> Event {

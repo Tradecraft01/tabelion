@@ -2,22 +2,32 @@
 //!
 //! Every mutation goes through [`Vault::commit`]: validate against the projection → seal → append
 //! → apply → update the search index. Nothing writes projection tables directly.
+//!
+//! Keys (SPEC-02): event payloads are sealed under the space's current payload key; memory
+//! bodies under a per-memory object key whose wrapped copy lives in the [`KeyStore`]. Forgetting
+//! a memory deletes that wrapped key (crypto-shred). Revoking a member rotates the space key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::envelope::Encrypted;
-use crate::error::{CoreError, Result};
+use crate::error::{CoreError, CryptoError, Result};
 use crate::event::*;
 use crate::ids::{AgentId, GrantId, MemberId, MemoryId, SpaceId};
-use crate::key::{PayloadKey, VaultKey};
+use crate::keys::constants::{AD_DEVICE_ED25519, AD_DEVICE_X25519};
+use crate::keys::layout::*;
+use crate::keys::{
+    legacy_v0, space, DecryptOnlyKey, DeviceSigningKey, KeyRing, Kid, MasterKey, MemberKeyPair,
+    MemoryBody, ObjectKey, SealingKey, Setup, SpaceKey,
+};
 use crate::model::{
     normalize_labels, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
 };
-use crate::projection::{Memory, MemoryStatus, SpaceState};
-use crate::store::{Snapshot, Store};
+use crate::projection::{MemberStatus, Memory, MemoryStatus, SpaceState};
+use crate::store::{KeyStore, Snapshot, Store};
 
 /// Input for [`Vault::propose_memory`].
 #[derive(Clone, Debug)]
@@ -66,17 +76,269 @@ fn snapshot_ad(space: &SpaceId, seq: u64) -> Vec<u8> {
     ad
 }
 
-/// An open vault over a [`Store`].
-pub struct Vault<S: Store> {
+/// Device identity record (sealed seeds; public keys in the clear).
+#[derive(Serialize, Deserialize)]
+struct IdentityRecord {
+    v: u8,
+    x25519_pk: [u8; 32],
+    x25519_seed: Encrypted,
+    ed25519_pk: [u8; 32],
+    ed25519_seed: Encrypted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KeyStatus {
+    Active,
+    Retired,
+}
+
+/// Status of one space-key generation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct SpaceKeyRecord {
+    status: KeyStatus,
+    generation: u32,
+}
+
+fn corrupt() -> CoreError {
+    CoreError::Crypto(CryptoError::Decrypt)
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|_| CoreError::Crypto(CryptoError::Encrypt))
+}
+
+fn parse_kid_hex(s: &str) -> Option<Kid> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut kid = [0u8; 16];
+    for (i, b) in kid.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(kid)
+}
+
+fn pk32(p: &[u8]) -> Option<[u8; 32]> {
+    <[u8; 32]>::try_from(p).ok()
+}
+
+/// Per-space keys this device holds.
+#[derive(Clone)]
+struct SpaceCrypto {
+    /// Payload keys of every generation held, plus the SPEC-01 key (decrypt-only).
+    payload: KeyRing,
+    /// Object-wrap keys of every generation held.
+    object_wrap: KeyRing,
+    /// Current generation: key and number.
+    current: Option<(SpaceKey, u32)>,
+}
+
+impl SpaceCrypto {
+    fn new(legacy: &DecryptOnlyKey) -> Self {
+        let mut payload = KeyRing::new();
+        payload.insert_decrypt_only(legacy.clone());
+        Self {
+            payload,
+            object_wrap: KeyRing::new(),
+            current: None,
+        }
+    }
+
+    fn add(&mut self, key: &SpaceKey) -> Result<()> {
+        self.payload.insert(key.payload_key()?);
+        self.object_wrap.insert(key.object_wrap_key()?);
+        Ok(())
+    }
+
+    fn make_current(&mut self, key: SpaceKey, generation: u32) -> Result<()> {
+        self.add(&key)?;
+        self.payload.set_current(key.kid())?;
+        self.object_wrap.set_current(key.kid())?;
+        self.current = Some((key, generation));
+        Ok(())
+    }
+
+    fn current_key(&self) -> Result<&SpaceKey> {
+        self.current
+            .as_ref()
+            .map(|(k, _)| k)
+            .ok_or(CoreError::NoSpaceKey)
+    }
+
+    fn generation(&self) -> u32 {
+        self.current.as_ref().map(|(_, g)| *g).unwrap_or(0)
+    }
+
+    fn payload_key(&self) -> Result<&SealingKey> {
+        self.payload.current().ok_or(CoreError::NoSpaceKey)
+    }
+
+    fn object_wrap_key(&self) -> Result<&SealingKey> {
+        self.object_wrap.current().ok_or(CoreError::NoSpaceKey)
+    }
+}
+
+// ---- key-store helpers (free functions so they borrow only the store) ----
+
+async fn create_identity<S: KeyStore>(
+    store: &mut S,
+    master: &MasterKey,
+) -> Result<(MemberKeyPair, DeviceSigningKey)> {
+    let wrap = master.device_wrap_key()?;
+    let identity = MemberKeyPair::generate()?;
+    let signer = DeviceSigningKey::generate()?;
+    let rec = IdentityRecord {
+        v: 1,
+        x25519_pk: identity.public_key(),
+        x25519_seed: Encrypted::seal(&wrap, identity.seed(), AD_DEVICE_X25519)?,
+        ed25519_pk: signer.public_key(),
+        ed25519_seed: Encrypted::seal(&wrap, signer.seed(), AD_DEVICE_ED25519)?,
+    };
+    store
+        .kv_put(NS_DEVICE, DEVICE_IDENTITY, &to_json(&rec)?)
+        .await?;
+    tracing::info!("device identity created");
+    Ok((identity, signer))
+}
+
+fn open_identity(raw: &[u8], master: &MasterKey) -> Result<(MemberKeyPair, DeviceSigningKey)> {
+    let rec: IdentityRecord = serde_json::from_slice(raw).map_err(|_| CoreError::Identity)?;
+    let wrap = master.device_wrap_key()?;
+    let seed32 = |e: &Encrypted, ad: &[u8]| -> Result<[u8; 32]> {
+        let pt = e.open(&wrap, ad).map_err(|_| CoreError::Identity)?;
+        pt.as_slice().try_into().map_err(|_| CoreError::Identity)
+    };
+    let identity = MemberKeyPair::from_seed(seed32(&rec.x25519_seed, AD_DEVICE_X25519)?)?;
+    let signer = DeviceSigningKey::from_seed(seed32(&rec.ed25519_seed, AD_DEVICE_ED25519)?)?;
+    if identity.public_key() != rec.x25519_pk || signer.public_key() != rec.ed25519_pk {
+        return Err(CoreError::Identity);
+    }
+    Ok((identity, signer))
+}
+
+/// Wrap `key` for every public key, then record the generation as active.
+async fn install_space_key<S: KeyStore>(
+    store: &mut S,
+    space: &SpaceId,
+    key: &SpaceKey,
+    generation: u32,
+    pks: &BTreeSet<[u8; 32]>,
+) -> Result<()> {
+    for pk in pks {
+        let w = space::wrap_for(space, key, pk)?;
+        store
+            .kv_put(NS_SPACE_WRAPS, &space_wrap_name(space, &key.kid(), pk), &w)
+            .await?;
+    }
+    let rec = SpaceKeyRecord {
+        status: KeyStatus::Active,
+        generation,
+    };
+    store
+        .kv_put(
+            NS_SPACE_KEYS,
+            &space_key_name(space, &key.kid()),
+            &to_json(&rec)?,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Space-key generations of `space`.
+async fn space_key_records<S: KeyStore>(
+    store: &S,
+    space: &SpaceId,
+) -> Result<Vec<(Kid, SpaceKeyRecord)>> {
+    let prefix = space_prefix(space);
+    let mut out = Vec::new();
+    for (name, raw) in store.kv_list(NS_SPACE_KEYS, &prefix).await? {
+        let kid = name
+            .strip_prefix(&prefix)
+            .and_then(parse_kid_hex)
+            .ok_or_else(corrupt)?;
+        let rec: SpaceKeyRecord = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
+        out.push((kid, rec));
+    }
+    Ok(out)
+}
+
+/// Load every space-key generation wrapped for `identity`. `None` if it holds none.
+async fn load_space_crypto<S: KeyStore>(
+    store: &S,
+    space: &SpaceId,
+    identity: &MemberKeyPair,
+    legacy: &DecryptOnlyKey,
+) -> Result<Option<SpaceCrypto>> {
+    let mut crypto = SpaceCrypto::new(legacy);
+    let mut best: Option<(u32, SpaceKey)> = None;
+    for (kid, rec) in space_key_records(store, space).await? {
+        let name = space_wrap_name(space, &kid, &identity.public_key());
+        let Some(wrap) = store.kv_get(NS_SPACE_WRAPS, &name).await? else {
+            continue;
+        };
+        let key = identity.unwrap_space_key(space, &wrap)?;
+        if key.kid() != kid {
+            return Err(corrupt());
+        }
+        crypto.add(&key)?;
+        let newer = best.as_ref().is_none_or(|(g, _)| rec.generation > *g);
+        if rec.status == KeyStatus::Active && newer {
+            best = Some((rec.generation, key));
+        }
+    }
+    match best {
+        Some((generation, key)) => {
+            crypto.make_current(key, generation)?;
+            Ok(Some(crypto))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Wrapped object keys of `space`, by memory id.
+async fn load_object_wraps<S: KeyStore>(
+    store: &S,
+    space: &SpaceId,
+) -> Result<HashMap<MemoryId, Encrypted>> {
+    let prefix = space_prefix(space);
+    let mut out = HashMap::new();
+    for (name, raw) in store.kv_list(NS_OBJECT_KEYS, &prefix).await? {
+        let id: MemoryId = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(corrupt)?;
+        out.insert(id, serde_json::from_slice(&raw).map_err(|_| corrupt())?);
+    }
+    Ok(out)
+}
+
+fn body_resolver<'a>(
+    space: SpaceId,
+    wraps: &'a HashMap<MemoryId, Encrypted>,
+    ring: &'a KeyRing,
+) -> impl Fn(&MemoryId, &Encrypted) -> Option<MemoryBody> + 'a {
+    move |id, sealed| {
+        let w = wraps.get(id)?;
+        let ok = ObjectKey::unwrap(ring, w, &space, id).ok()?;
+        ok.open_body(sealed, &space, id).ok()
+    }
+}
+
+/// An open vault over a [`Store`] + [`KeyStore`].
+pub struct Vault<S: Store + KeyStore> {
     store: S,
-    key: PayloadKey,
     migrations: Migrations,
+    identity: MemberKeyPair,
+    signer: DeviceSigningKey,
+    legacy: DecryptOnlyKey,
+    crypto: BTreeMap<SpaceId, SpaceCrypto>,
     personal: SpaceId,
     owner: MemberId,
     spaces: BTreeMap<SpaceId, SpaceState>,
 }
 
-impl<S: Store> std::fmt::Debug for Vault<S> {
+impl<S: Store + KeyStore> std::fmt::Debug for Vault<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Vault")
             .field("personal", &self.personal)
@@ -85,26 +347,203 @@ impl<S: Store> std::fmt::Debug for Vault<S> {
     }
 }
 
-impl<S: Store> Vault<S> {
-    /// Initialise an empty store: creates the personal space with one owner member.
-    pub async fn init(mut store: S, key: &VaultKey) -> Result<Self> {
+impl<S: Store + KeyStore> Vault<S> {
+    fn empty(
+        store: S,
+        migrations: Migrations,
+        identity: MemberKeyPair,
+        signer: DeviceSigningKey,
+        legacy: DecryptOnlyKey,
+    ) -> Self {
+        Self {
+            store,
+            migrations,
+            identity,
+            signer,
+            legacy,
+            crypto: BTreeMap::new(),
+            personal: SpaceId::new(),
+            owner: MemberId::new(),
+            spaces: BTreeMap::new(),
+        }
+    }
+
+    /// Initialise an empty store from a [`Setup`] (which always carries a recovery code):
+    /// creates the device identity and signing key, then the personal space with one owner.
+    pub async fn init(mut store: S, setup: &Setup) -> Result<Self> {
         if !store.spaces().await?.is_empty() {
             return Err(CoreError::AlreadyInitialised);
         }
-        let pk = key.payload_key()?;
+        let master = &setup.master_key;
+        let legacy = legacy_v0::payload_key(master)?;
+        let (identity, signer) = create_identity(&mut store, master).await?;
+        let mut v = Self::empty(store, Migrations::current(), identity, signer, legacy);
+        let (space, owner) = v.create_space_inner(SpaceKind::Personal).await?;
+        v.personal = space;
+        v.owner = owner;
+        tracing::info!(space = %space, "vault initialised");
+        Ok(v)
+    }
+
+    /// Open an initialised store with its master key: load keys and snapshots, replay the
+    /// tail, upgrade SPEC-01 data, and repair interrupted operations.
+    pub async fn open(store: S, master: &MasterKey) -> Result<Self> {
+        Self::open_with_migrations(store, master, Migrations::current()).await
+    }
+
+    /// [`Vault::open`] with an explicit migration chain (schema upgrades, fixture tests).
+    pub async fn open_with_migrations(
+        mut store: S,
+        master: &MasterKey,
+        migrations: Migrations,
+    ) -> Result<Self> {
+        let legacy = legacy_v0::payload_key(master)?;
+        let space_ids = store.spaces().await?;
+        let (identity, signer) = match store.kv_get(NS_DEVICE, DEVICE_IDENTITY).await? {
+            Some(raw) => open_identity(&raw, master)?,
+            None if space_ids.is_empty() => return Err(CoreError::NotInitialised),
+            // SPEC-01 vault: no key records yet.
+            None => create_identity(&mut store, master).await?,
+        };
+        let mut v = Self::empty(store, migrations, identity, signer, legacy);
+        for space in space_ids {
+            v.load_space(space).await?;
+        }
+        let (personal, owner) = v.find_personal().ok_or(CoreError::NotInitialised)?;
+        v.personal = personal;
+        v.owner = owner;
+        Ok(v)
+    }
+
+    async fn load_space(&mut self, space: SpaceId) -> Result<()> {
+        let loaded = load_space_crypto(&self.store, &space, &self.identity, &self.legacy).await?;
+        let is_legacy = loaded.is_none();
+        let mut crypto = loaded.unwrap_or_else(|| SpaceCrypto::new(&self.legacy));
+        let wraps = load_object_wraps(&self.store, &space).await?;
+        let mut state = match self.store.load_snapshot(&space).await? {
+            Some(snap) => Self::decode_snapshot(&space, &snap, &crypto.payload).unwrap_or_else(|e| {
+                tracing::warn!(space = %space, error = %e, "snapshot unusable; replaying from scratch");
+                SpaceState::new(space)
+            }),
+            None => SpaceState::new(space),
+        };
+        let events = self.store.read_from(&space, state.head + 1).await?;
+        {
+            let bodies = body_resolver(space, &wraps, &crypto.object_wrap);
+            for e in &events {
+                state.apply_event(e, &crypto.payload, &self.migrations, &bodies)?;
+            }
+        }
+
+        if is_legacy {
+            // SPEC-01 space (everything under the legacy key): give it a space key.
+            let key = SpaceKey::generate()?;
+            let pks = self.member_pks(&state);
+            install_space_key(&mut self.store, &space, &key, 1, &pks).await?;
+            crypto.make_current(key, 1)?;
+            tracing::info!(space = %space, "space key created for legacy space");
+        }
+
+        // Repair: shred object keys of forgotten memories (forget interrupted after its event).
+        let mut shredded = false;
+        for m in state
+            .memories
+            .values()
+            .filter(|m| m.status == MemoryStatus::Forgotten)
+        {
+            if wraps.contains_key(&m.id) {
+                shredded |= self
+                    .store
+                    .kv_delete(NS_OBJECT_KEYS, &object_key_name(&space, &m.id))
+                    .await?;
+            }
+        }
+        if shredded {
+            self.store.purge().await?;
+        }
+        // Repair: active members with a public key but no wrap of the current key.
+        let current = crypto.current_key()?.clone();
+        for pk in self.member_pks(&state) {
+            let name = space_wrap_name(&space, &current.kid(), &pk);
+            if self.store.kv_get(NS_SPACE_WRAPS, &name).await?.is_none() {
+                let w = space::wrap_for(&space, &current, &pk)?;
+                self.store.kv_put(NS_SPACE_WRAPS, &name, &w).await?;
+            }
+        }
+        // Repair: search index behind the log.
+        if self.store.index_seq(&space).await? != state.head {
+            tracing::info!(space = %space, "search index stale; rebuilding");
+            self.store.reset_index(&space).await?;
+            self.store
+                .apply_index(&space, state.head, &state.index_ops())
+                .await?;
+        }
+        self.crypto.insert(space, crypto);
+        self.spaces.insert(space, state);
+        Ok(())
+    }
+
+    /// Public keys a space key is wrapped for: active members with a key, plus this device.
+    fn member_pks(&self, state: &SpaceState) -> BTreeSet<[u8; 32]> {
+        let mut pks: BTreeSet<[u8; 32]> = state
+            .space
+            .iter()
+            .flat_map(|s| s.members.iter())
+            .filter_map(|id| state.members.get(id))
+            .filter_map(|m| m.pubkey.as_deref().and_then(pk32))
+            .collect();
+        pks.insert(self.identity.public_key());
+        pks
+    }
+
+    fn find_personal(&self) -> Option<(SpaceId, MemberId)> {
+        let me = self.identity.public_key();
+        self.spaces.values().find_map(|st| {
+            let s = st
+                .space
+                .as_ref()
+                .filter(|s| s.kind == SpaceKind::Personal)?;
+            let owners: Vec<_> = s
+                .members
+                .iter()
+                .filter_map(|id| st.members.get(id))
+                .filter(|m| m.role == Role::Owner)
+                .collect();
+            let mine = owners.iter().find(|m| m.pubkey.as_deref() == Some(&me[..]));
+            // SPEC-01 owners have no public key; a personal space has exactly one owner.
+            let owner = mine.or(owners.first())?;
+            Some((s.id, owner.id))
+        })
+    }
+
+    fn decode_snapshot(space: &SpaceId, snap: &Snapshot, ring: &KeyRing) -> Result<SpaceState> {
+        let pt = snap.state.open(ring, &snapshot_ad(space, snap.seq))?;
+        let st: SpaceState = serde_json::from_slice(&pt).map_err(|_| CoreError::SnapshotCodec)?;
+        if st.space_id != *space || st.head != snap.seq {
+            return Err(CoreError::SnapshotCodec);
+        }
+        Ok(st)
+    }
+
+    async fn create_space_inner(&mut self, kind: SpaceKind) -> Result<(SpaceId, MemberId)> {
         let space = SpaceId::new();
         let owner = MemberId::new();
+        let key = SpaceKey::generate()?;
+        let me = self.identity.public_key();
+        install_space_key(&mut self.store, &space, &key, 1, &BTreeSet::from([me])).await?;
+        let mut crypto = SpaceCrypto::new(&self.legacy);
+        crypto.make_current(key, 1)?;
         let ts = now_millis();
         let payloads = [
             EventPayload::SpaceCreated(SpaceCreated {
                 space_id: space,
-                kind: SpaceKind::Personal,
+                kind,
                 licence: Licence::Private,
             }),
             EventPayload::MemberAdded(MemberAdded {
                 member_id: owner,
                 role: Role::Owner,
-                pubkey: None,
+                pubkey: Some(me.to_vec()),
                 wrapped_space_key: None,
             }),
         ];
@@ -113,87 +552,21 @@ impl<S: Store> Vault<S> {
         for p in &payloads {
             let seq = state.head + 1;
             state.apply(seq, ts, CURRENT_SCHEMA_VERSION, p)?;
-            events.push(Event::seal(&space, seq, ts, p, &pk)?);
+            events.push(Event::seal(&space, seq, ts, p, crypto.payload_key()?)?);
         }
-        store.append(&space, &events).await?;
-        store.apply_index(&space, state.head, &[]).await?;
-        tracing::info!(space = %space, "vault initialised");
-        let mut spaces = BTreeMap::new();
-        spaces.insert(space, state);
-        Ok(Self {
-            store,
-            key: pk,
-            migrations: Migrations::current(),
-            personal: space,
-            owner,
-            spaces,
-        })
+        self.store.append(&space, &events).await?;
+        self.store.apply_index(&space, state.head, &[]).await?;
+        self.crypto.insert(space, crypto);
+        self.spaces.insert(space, state);
+        Ok((space, owner))
     }
 
-    /// Open an initialised store: load snapshots, replay the tail, repair a stale index.
-    pub async fn open(store: S, key: &VaultKey) -> Result<Self> {
-        Self::open_with_migrations(store, key, Migrations::current()).await
-    }
-
-    /// [`Vault::open`] with an explicit migration chain (schema upgrades, fixture tests).
-    pub async fn open_with_migrations(
-        mut store: S,
-        key: &VaultKey,
-        migrations: Migrations,
-    ) -> Result<Self> {
-        let pk = key.payload_key()?;
-        let mut spaces = BTreeMap::new();
-        for space in store.spaces().await? {
-            let mut state = match store.load_snapshot(&space).await? {
-                Some(snap) => Self::decode_snapshot(&space, &snap, &pk).unwrap_or_else(|e| {
-                    tracing::warn!(space = %space, error = %e, "snapshot unusable; replaying from scratch");
-                    SpaceState::new(space)
-                }),
-                None => SpaceState::new(space),
-            };
-            for e in store.read_from(&space, state.head + 1).await? {
-                state.apply_event(&e, &pk, &migrations)?;
-            }
-            if store.index_seq(&space).await? != state.head {
-                tracing::info!(space = %space, "search index stale; rebuilding");
-                store.reset_index(&space).await?;
-                store
-                    .apply_index(&space, state.head, &state.index_ops())
-                    .await?;
-            }
-            spaces.insert(space, state);
+    /// Create a family or team space owned by this device's identity.
+    pub async fn create_space(&mut self, kind: SpaceKind) -> Result<SpaceId> {
+        if kind == SpaceKind::Personal {
+            return Err(CoreError::Invalid("only one personal space"));
         }
-        let (personal, owner) = spaces
-            .values()
-            .find_map(|st| {
-                let s = st
-                    .space
-                    .as_ref()
-                    .filter(|s| s.kind == SpaceKind::Personal)?;
-                let owner = s
-                    .members
-                    .iter()
-                    .find(|m| st.members.get(m).is_some_and(|m| m.role == Role::Owner))?;
-                Some((s.id, *owner))
-            })
-            .ok_or(CoreError::NotInitialised)?;
-        Ok(Self {
-            store,
-            key: pk,
-            migrations,
-            personal,
-            owner,
-            spaces,
-        })
-    }
-
-    fn decode_snapshot(space: &SpaceId, snap: &Snapshot, pk: &PayloadKey) -> Result<SpaceState> {
-        let pt = snap.state.open(pk, &snapshot_ad(space, snap.seq))?;
-        let st: SpaceState = serde_json::from_slice(&pt).map_err(|_| CoreError::SnapshotCodec)?;
-        if st.space_id != *space || st.head != snap.seq {
-            return Err(CoreError::SnapshotCodec);
-        }
-        Ok(st)
+        Ok(self.create_space_inner(kind).await?.0)
     }
 
     /// The personal space created at `init()`.
@@ -204,6 +577,24 @@ impl<S: Store> Vault<S> {
     /// The owner member of the personal space.
     pub fn owner(&self) -> MemberId {
         self.owner
+    }
+
+    /// This device's X25519 identity public key (used as member `pubkey`).
+    pub fn identity_public_key(&self) -> [u8; 32] {
+        self.identity.public_key()
+    }
+
+    /// Device signing key (Ed25519). Its public key is exportable for ledger verification.
+    pub fn signer(&self) -> &DeviceSigningKey {
+        &self.signer
+    }
+
+    /// Kid of `space`'s current key generation.
+    pub fn current_kid(&self, space: &SpaceId) -> Option<Kid> {
+        self.crypto
+            .get(space)
+            .and_then(|c| c.current_key().ok())
+            .map(SpaceKey::kid)
     }
 
     /// Projected state of `space`.
@@ -228,66 +619,171 @@ impl<S: Store> Vault<S> {
 
     /// Validate, seal, append, project and index one event. Returns its `seq`.
     async fn commit(&mut self, space: &SpaceId, payload: EventPayload) -> Result<u64> {
+        self.commit_with_body(space, payload, None).await
+    }
+
+    async fn commit_with_body(
+        &mut self,
+        space: &SpaceId,
+        payload: EventPayload,
+        body: Option<&MemoryBody>,
+    ) -> Result<u64> {
         let state = self.spaces.get_mut(space).ok_or(CoreError::UnknownSpace)?;
-        state.validate(&payload)?;
+        let key = self
+            .crypto
+            .get(space)
+            .ok_or(CoreError::NoSpaceKey)?
+            .payload_key()?;
+        state.validate_with_body(&payload, body)?;
         let seq = state.head + 1;
         let ts = now_millis();
-        let event = Event::seal(space, seq, ts, &payload, &self.key)?;
+        let event = Event::seal(space, seq, ts, &payload, key)?;
         self.store
             .append(space, std::slice::from_ref(&event))
             .await?;
-        let ops = state.apply(seq, ts, event.schema_version, &payload)?;
+        let ops = state.apply_with_body(seq, ts, event.schema_version, &payload, body)?;
         // A failure here leaves the index behind the log; `open()` detects and repairs it.
         self.store.apply_index(space, seq, &ops).await?;
         tracing::debug!(space = %space, seq, kind = event.kind.as_str(), "event committed");
         Ok(seq)
     }
 
-    /// Add a member to `space`. Personal spaces accept exactly one member (the owner).
+    /// Add a member. If `pubkey` is given, the *current* space key is wrapped for it; earlier
+    /// generations are not shared.
     pub async fn add_member(
         &mut self,
         space: &SpaceId,
         role: Role,
-        pubkey: Option<Vec<u8>>,
+        pubkey: Option<[u8; 32]>,
     ) -> Result<MemberId> {
         let id = MemberId::new();
-        self.commit(
-            space,
-            EventPayload::MemberAdded(MemberAdded {
-                member_id: id,
-                role,
-                pubkey,
-                wrapped_space_key: None,
-            }),
-        )
-        .await?;
+        let added = MemberAdded {
+            member_id: id,
+            role,
+            pubkey: pubkey.map(|p| p.to_vec()),
+            wrapped_space_key: None,
+        };
+        self.commit(space, EventPayload::MemberAdded(added)).await?;
+        if let Some(pk) = pubkey {
+            let current = self
+                .crypto
+                .get(space)
+                .ok_or(CoreError::NoSpaceKey)?
+                .current_key()?;
+            let w = space::wrap_for(space, current, &pk)?;
+            let name = space_wrap_name(space, &current.kid(), &pk);
+            self.store.kv_put(NS_SPACE_WRAPS, &name, &w).await?;
+        }
         Ok(id)
     }
 
-    /// Revoke a member.
+    /// Revoke a member, then rotate the space key (revocation = rotate + rewrap).
     pub async fn revoke_member(&mut self, space: &SpaceId, member_id: MemberId) -> Result<u64> {
-        self.commit(
-            space,
-            EventPayload::MemberRevoked(MemberRevoked { member_id }),
-        )
-        .await
+        let seq = self
+            .commit(
+                space,
+                EventPayload::MemberRevoked(MemberRevoked { member_id }),
+            )
+            .await?;
+        self.rotate_space_key(space).await?;
+        Ok(seq)
     }
 
-    /// Propose a memory (enters the review queue as `Proposed`).
+    /// Issue a new space key, wrap it for all active members, retire the old generation and
+    /// drop revoked members' wraps. Old data stays readable through the retired key until
+    /// re-wrapped ([`Vault::reencrypt_retired`]). Returns the new kid.
+    pub async fn rotate_space_key(&mut self, space: &SpaceId) -> Result<Kid> {
+        let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
+        let pks = self.member_pks(state);
+        let revoked: Vec<[u8; 32]> = state
+            .members
+            .values()
+            .filter(|m| m.status == MemberStatus::Revoked)
+            .filter_map(|m| m.pubkey.as_deref().and_then(pk32))
+            .filter(|pk| !pks.contains(pk))
+            .collect();
+        let crypto = self.crypto.get(space).ok_or(CoreError::NoSpaceKey)?;
+        let old_kid = crypto.current_key()?.kid();
+        let old_gen = crypto.generation();
+        let key = SpaceKey::generate()?;
+        let new_kid = key.kid();
+        let generation = old_gen + 1;
+        install_space_key(&mut self.store, space, &key, generation, &pks).await?;
+        let retired = SpaceKeyRecord {
+            status: KeyStatus::Retired,
+            generation: old_gen,
+        };
+        self.store
+            .kv_put(
+                NS_SPACE_KEYS,
+                &space_key_name(space, &old_kid),
+                &to_json(&retired)?,
+            )
+            .await?;
+        for (kid, _) in space_key_records(&self.store, space).await? {
+            for pk in &revoked {
+                self.store
+                    .kv_delete(NS_SPACE_WRAPS, &space_wrap_name(space, &kid, pk))
+                    .await?;
+            }
+        }
+        if let Some(c) = self.crypto.get_mut(space) {
+            c.make_current(key, generation)?;
+        }
+        self.store.purge().await?;
+        tracing::info!(space = %space, generation, "space key rotated");
+        Ok(new_kid)
+    }
+
+    /// Re-wrap object keys still wrapped under retired generations with the current one.
+    /// Returns how many were re-wrapped. Safe to run at any time (lazy re-encryption).
+    pub async fn reencrypt_retired(&mut self, space: &SpaceId) -> Result<usize> {
+        let wraps = load_object_wraps(&self.store, space).await?;
+        let crypto = self.crypto.get(space).ok_or(CoreError::NoSpaceKey)?;
+        let current = crypto.object_wrap_key()?;
+        let mut rewrapped = Vec::new();
+        for (id, wrapped) in wraps {
+            if wrapped.kid != current.kid() {
+                let ok = ObjectKey::unwrap(&crypto.object_wrap, &wrapped, space, &id)?;
+                rewrapped.push((id, ok.wrap(current, space, &id)?));
+            }
+        }
+        for (id, w) in &rewrapped {
+            self.store
+                .kv_put(NS_OBJECT_KEYS, &object_key_name(space, id), &to_json(w)?)
+                .await?;
+        }
+        Ok(rewrapped.len())
+    }
+
+    /// Propose a memory. Its body is sealed under a fresh object key.
     pub async fn propose_memory(&mut self, space: &SpaceId, m: NewMemory) -> Result<MemoryId> {
         let id = MemoryId::new();
-        self.commit(
-            space,
-            EventPayload::MemoryProposed(MemoryProposed {
-                memory_id: id,
-                memory_type: m.memory_type,
-                content: m.content,
-                labels: normalize_labels(m.labels),
-                provenance: m.provenance,
-                confidence: m.confidence,
-            }),
-        )
-        .await?;
+        let body = MemoryBody {
+            content: m.content,
+            labels: normalize_labels(m.labels),
+        };
+        let crypto = self.crypto.get(space).ok_or(CoreError::NoSpaceKey)?;
+        let ok = ObjectKey::generate()?;
+        let payload = EventPayload::MemoryProposed(MemoryProposed {
+            memory_id: id,
+            memory_type: m.memory_type,
+            provenance: m.provenance,
+            confidence: m.confidence,
+            body: MemoryBodyRef::Sealed(ok.seal_body(&body, space, &id)?),
+        });
+        let wrapped = to_json(&ok.wrap(crypto.object_wrap_key()?, space, &id)?)?;
+        self.spaces
+            .get(space)
+            .ok_or(CoreError::UnknownSpace)?
+            .validate_with_body(&payload, Some(&body))?;
+        let name = object_key_name(space, &id);
+        // Key first: an event whose key is missing would be unreadable.
+        self.store.kv_put(NS_OBJECT_KEYS, &name, &wrapped).await?;
+        if let Err(e) = self.commit_with_body(space, payload, Some(&body)).await {
+            let _ = self.store.kv_delete(NS_OBJECT_KEYS, &name).await;
+            return Err(e);
+        }
         Ok(id)
     }
 
@@ -300,13 +796,24 @@ impl<S: Store> Vault<S> {
         .await
     }
 
-    /// Forget a memory: tombstone event; content and labels leave the projection and the index.
+    /// Forget a memory: tombstone event, then crypto-shred — destroy its object key,
+    /// re-snapshot the space if a snapshot captured the content, and purge the store.
     pub async fn forget_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
-        self.commit(
-            space,
-            EventPayload::MemoryForgotten(MemoryForgotten { memory_id }),
-        )
-        .await
+        let seq = self
+            .commit(
+                space,
+                EventPayload::MemoryForgotten(MemoryForgotten { memory_id }),
+            )
+            .await?;
+        self.store
+            .kv_delete(NS_OBJECT_KEYS, &object_key_name(space, &memory_id))
+            .await?;
+        if self.store.load_snapshot(space).await?.is_some() {
+            self.snapshot_space(space).await?;
+        }
+        self.store.purge().await?;
+        tracing::info!(space = %space, memory = %memory_id, "memory forgotten and shredded");
+        Ok(seq)
     }
 
     /// Issue a grant.
@@ -357,7 +864,18 @@ impl<S: Store> Vault<S> {
         let mut rebuilt = BTreeMap::new();
         for space in self.store.spaces().await? {
             let events = self.store.read_from(&space, 1).await?;
-            let state = crate::projection::replay(space, &events, &self.key, &self.migrations)?;
+            let wraps = load_object_wraps(&self.store, &space).await?;
+            let crypto = self.crypto.get(&space).ok_or(CoreError::NoSpaceKey)?;
+            let state = {
+                let bodies = body_resolver(space, &wraps, &crypto.object_wrap);
+                crate::projection::replay(
+                    space,
+                    &events,
+                    &crypto.payload,
+                    &self.migrations,
+                    &bodies,
+                )?
+            };
             self.store.reset_index(&space).await?;
             self.store
                 .apply_index(&space, state.head, &state.index_ops())
@@ -369,21 +887,28 @@ impl<S: Store> Vault<S> {
         Ok(())
     }
 
+    async fn snapshot_space(&mut self, space: &SpaceId) -> Result<()> {
+        let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
+        let key = self
+            .crypto
+            .get(space)
+            .ok_or(CoreError::NoSpaceKey)?
+            .payload_key()?;
+        let pt = Zeroizing::new(serde_json::to_vec(state).map_err(|_| CoreError::SnapshotCodec)?);
+        let enc = Encrypted::seal(key, &pt, &snapshot_ad(space, state.head))?;
+        let snap = Snapshot {
+            seq: state.head,
+            state: enc,
+        };
+        self.store.save_snapshot(space, &snap).await?;
+        Ok(())
+    }
+
     /// Persist an encrypted snapshot of every space's projection.
     pub async fn snapshot(&mut self) -> Result<()> {
-        for (space, state) in &self.spaces {
-            let pt =
-                Zeroizing::new(serde_json::to_vec(state).map_err(|_| CoreError::SnapshotCodec)?);
-            let enc = Encrypted::seal(&self.key, &pt, &snapshot_ad(space, state.head))?;
-            self.store
-                .save_snapshot(
-                    space,
-                    &Snapshot {
-                        seq: state.head,
-                        state: enc,
-                    },
-                )
-                .await?;
+        let ids: Vec<SpaceId> = self.spaces.keys().copied().collect();
+        for space in ids {
+            self.snapshot_space(&space).await?;
         }
         Ok(())
     }
@@ -409,5 +934,205 @@ impl<S: Store> Vault<S> {
     pub fn export_markdown(&self, space: &SpaceId, dir: &Path) -> Result<usize> {
         let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
         crate::export::export_markdown(state, dir)
+    }
+}
+
+#[cfg(test)]
+mod shred_tests {
+    //! SPEC-02 (a): forget crypto-shreds. With the store file, the full event log, every
+    //! snapshot and the space key in hand, the forgotten body cannot be recovered.
+
+    use super::*;
+    use crate::store::SqliteStore;
+
+    fn mem(content: &str, label: &str) -> NewMemory {
+        NewMemory {
+            memory_type: MemoryType::Fact,
+            content: content.into(),
+            labels: vec![Label::new(label).expect("label")],
+            provenance: Provenance {
+                source: "manual".into(),
+                actor: "o".into(),
+                ts: 1,
+                derivation: "verbatim".into(),
+            },
+            confidence: 1.0,
+        }
+    }
+
+    fn files_contain(dir: &Path, needle: &[u8]) -> bool {
+        std::fs::read_dir(dir).expect("ls").any(|e| {
+            let bytes = std::fs::read(e.expect("entry").path()).expect("read");
+            bytes.windows(needle.len()).any(|w| w == needle)
+        })
+    }
+
+    #[tokio::test]
+    async fn forget_makes_the_body_unrecoverable() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("vault.db");
+        let setup = Setup::with_master_key(MasterKey::from_bytes([0x33; 32])).expect("setup");
+        let master = setup.master_key.clone();
+        let marker = "shred-marker-4c1d9e";
+        let label = "shredlabel";
+        let keep = "keep-marker-77aa01";
+
+        let mut v = Vault::init(
+            SqliteStore::open_with_master(&path, &master).expect("open"),
+            &setup,
+        )
+        .await
+        .expect("init");
+        let sp = v.personal_space();
+        let id = v
+            .propose_memory(&sp, mem(marker, label))
+            .await
+            .expect("propose");
+        v.accept_memory(&sp, id).await.expect("accept");
+        let kept = v
+            .propose_memory(&sp, mem(keep, "other"))
+            .await
+            .expect("propose");
+        v.accept_memory(&sp, kept).await.expect("accept");
+        v.snapshot().await.expect("snapshot captures the content");
+        // The logical scan is meaningful: before forget, the marker is readable with the keys.
+        assert!(
+            v.store().any_value_contains(marker.as_bytes()),
+            "scan sanity check"
+        );
+
+        v.forget_memory(&sp, id).await.expect("forget");
+        let keys_in_hand = v.crypto.get(&sp).cloned().expect("space keys");
+        drop(v);
+
+        // 1. Raw bytes of every file on disk (db, WAL, SHM): no marker.
+        assert!(!files_contain(dir.path(), marker.as_bytes()));
+
+        // 2. Every table, read *with* the database key: no marker, no label.
+        let store = SqliteStore::open_with_master(&path, &master).expect("reopen store");
+        assert!(
+            !store.any_value_contains(marker.as_bytes()),
+            "content survives in some table"
+        );
+        assert!(
+            !store.any_value_contains(label.as_bytes()),
+            "label survives in some table"
+        );
+        assert!(
+            store.any_value_contains(keep.as_bytes()),
+            "unrelated memory intact"
+        );
+
+        // 3. The event log still holds the sealed body; nothing in hand opens it.
+        assert!(store
+            .kv_get(NS_OBJECT_KEYS, &object_key_name(&sp, &id))
+            .await
+            .expect("kv")
+            .is_none());
+        let events = store.read_from(&sp, 1).await.expect("events");
+        let mut found = false;
+        for e in events
+            .iter()
+            .filter(|e| e.kind == EventKind::MemoryProposed)
+        {
+            let p = e
+                .open(&sp, &keys_in_hand.payload, &Migrations::current())
+                .expect("payload opens with space key");
+            let EventPayload::MemoryProposed(p) = p else {
+                continue;
+            };
+            if p.memory_id != id {
+                continue;
+            }
+            found = true;
+            let MemoryBodyRef::Sealed(body) = p.body else {
+                panic!("v2 bodies are sealed")
+            };
+            assert!(!String::from_utf8_lossy(&body.ct).contains(marker));
+            assert!(
+                body.open(&keys_in_hand.payload, b"").is_err(),
+                "space payload key cannot open it"
+            );
+            assert!(
+                body.open(&keys_in_hand.object_wrap, b"").is_err(),
+                "object-wrap key cannot open it"
+            );
+            assert!(
+                !keys_in_hand.payload.contains(&body.kid)
+                    && !keys_in_hand.object_wrap.contains(&body.kid)
+            );
+        }
+        assert!(
+            found,
+            "proposal event still in the log (events are never deleted)"
+        );
+
+        // 4. Snapshots: the current snapshot no longer holds the content.
+        let snap = store
+            .load_snapshot(&sp)
+            .await
+            .expect("snap")
+            .expect("present");
+        let pt = snap
+            .state
+            .open(&keys_in_hand.payload, &snapshot_ad(&sp, snap.seq))
+            .expect("opens");
+        assert!(!pt.windows(marker.len()).any(|w| w == marker.as_bytes()));
+
+        // 5. Reopen and full rebuild agree: tombstone without content.
+        let mut v = Vault::open(store, &master).await.expect("open");
+        let check = |v: &Vault<SqliteStore>| {
+            let m = &v.state(&sp).expect("s").memories[&id];
+            assert_eq!(m.status, MemoryStatus::Forgotten);
+            assert!(m.content.is_none() && m.labels.is_empty());
+        };
+        check(&v);
+        v.rebuild().await.expect("rebuild");
+        check(&v);
+        assert_eq!(
+            v.state(&sp).expect("s").memories[&kept].content.as_deref(),
+            Some(keep)
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_forget_is_completed_on_open() {
+        let setup = Setup::with_master_key(MasterKey::from_bytes([0x34; 32])).expect("setup");
+        let mut v = Vault::init(
+            SqliteStore::open_in_memory(&setup.master_key.db_key().expect("db")).expect("open"),
+            &setup,
+        )
+        .await
+        .expect("init");
+        let sp = v.personal_space();
+        let id = v
+            .propose_memory(&sp, mem("half-forgotten", "x"))
+            .await
+            .expect("p");
+        // Simulate a crash after the tombstone event but before the key is destroyed.
+        v.commit(
+            &sp,
+            EventPayload::MemoryForgotten(MemoryForgotten { memory_id: id }),
+        )
+        .await
+        .expect("tombstone");
+        let name = object_key_name(&sp, &id);
+        assert!(v
+            .store()
+            .kv_get(NS_OBJECT_KEYS, &name)
+            .await
+            .expect("kv")
+            .is_some());
+        let v = Vault::open(v.into_store(), &setup.master_key)
+            .await
+            .expect("reopen");
+        assert!(
+            v.store()
+                .kv_get(NS_OBJECT_KEYS, &name)
+                .await
+                .expect("kv")
+                .is_none(),
+            "shred completed on open"
+        );
     }
 }

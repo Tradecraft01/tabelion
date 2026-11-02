@@ -5,7 +5,7 @@
 //! space key (self-hosted / hosted-EU with customer-held keys), `search` and plaintext index
 //! upserts return [`StoreError::Unsupported`]. That refusal is final, not a missing feature.
 
-use super::{Snapshot, Store, StoreError};
+use super::{KeyStore, Snapshot, Store, StoreError};
 use crate::event::Event;
 use crate::ids::{MemoryId, SpaceId};
 use crate::model::Label;
@@ -106,6 +106,24 @@ impl Store for PostgresStore {
     }
 }
 
+impl KeyStore for PostgresStore {
+    async fn kv_put(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), StoreError> {
+        Err(StoreError::Unimplemented(WHAT))
+    }
+    async fn kv_get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        Err(StoreError::Unimplemented(WHAT))
+    }
+    async fn kv_list(&self, _: &str, _: &str) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        Err(StoreError::Unimplemented(WHAT))
+    }
+    async fn kv_delete(&mut self, _: &str, _: &str) -> Result<bool, StoreError> {
+        Err(StoreError::Unimplemented(WHAT))
+    }
+    async fn purge(&mut self) -> Result<(), StoreError> {
+        Err(StoreError::Unimplemented(WHAT))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +159,16 @@ mod tests {
             .await,
             Err(u)
         );
+    }
+
+    #[tokio::test]
+    async fn key_store_is_unimplemented() {
+        let mut s = PostgresStore::new();
+        assert!(s.kv_put("n", "k", b"v").await.is_err());
+        assert!(s.kv_get("n", "k").await.is_err());
+        assert!(s.kv_list("n", "").await.is_err());
+        assert!(s.kv_delete("n", "k").await.is_err());
+        assert!(s.purge().await.is_err());
     }
 
     #[tokio::test]

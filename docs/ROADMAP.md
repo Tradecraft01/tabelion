@@ -15,6 +15,8 @@
 - Imports: Gemini, Copilot; connectors (mail, drive) read-only
 - Personal €6/mo, Family €12/mo (shared spaces, roles)
 - External cryptography review
+- Key epochs: object keys wrapped under per-epoch keys that are destroyed when the epoch ends, so `forget` also holds against disk remnants and old backups (see SECURITY.md, known limitations)
+- `share_history`: optionally give a new space member the retired key generations so they can read history. Default: new members see no history
 
 ## v0.3 — Teams (when individual traction is proven)
 - Team spaces, admin console, SSO/SCIM, policies, company-wide ledger export

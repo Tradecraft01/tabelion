@@ -1,21 +1,33 @@
 //! SQLCipher backend (device). Pages are encrypted with AES-256 (SQLCipher 4 defaults) under a
 //! raw 32-byte key; event and snapshot payloads are additionally sealed in envelopes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use zeroize::Zeroizing;
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
-use super::{Snapshot, Store, StoreError};
+use super::{KeyStore, Snapshot, Store, StoreError};
 use crate::envelope::Encrypted;
 use crate::event::{Event, EventKind};
 use crate::ids::{MemoryId, SpaceId};
-use crate::key::{DbKey, KID_LEN};
+use crate::keys::{legacy_v0, DbKey, MasterKey, KID_LEN};
 use crate::model::Label;
 use crate::projection::IndexOp;
 
 /// On-disk schema version of this store (`PRAGMA user_version`).
-const STORE_SCHEMA: i64 = 1;
+const STORE_SCHEMA: i64 = 2;
+
+/// v2 (SPEC-02): erasable key records (ADR-0006).
+const SCHEMA_V2: &str = r#"
+CREATE TABLE key_records (
+    ns TEXT NOT NULL,
+    k  TEXT NOT NULL,
+    v  BLOB NOT NULL,
+    PRIMARY KEY (ns, k)
+) WITHOUT ROWID;
+"#;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE events (
@@ -121,6 +133,33 @@ impl SqliteStore {
         Self::init(conn, key, true)
     }
 
+    /// Open the vault database for `master` (key = `HKDF(master, "tabelion/v1/db")`).
+    ///
+    /// A database still keyed with the SPEC-01 key ([`legacy_v0::db_key`]) is re-keyed once,
+    /// atomically: it is exported to a temporary file under the new key, synced, then renamed
+    /// over the original. A crash at any point leaves either the old file (re-key is retried
+    /// on the next open) or the new one.
+    pub fn open_with_master(
+        path: impl AsRef<Path>,
+        master: &MasterKey,
+    ) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let current = master.db_key().map_err(|_| StoreError::KeyDerivation)?;
+        match Self::open(path, &current) {
+            Ok(s) => {
+                remove_if_exists(&rekey_tmp(path))?;
+                Ok(s)
+            }
+            Err(StoreError::WrongKey) => {
+                let legacy = legacy_v0::db_key(master).map_err(|_| StoreError::KeyDerivation)?;
+                rekey_file(path, &legacy, &current, None)?;
+                tracing::info!("legacy database re-keyed");
+                Self::open(path, &current)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Open an in-memory database (tests, ephemeral use).
     pub fn open_in_memory(key: &DbKey) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(be)?;
@@ -128,15 +167,7 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection, key: &DbKey, wal: bool) -> Result<Self, StoreError> {
-        // Raw key: no PBKDF; key derivation is the caller's responsibility (SPEC-02).
-        let hex = key.to_hex();
-        let pragma = zeroize::Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex.as_str()));
-        conn.execute_batch(&pragma)
-            .map_err(|_| StoreError::WrongKey)?;
-        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .map_err(|_| StoreError::WrongKey)?;
+        apply_key(&conn, key)?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
             .map_err(be)?;
         if wal {
@@ -151,7 +182,13 @@ impl SqliteStore {
         match version {
             0 => {
                 conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA_V1} PRAGMA user_version = {STORE_SCHEMA}; COMMIT;"
+                    "BEGIN; {SCHEMA_V1} {SCHEMA_V2} PRAGMA user_version = {STORE_SCHEMA}; COMMIT;"
+                ))
+                .map_err(be)?;
+            }
+            1 => {
+                conn.execute_batch(&format!(
+                    "BEGIN; {SCHEMA_V2} PRAGMA user_version = {STORE_SCHEMA}; COMMIT;"
                 ))
                 .map_err(be)?;
             }
@@ -183,6 +220,127 @@ impl SqliteStore {
             Err(_) => job(),
         }
     }
+}
+
+/// Key the connection (raw key, no PBKDF) and verify it can read the database.
+fn apply_key(conn: &Connection, key: &DbKey) -> Result<(), StoreError> {
+    let hex = key.to_hex();
+    let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex.as_str()));
+    conn.execute_batch(&pragma)
+        .map_err(|_| StoreError::WrongKey)?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(|_| StoreError::WrongKey)?;
+    Ok(())
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn rekey_tmp(path: &Path) -> PathBuf {
+    sidecar(path, ".rekey")
+}
+
+fn io(e: std::io::Error) -> StoreError {
+    StoreError::Backend(format!("io: {}", e.kind()))
+}
+
+fn remove_if_exists(p: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Crash points for the re-key test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum RekeyFault {
+    /// Crash while the export is half-written.
+    MidExport,
+    /// Crash after the export is complete and synced, before the rename.
+    BeforeRename,
+    /// Crash right after the rename, before the directory sync.
+    AfterRename,
+}
+
+/// Re-key the database at `path` from `old` to `new` via export + atomic rename.
+fn rekey_file(
+    path: &Path,
+    old: &DbKey,
+    new: &DbKey,
+    fault: Option<RekeyFault>,
+) -> Result<(), StoreError> {
+    let tmp = rekey_tmp(path);
+    remove_if_exists(&tmp)?;
+    {
+        let conn = Connection::open(path).map_err(be)?;
+        apply_key(&conn, old)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(be)?;
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| StoreError::Backend("non-UTF-8 path".into()))?;
+        let new_key = Zeroizing::new(format!("x'{}'", new.to_hex().as_str()));
+        conn.execute(
+            "ATTACH DATABASE ?1 AS rekeyed KEY ?2",
+            params![tmp_str, new_key.as_str()],
+        )
+        .map_err(be)?;
+        conn.query_row("SELECT sqlcipher_export('rekeyed')", [], |_| Ok(()))
+            .map_err(be)?;
+        conn.execute_batch(&format!(
+            "PRAGMA rekeyed.user_version = {version}; DETACH DATABASE rekeyed;"
+        ))
+        .map_err(be)?;
+        // Fold any WAL into the old file so nothing is left beside it at rename time.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(be)?;
+    }
+    if fault == Some(RekeyFault::MidExport) {
+        let len = std::fs::metadata(&tmp).map_err(io)?.len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .map_err(io)?
+            .set_len(len / 2)
+            .map_err(io)?;
+        return Err(StoreError::Backend("injected fault".into()));
+    }
+    std::fs::File::open(&tmp)
+        .map_err(io)?
+        .sync_all()
+        .map_err(io)?;
+    let wal = sidecar(path, "-wal");
+    if std::fs::metadata(&wal)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
+    {
+        return Err(StoreError::Backend(
+            "legacy WAL not checkpointed; re-key aborted".into(),
+        ));
+    }
+    remove_if_exists(&wal)?;
+    remove_if_exists(&sidecar(path, "-shm"))?;
+    if fault == Some(RekeyFault::BeforeRename) {
+        return Err(StoreError::Backend("injected fault".into()));
+    }
+    std::fs::rename(&tmp, path).map_err(io)?;
+    if fault == Some(RekeyFault::AfterRename) {
+        return Err(StoreError::Backend("injected fault".into()));
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)
+            .map_err(io)?
+            .sync_all()
+            .map_err(io)?;
+    }
+    Ok(())
 }
 
 fn head_conn(conn: &Connection, space: &SpaceId) -> Result<u64, StoreError> {
@@ -599,6 +757,113 @@ impl Store for SqliteStore {
 }
 
 #[cfg(test)]
+impl SqliteStore {
+    /// Test helper: does any value in any table (including FTS shadow tables) contain `needle`?
+    /// Reads through SQLCipher, i.e. with the database key in hand.
+    pub(crate) fn any_value_contains(&self, needle: &[u8]) -> bool {
+        let c = self.conn.lock().expect("lock");
+        let tables: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let hit = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle);
+        for t in tables {
+            let mut stmt = c
+                .prepare(&format!("SELECT * FROM \"{t}\""))
+                .expect("select");
+            let n = stmt.column_count();
+            let mut rows = stmt.query([]).expect("rows");
+            while let Some(row) = rows.next().expect("row") {
+                for i in 0..n {
+                    match row.get_ref(i).expect("col") {
+                        rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b)
+                            if hit(b) =>
+                        {
+                            return true
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+impl KeyStore for SqliteStore {
+    async fn kv_put(&mut self, ns: &str, key: &str, value: &[u8]) -> Result<(), StoreError> {
+        let (ns, key, value) = (ns.to_owned(), key.to_owned(), value.to_vec());
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO key_records (ns, k, v) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(ns, k) DO UPDATE SET v = excluded.v",
+                params![ns, key, value],
+            )
+            .map(drop)
+            .map_err(be)
+        })
+        .await
+    }
+
+    async fn kv_get(&self, ns: &str, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let (ns, key) = (ns.to_owned(), key.to_owned());
+        self.run(move |c| {
+            c.query_row(
+                "SELECT v FROM key_records WHERE ns = ?1 AND k = ?2",
+                params![ns, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(be)
+        })
+        .await
+    }
+
+    async fn kv_list(&self, ns: &str, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let (ns, prefix) = (ns.to_owned(), prefix.to_owned());
+        self.run(move |c| {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT k, v FROM key_records
+                     WHERE ns = ?1 AND substr(k, 1, length(?2)) = ?2 ORDER BY k",
+                )
+                .map_err(be)?;
+            let rows = stmt
+                .query_map(params![ns, prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(be)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(be)
+        })
+        .await
+    }
+
+    async fn kv_delete(&mut self, ns: &str, key: &str) -> Result<bool, StoreError> {
+        let (ns, key) = (ns.to_owned(), key.to_owned());
+        self.run(move |c| {
+            c.execute(
+                "DELETE FROM key_records WHERE ns = ?1 AND k = ?2",
+                params![ns, key],
+            )
+            .map(|n| n > 0)
+            .map_err(be)
+        })
+        .await
+    }
+
+    async fn purge(&mut self) -> Result<(), StoreError> {
+        // secure_delete is on, so freed cells are zeroed; checkpoint so no older page image
+        // survives in the WAL.
+        self.run(|c| {
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .map_err(be)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -654,5 +919,155 @@ mod tests {
             SqliteStore::open(&p, &k).err(),
             Some(StoreError::UnsupportedSchema(99))
         );
+    }
+
+    #[tokio::test]
+    async fn v1_store_upgrades_to_v2() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = dir.path().join("db");
+        let k = DbKey::from_bytes([1; 32]);
+        {
+            let s = SqliteStore::open(&p, &k).expect("open");
+            s.conn
+                .lock()
+                .expect("lock")
+                .execute_batch("DROP TABLE key_records; PRAGMA user_version = 1;")
+                .expect("downgrade");
+        }
+        let mut s = SqliteStore::open(&p, &k).expect("upgrade");
+        s.kv_put("n", "k", b"v").await.expect("put");
+        assert_eq!(s.kv_get("n", "k").await.expect("get"), Some(b"v".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn key_records_crud_and_prefix() {
+        let mut s = SqliteStore::open_in_memory(&DbKey::from_bytes([1; 32])).expect("open");
+        s.kv_put("a", "x/1", b"1").await.expect("put");
+        s.kv_put("a", "x/2", b"2").await.expect("put");
+        s.kv_put("a", "y/1", b"3").await.expect("put");
+        s.kv_put("b", "x/1", b"4").await.expect("put");
+        s.kv_put("a", "x/1", b"5").await.expect("replace");
+        let xs = s.kv_list("a", "x/").await.expect("list");
+        assert_eq!(
+            xs,
+            vec![("x/1".into(), b"5".to_vec()), ("x/2".into(), b"2".to_vec())]
+        );
+        assert_eq!(s.kv_list("a", "").await.expect("all").len(), 3);
+        assert_eq!(s.kv_list("a", "%").await.expect("no wildcard").len(), 0);
+        assert!(s.kv_delete("a", "x/1").await.expect("del"));
+        assert!(!s.kv_delete("a", "x/1").await.expect("del again"));
+        assert_eq!(s.kv_get("a", "x/1").await.expect("get"), None);
+        s.purge().await.expect("purge");
+    }
+
+    // ---- re-key from the SPEC-01 (legacy_v0) database key ----
+
+    fn master() -> MasterKey {
+        MasterKey::from_bytes([0x5a; 32])
+    }
+
+    /// A file keyed with the legacy key holding events, key records, a snapshot and index rows.
+    async fn legacy_db(path: &Path) -> (SpaceId, Vec<Event>, MemoryId) {
+        let legacy = legacy_v0::db_key(&master()).expect("legacy");
+        let mut s = SqliteStore::open(path, &legacy).expect("open legacy");
+        let space = SpaceId::new();
+        let k = crate::keys::SealingKey::new([3; 32]).expect("k");
+        let events: Vec<Event> = (1..=20u64)
+            .map(|seq| {
+                let p = crate::event::EventPayload::PolicySet(crate::event::PolicySet {
+                    name: "p".into(),
+                    value: serde_json::json!(seq),
+                });
+                Event::seal(&space, seq, seq as i64, &p, &k).expect("seal")
+            })
+            .collect();
+        s.append(&space, &events).await.expect("append");
+        s.kv_put("ns", "rec", b"wrapped").await.expect("kv");
+        let mem = MemoryId::new();
+        s.apply_index(
+            &space,
+            20,
+            &[IndexOp::Upsert {
+                memory_id: mem,
+                labels: vec![Label::new("x").expect("l")],
+                text: "rekey survivor".into(),
+            }],
+        )
+        .await
+        .expect("index");
+        (space, events, mem)
+    }
+
+    async fn assert_intact(path: &Path, space: SpaceId, events: &[Event], mem: MemoryId) {
+        let s = SqliteStore::open_with_master(path, &master()).expect("reopen cleanly");
+        assert_eq!(
+            s.read_from(&space, 1).await.expect("read"),
+            events,
+            "no event lost"
+        );
+        assert_eq!(
+            s.kv_get("ns", "rec").await.expect("kv"),
+            Some(b"wrapped".to_vec())
+        );
+        assert_eq!(s.index_seq(&space).await.expect("iseq"), 20);
+        assert_eq!(
+            s.search(&space, &[Label::new("x").expect("l")], "survivor", 5)
+                .await
+                .expect("q"),
+            vec![mem]
+        );
+        let c = s.conn.lock().expect("lock");
+        assert!(
+            c.execute("DELETE FROM events", []).is_err(),
+            "append-only triggers survive"
+        );
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("v");
+        assert_eq!(v, STORE_SCHEMA);
+        drop(c);
+        drop(s);
+        // Now keyed with the HKDF key only.
+        let legacy = legacy_v0::db_key(&master()).expect("legacy");
+        assert_eq!(
+            SqliteStore::open(path, &legacy).err(),
+            Some(StoreError::WrongKey)
+        );
+        assert!(SqliteStore::open(path, &master().db_key().expect("db")).is_ok());
+        assert!(!rekey_tmp(path).exists(), "temporary export cleaned up");
+    }
+
+    #[tokio::test]
+    async fn legacy_database_is_rekeyed_on_first_open() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("vault.db");
+        let (space, events, mem) = legacy_db(&path).await;
+        assert_intact(&path, space, &events, mem).await;
+        // Idempotent: a second open is a plain open.
+        assert_intact(&path, space, &events, mem).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_rekey_reopens_cleanly_without_data_loss() {
+        for fault in [
+            RekeyFault::MidExport,
+            RekeyFault::BeforeRename,
+            RekeyFault::AfterRename,
+        ] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("vault.db");
+            let (space, events, mem) = legacy_db(&path).await;
+            let legacy = legacy_v0::db_key(&master()).expect("legacy");
+            let current = master().db_key().expect("db");
+            let err =
+                rekey_file(&path, &legacy, &current, Some(fault)).expect_err("crash injected");
+            assert_eq!(
+                err,
+                StoreError::Backend("injected fault".into()),
+                "{fault:?}"
+            );
+            // Whatever state the crash left, the next open recovers it.
+            assert_intact(&path, space, &events, mem).await;
+        }
     }
 }

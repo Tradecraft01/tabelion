@@ -10,8 +10,9 @@ use tabelion_core::*;
 #[tokio::test]
 async fn ten_thousand_events_rebuild_equal_and_fast() {
     let dir = tempfile::tempdir().expect("tmp");
-    let key = vkey();
-    let mut v = Vault::init(file_store(dir.path(), &key), &key)
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(file_store(dir.path(), &key), &s)
         .await
         .expect("init");
     let sp = v.personal_space();

@@ -53,6 +53,9 @@ pub enum StoreError {
     /// Backend not implemented yet.
     #[error("unimplemented: {0}")]
     Unimplemented(&'static str),
+    /// Key derivation for the store failed.
+    #[error("store key derivation failed")]
+    KeyDerivation,
     /// Other backend error.
     #[error("backend error: {0}")]
     Backend(String),
@@ -134,4 +137,45 @@ pub trait Store: Send + Sync {
         text: &str,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<MemoryId>, StoreError>> + Send;
+}
+
+/// Erasable storage for key material (SPEC-02, ADR-0006). Separate from [`Store`] (whose shape
+/// is frozen) because crypto-shredding needs records that can actually be destroyed, which the
+/// append-only event log must never allow.
+///
+/// Values are always ciphertext (sealed boxes, envelopes) or public data; a backend never sees
+/// a plaintext key.
+pub trait KeyStore: Send + Sync {
+    /// Insert or replace a record.
+    fn kv_put(
+        &mut self,
+        ns: &str,
+        key: &str,
+        value: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Read a record.
+    fn kv_get(
+        &self,
+        ns: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// All records in `ns` whose key starts with `prefix`, ordered by key.
+    fn kv_list(
+        &self,
+        ns: &str,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Vec<(String, Vec<u8>)>, StoreError>> + Send;
+
+    /// Delete a record. Returns whether it existed.
+    fn kv_delete(
+        &mut self,
+        ns: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Make prior deletions durable and unrecoverable from the backend's files (e.g. secure
+    /// delete + WAL checkpoint). Called after shredding.
+    fn purge(&mut self) -> impl Future<Output = Result<(), StoreError>> + Send;
 }

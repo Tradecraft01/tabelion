@@ -11,7 +11,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-repository = "https://github.com/tabelion/tabelion"
+repository = "https://github.com/Tradecraft01/tabelion"
 
 [workspace.dependencies]
 thiserror = "1"
@@ -20,3 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 zeroize = { version = "1", features = ["derive"] }
+
+# Argon2id (64 MiB, t=3) and other libsodium primitives are slow unoptimised; tests use them.
+[profile.dev.package.libsodium-sys-stable]
+opt-level = 3

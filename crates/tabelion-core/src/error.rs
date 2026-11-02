@@ -29,6 +29,18 @@ pub enum CryptoError {
     /// Encryption or key derivation failed.
     #[error("encryption failed")]
     Encrypt,
+    /// The passphrase does not match the key file's verifier.
+    #[error("wrong passphrase")]
+    WrongPassphrase,
+    /// The recovery code is malformed or does not unwrap the key file.
+    #[error("invalid recovery code")]
+    InvalidRecoveryCode,
+    /// Key-file KDF parameters differ from the pinned v1 parameters.
+    #[error("unsupported key derivation parameters")]
+    KdfParams,
+    /// A key provider or unlock path is not available on this platform/configuration.
+    #[error("unavailable: {0}")]
+    Unavailable(&'static str),
 }
 
 /// Projection invariant violations. These are raised when a command would produce an invalid
@@ -92,6 +104,12 @@ pub enum CoreError {
     /// The vault has not been initialised.
     #[error("vault not initialised")]
     NotInitialised,
+    /// No usable key for a space (this device is not a member, or its wrap was removed).
+    #[error("no key for space")]
+    NoSpaceKey,
+    /// Device identity record is missing or unreadable.
+    #[error("device identity unavailable")]
+    Identity,
     /// The requested space is not loaded.
     #[error("unknown space")]
     UnknownSpace,

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
-use crate::key::{sodium_init, PayloadKey, KID_LEN};
+use crate::keys::{sodium_init, KeyResolver, Kid, SealingKey};
 
 /// Envelope format version 1.
 pub const ENVELOPE_V1: u8 = 1;
@@ -26,7 +26,7 @@ pub struct Encrypted {
     /// Algorithm id.
     pub alg: u8,
     /// Id of the key that sealed this envelope.
-    pub kid: [u8; KID_LEN],
+    pub kid: Kid,
     /// Nonce (length depends on `alg`).
     pub nonce: Vec<u8>,
     /// Ciphertext including the authentication tag.
@@ -35,7 +35,8 @@ pub struct Encrypted {
 
 impl Encrypted {
     /// Seal `plaintext` with the current default algorithm, binding `ad` as associated data.
-    pub fn seal(key: &PayloadKey, plaintext: &[u8], ad: &[u8]) -> Result<Self, CryptoError> {
+    /// Only [`SealingKey`] is accepted: decrypt-only (legacy) keys can never seal.
+    pub fn seal(key: &SealingKey, plaintext: &[u8], ad: &[u8]) -> Result<Self, CryptoError> {
         sodium_init()?;
         let nonce = aead::Nonce::generate();
         let k = aead::Key::from_bytes(key.bytes()).map_err(|_| CryptoError::Encrypt)?;
@@ -50,20 +51,23 @@ impl Encrypted {
         })
     }
 
-    /// Open the envelope. Fails on unknown version/algorithm, key-id mismatch, or tampering.
-    pub fn open(&self, key: &PayloadKey, ad: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    /// Open the envelope with the key `keys` holds for its `kid`. Fails on unknown
+    /// version/algorithm, unknown kid, or tampering.
+    pub fn open(
+        &self,
+        keys: &(impl KeyResolver + ?Sized),
+        ad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         if self.v != ENVELOPE_V1 {
             return Err(CryptoError::UnknownVersion(self.v));
         }
         match self.alg {
             ALG_XCHACHA20POLY1305 => {
-                if self.kid != key.kid() {
-                    return Err(CryptoError::KeyMismatch);
-                }
+                let key = keys.key_for(&self.kid).ok_or(CryptoError::KeyMismatch)?;
                 sodium_init()?;
                 let nonce =
                     aead::Nonce::try_from_slice(&self.nonce).map_err(|_| CryptoError::Decrypt)?;
-                let k = aead::Key::from_bytes(key.bytes()).map_err(|_| CryptoError::Decrypt)?;
+                let k = aead::Key::from_bytes(key.0).map_err(|_| CryptoError::Decrypt)?;
                 aead::decrypt(&self.ct, Some(ad), &nonce, &k)
                     .map(Zeroizing::new)
                     .map_err(|_| CryptoError::Decrypt)
@@ -77,8 +81,8 @@ impl Encrypted {
 mod tests {
     use super::*;
 
-    fn key(b: u8) -> PayloadKey {
-        PayloadKey::from_bytes([b; 32]).expect("key")
+    fn key(b: u8) -> SealingKey {
+        SealingKey::new([b; 32]).expect("key")
     }
 
     #[test]
@@ -130,6 +134,14 @@ mod tests {
         e.alg = ALG_XCHACHA20POLY1305;
         e.v = 9;
         assert_eq!(e.open(&k, b""), Err(CryptoError::UnknownVersion(9)));
+    }
+
+    #[test]
+    fn decrypt_only_key_opens_its_kid() {
+        let k = key(1);
+        let e = Encrypted::seal(&k, b"hello", b"").expect("seal");
+        let legacy = crate::keys::DecryptOnlyKey::new([1; 32], k.kid());
+        assert_eq!(e.open(&legacy, b"").expect("open").as_slice(), b"hello");
     }
 
     #[test]
