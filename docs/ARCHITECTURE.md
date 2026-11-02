@@ -73,6 +73,8 @@ Tools (`tabelion.v1`):
 
 Policy engine: identity → grants → label filter → redaction (PII patterns, user-flagged entities) → response. Default deny. Limits enforced per grant (rate, count, budget).
 
+v1 contract and enforcement (ADR-0009): schemas in `docs/door/tools.v1.json` (bare MCP tool names; namespace = server identity `tabelion.v1`). Agents are identified by `--agent <name>` + key (hash in `door.json`); unidentified callers may only `request_grant`. A memory is visible through a grant only if all of its labels are granted. Refusals are tool results `{"error","reason"}` with no data, and are recorded like every other call. Conformance suite: `crates/tabelion-door/tests/conformance/`.
+
 Context packs: built in background by the curation model (pluggable: Apple FM / local llama.cpp / API), cached per (space, label-set), refreshed on change. Door call returns cache.
 
 ## 5. Ledger

@@ -139,6 +139,27 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = Result<Vec<MemoryId>, StoreError>> + Send;
 }
 
+/// One write in an atomic [`KeyStore::kv_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KvOp {
+    /// Insert or replace a record.
+    Put {
+        /// Namespace.
+        ns: String,
+        /// Key.
+        key: String,
+        /// Value (ciphertext or public data).
+        value: Vec<u8>,
+    },
+    /// Delete a record (absent is not an error).
+    Delete {
+        /// Namespace.
+        ns: String,
+        /// Key.
+        key: String,
+    },
+}
+
 /// Erasable storage for key material (SPEC-02, ADR-0006). Separate from [`Store`] (whose shape
 /// is frozen) because crypto-shredding needs records that can actually be destroyed, which the
 /// append-only event log must never allow.
@@ -174,6 +195,10 @@ pub trait KeyStore: Send + Sync {
         ns: &str,
         key: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Apply `ops` atomically: all of them or none (SPEC-04: ledger entries and the chain head
+    /// are written in one transaction).
+    fn kv_batch(&mut self, ops: Vec<KvOp>) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Make prior deletions durable and unrecoverable from the backend's files (e.g. secure
     /// delete + WAL checkpoint). Called after shredding.

@@ -5,7 +5,7 @@
 //! space key (self-hosted / hosted-EU with customer-held keys), `search` and plaintext index
 //! upserts return [`StoreError::Unsupported`]. That refusal is final, not a missing feature.
 
-use super::{KeyStore, Snapshot, Store, StoreError};
+use super::{KeyStore, KvOp, Snapshot, Store, StoreError};
 use crate::event::Event;
 use crate::ids::{MemoryId, SpaceId};
 use crate::model::Label;
@@ -119,6 +119,9 @@ impl KeyStore for PostgresStore {
     async fn kv_delete(&mut self, _: &str, _: &str) -> Result<bool, StoreError> {
         Err(StoreError::Unimplemented(WHAT))
     }
+    async fn kv_batch(&mut self, _: Vec<KvOp>) -> Result<(), StoreError> {
+        Err(StoreError::Unimplemented(WHAT))
+    }
     async fn purge(&mut self) -> Result<(), StoreError> {
         Err(StoreError::Unimplemented(WHAT))
     }
@@ -168,6 +171,7 @@ mod tests {
         assert!(s.kv_get("n", "k").await.is_err());
         assert!(s.kv_list("n", "").await.is_err());
         assert!(s.kv_delete("n", "k").await.is_err());
+        assert!(s.kv_batch(vec![]).await.is_err());
         assert!(s.purge().await.is_err());
     }
 

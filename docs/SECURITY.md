@@ -24,6 +24,9 @@ T1 Over-reaching agent (reads beyond task, exfiltrates) · T2 Malicious MCP clie
   - In v0.1, forget is reliable against anyone who gets the current device state after the forget. It is not reliable against older copies of the disk.
   - Mitigation planned for v0.2: key epochs (see ROADMAP).
 - **Retained key files.** Changing the passphrase rewrites the key file. A copy of the *old* key file still opens with the old passphrase, so delete old copies (backups, sync folders).
+- **Door unlock.** `tabelion door` reads the passphrase from `TABELION_PASSPHRASE`, which ends up in the MCP client's config file. Until the keychain provider ships (macOS Keychain / Secure Enclave), protect that file like the passphrase itself.
+- **Write-after-respond window.** A door response is sent before its ledger entry commits (NEVER-BREAK §3). A crash in between loses that entry; the window is one writer batch. Failed writes close the door.
+- **Rate limits restart.** Per-minute rate windows are in memory; call counts persist.
 - **Legacy data.** Memories written before schema v2 (SPEC-01 development builds) are not sealed per object and cannot be crypto-shredded.
 
 ## Out of scope (v0.1)

@@ -5,8 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tabelion-core = { path = "../tabelion-core" }
+tabelion-ledger = { path = "../tabelion-ledger" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
+rmcp = { version = "3.8", default-features = false, features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-std"] }
+regex = "1"
+libsodium-rs = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+rmcp = { version = "3.8", default-features = false, features = ["server", "client", "transport-io"] }
+tempfile = "3"
+criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+
+[[bench]]
+name = "door_calls"
+harness = false

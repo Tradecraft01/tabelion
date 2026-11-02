@@ -1,0 +1,21 @@
+# Door conformance suite (`tabelion.v1`)
+
+NEVER-BREAK §5: any client integration must pass this. Each case below is a protocol-level
+expectation; `main.rs` checks them through a real MCP client (rmcp) over an in-memory transport.
+To check another client, replay the same calls through it against `tabelion door` and compare.
+
+| # | Behaviour | Expected |
+|---|-----------|----------|
+| C1 | `initialize` | `serverInfo.name = "tabelion.v1"`, `capabilities.tools` present, instructions mention default deny |
+| C2 | `tools/list` | exactly the tools of `docs/door/tools.v1.json`, same names and `inputSchema` |
+| C3 | Unidentified client calls any tool but `request_grant` | `isError: true`, `structuredContent = {"error":"access_denied","reason":"unknown_agent"}`, no data |
+| C4 | Unidentified client calls `request_grant` | `isError: false`, `status: "pending"` |
+| C5 | Identified agent without a grant | `access_denied` / `no_grant`; never a protocol error |
+| C6 | Agent with a read grant calls `search_context` | `isError: false`; `structuredContent.results[*]` carry `memory_id, content, labels, memory_type, confidence, provenance, accepted_at`; every result's labels ⊆ the grant's labels; the text content is the same JSON |
+| C7 | Arguments violating the schema (missing required, unknown property, out of range) | `isError: true`, `{"error":"invalid_request","reason":"invalid_arguments"}` |
+| C8 | Unknown tool name | `isError: true`, `{"error":"invalid_request","reason":"unknown_tool"}` (a tool result, not a JSON-RPC error) |
+| C9 | Every `tools/call` above | exactly one new ledger entry (refusals as `access_denied`), chain verifies with the device key |
+
+Refusal reasons (stable codes): `unknown_agent`, `no_grant`, `op_not_granted`,
+`label_not_granted`, `not_in_scope`, `rate_limited`, `count_exhausted`, `invalid_arguments`,
+`unknown_tool`, `internal_error`, `ledger_unavailable`.
