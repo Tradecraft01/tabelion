@@ -1,0 +1,34 @@
+#![allow(dead_code)]
+
+use tabelion_core::*;
+
+pub fn l(s: &str) -> Label {
+    Label::new(s).expect("label")
+}
+
+pub fn vkey() -> VaultKey {
+    VaultKey::from_bytes([0x11; 32])
+}
+
+pub fn file_store(dir: &std::path::Path, key: &VaultKey) -> SqliteStore {
+    SqliteStore::open(dir.join("vault.db"), &key.db_key().expect("db key")).expect("open")
+}
+
+pub fn mem_store(key: &VaultKey) -> SqliteStore {
+    SqliteStore::open_in_memory(&key.db_key().expect("db key")).expect("open")
+}
+
+pub fn new_memory(content: &str, labels: &[&str]) -> NewMemory {
+    NewMemory {
+        memory_type: MemoryType::Fact,
+        content: content.into(),
+        labels: labels.iter().map(|s| l(s)).collect(),
+        provenance: Provenance {
+            source: "manual".into(),
+            actor: "owner".into(),
+            ts: 1,
+            derivation: "verbatim".into(),
+        },
+        confidence: 0.9,
+    }
+}
