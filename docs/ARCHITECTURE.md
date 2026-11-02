@@ -40,6 +40,8 @@ Local-first. Server never sees plaintext. Every AI read/write goes through one d
 | LedgerEntry | seq, ts, actor, op, object_ids[], content_hash, prev_hash, sig | append-only |
 | Event | seq, ts, kind, payload(enc), schema_version | the log itself |
 
+**Invariant: events carry no `space_id`.** An event belongs to a space only through its storage key `(space_id, seq)`. Each space has its own gap-free `seq`, starting at 1. The payload envelope's associated data binds the ciphertext to `(space_id, seq, ts, schema_version, kind)`, so an event copied to another space or position fails to decrypt. Code that moves events (sync, export, import) must therefore carry the space id alongside them and must never re-sequence them. Adding `space_id` to `Event` would be an event-schema change (NEVER-BREAK §1).
+
 ## 3. Keys
 - master_key: Argon2id(passphrase) or OS keychain / passkey-derived.
 - space_key per space, wrapped per member (X25519 sealed box). object_key per object, wrapped by space_key.
@@ -70,6 +72,8 @@ Parsers: ChatGPT export, Claude export (v1); Gemini, Copilot (v1.5). Pipeline: p
 
 ## 7. Sync (v1.5)
 Encrypted CRDT ops (Automerge) for small objects; content-addressed encrypted blobs for documents. Relay stores ciphertext only. EU providers, EU entity. Self-host via the same binary.
+
+**Server-side stores and search (ADR-0004).** A server-side store never receives plaintext search text. The `Store` search index (`apply_index` upserts, `search`) is the only plaintext the trait carries, and only device stores (SQLCipher) accept it. `PostgresStore` returns `Unsupported` for `search` and for plaintext index upserts unless the node holds the space key (`KeyCustody::HoldsSpaceKey`: a self-hosted or hosted-EU node with customer-held keys). Relays and zero-knowledge hosted nodes are `KeyCustody::ZeroKnowledge`. Search runs on the device, and the door answers from the device's index.
 
 ## 8. Deployment modes
 | Mode | Who | Runs where |

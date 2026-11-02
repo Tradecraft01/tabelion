@@ -25,5 +25,5 @@ pub use ids::{AgentId, GrantId, MemberId, MemoryId, SpaceId};
 pub use key::{DbKey, PayloadKey, VaultKey};
 pub use model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind};
 pub use projection::{Grant, Member, Memory, MemoryStatus, Space, SpaceState};
-pub use store::{PostgresStore, Snapshot, SqliteStore, Store, StoreError};
+pub use store::{KeyCustody, PostgresStore, Snapshot, SqliteStore, Store, StoreError};
 pub use vault::{NewGrant, NewMemory, Vault};

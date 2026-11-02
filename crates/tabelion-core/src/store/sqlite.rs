@@ -2,6 +2,7 @@
 //! raw 32-byte key; event and snapshot payloads are additionally sealed in envelopes.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
@@ -100,8 +101,11 @@ fn fts_query(text: &str) -> Option<String> {
 }
 
 /// SQLCipher-backed store.
+///
+/// rusqlite is blocking, so every call runs on tokio's blocking pool (ADR-0005). Outside a
+/// tokio runtime the call runs inline on the current thread.
 pub struct SqliteStore {
-    conn: Connection,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -154,24 +158,72 @@ impl SqliteStore {
             STORE_SCHEMA => {}
             other => return Err(StoreError::UnsupportedSchema(other)),
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
-    fn head_conn(conn: &Connection, space: &SpaceId) -> Result<u64, StoreError> {
-        let h: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE space_id = ?1",
-                params![space.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(be)?;
-        to_u64(h)
+    async fn run<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        let job = move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StoreError::Backend("connection lock poisoned".into()))?;
+            f(&mut guard)
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => h
+                .spawn_blocking(job)
+                .await
+                .map_err(|_| StoreError::Backend("blocking task failed".into()))?,
+            Err(_) => job(),
+        }
     }
+}
+
+fn head_conn(conn: &Connection, space: &SpaceId) -> Result<u64, StoreError> {
+    let h: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE space_id = ?1",
+            params![space.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(be)?;
+    to_u64(h)
 }
 
 type EventRow = (i64, i64, String, i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
 
-impl Store for SqliteStore {
+/// The blocking implementation; [`SqliteStore`] runs these on the blocking pool.
+trait Blocking {
+    fn append(&mut self, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError>;
+    fn read_from(&self, space: &SpaceId, from_seq: u64) -> Result<Vec<Event>, StoreError>;
+    fn head(&self, space: &SpaceId) -> Result<u64, StoreError>;
+    fn spaces(&self) -> Result<Vec<SpaceId>, StoreError>;
+    fn save_snapshot(&mut self, space: &SpaceId, s: &Snapshot) -> Result<(), StoreError>;
+    fn load_snapshot(&self, space: &SpaceId) -> Result<Option<Snapshot>, StoreError>;
+    fn apply_index(
+        &mut self,
+        space: &SpaceId,
+        through_seq: u64,
+        ops: &[IndexOp],
+    ) -> Result<(), StoreError>;
+    fn reset_index(&mut self, space: &SpaceId) -> Result<(), StoreError>;
+    fn index_seq(&self, space: &SpaceId) -> Result<u64, StoreError>;
+    fn search(
+        &self,
+        space: &SpaceId,
+        labels: &[Label],
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, StoreError>;
+}
+
+impl Blocking for Connection {
     fn append(&mut self, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError> {
         let first = events.first().ok_or(StoreError::EmptyAppend)?;
         if events
@@ -181,10 +233,9 @@ impl Store for SqliteStore {
             return Err(StoreError::NonContiguous);
         }
         let tx = self
-            .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(be)?;
-        let head = Self::head_conn(&tx, space)?;
+        let head = head_conn(&tx, space)?;
         let expected = head.saturating_add(1);
         if first.seq != expected {
             return Err(StoreError::SeqConflict {
@@ -224,7 +275,6 @@ impl Store for SqliteStore {
 
     fn read_from(&self, space: &SpaceId, from_seq: u64) -> Result<Vec<Event>, StoreError> {
         let mut stmt = self
-            .conn
             .prepare_cached(
                 "SELECT seq, ts, kind, schema_version, env_v, alg, kid, nonce, ct
                  FROM events WHERE space_id = ?1 AND seq >= ?2 ORDER BY seq",
@@ -267,12 +317,11 @@ impl Store for SqliteStore {
     }
 
     fn head(&self, space: &SpaceId) -> Result<u64, StoreError> {
-        Self::head_conn(&self.conn, space)
+        head_conn(self, space)
     }
 
     fn spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
         let mut stmt = self
-            .conn
             .prepare_cached("SELECT DISTINCT space_id FROM events ORDER BY space_id")
             .map_err(be)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(be)?;
@@ -285,30 +334,28 @@ impl Store for SqliteStore {
     }
 
     fn save_snapshot(&mut self, space: &SpaceId, s: &Snapshot) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "INSERT INTO snapshots (space_id, seq, env_v, alg, kid, nonce, ct)
+        self.execute(
+            "INSERT INTO snapshots (space_id, seq, env_v, alg, kid, nonce, ct)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(space_id) DO UPDATE SET
                    seq = excluded.seq, env_v = excluded.env_v, alg = excluded.alg,
                    kid = excluded.kid, nonce = excluded.nonce, ct = excluded.ct",
-                params![
-                    space.to_string(),
-                    to_i64(s.seq)?,
-                    s.state.v,
-                    s.state.alg,
-                    &s.state.kid[..],
-                    s.state.nonce,
-                    s.state.ct
-                ],
-            )
-            .map_err(be)?;
+            params![
+                space.to_string(),
+                to_i64(s.seq)?,
+                s.state.v,
+                s.state.alg,
+                &s.state.kid[..],
+                s.state.nonce,
+                s.state.ct
+            ],
+        )
+        .map_err(be)?;
         Ok(())
     }
 
     fn load_snapshot(&self, space: &SpaceId) -> Result<Option<Snapshot>, StoreError> {
         let row = self
-            .conn
             .query_row(
                 "SELECT seq, env_v, alg, kid, nonce, ct FROM snapshots WHERE space_id = ?1",
                 params![space.to_string()],
@@ -348,7 +395,6 @@ impl Store for SqliteStore {
     ) -> Result<(), StoreError> {
         let sid = space.to_string();
         let tx = self
-            .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(be)?;
         for op in ops {
@@ -406,7 +452,6 @@ impl Store for SqliteStore {
     fn reset_index(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         let sid = space.to_string();
         let tx = self
-            .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(be)?;
         tx.execute(
@@ -424,7 +469,6 @@ impl Store for SqliteStore {
 
     fn index_seq(&self, space: &SpaceId) -> Result<u64, StoreError> {
         let s: Option<i64> = self
-            .conn
             .query_row(
                 "SELECT seq FROM index_state WHERE space_id = ?1",
                 params![space.to_string()],
@@ -480,7 +524,7 @@ impl Store for SqliteStore {
         args.push(limit.into());
         sql.push_str(&format!("LIMIT ?{}", args.len()));
 
-        let mut stmt = self.conn.prepare(&sql).map_err(be)?;
+        let mut stmt = self.prepare(&sql).map_err(be)?;
         let rows = stmt
             .query_map(params_from_iter(args.iter()), |r| r.get::<_, String>(0))
             .map_err(be)?;
@@ -493,6 +537,64 @@ impl Store for SqliteStore {
             );
         }
         Ok(out)
+    }
+}
+
+impl Store for SqliteStore {
+    async fn append(&mut self, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError> {
+        let (space, events) = (*space, events.to_vec());
+        self.run(move |c| Blocking::append(c, &space, &events))
+            .await
+    }
+    async fn read_from(&self, space: &SpaceId, from_seq: u64) -> Result<Vec<Event>, StoreError> {
+        let space = *space;
+        self.run(move |c| Blocking::read_from(c, &space, from_seq))
+            .await
+    }
+    async fn head(&self, space: &SpaceId) -> Result<u64, StoreError> {
+        let space = *space;
+        self.run(move |c| Blocking::head(c, &space)).await
+    }
+    async fn spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
+        self.run(|c| Blocking::spaces(c)).await
+    }
+    async fn save_snapshot(&mut self, space: &SpaceId, s: &Snapshot) -> Result<(), StoreError> {
+        let (space, s) = (*space, s.clone());
+        self.run(move |c| Blocking::save_snapshot(c, &space, &s))
+            .await
+    }
+    async fn load_snapshot(&self, space: &SpaceId) -> Result<Option<Snapshot>, StoreError> {
+        let space = *space;
+        self.run(move |c| Blocking::load_snapshot(c, &space)).await
+    }
+    async fn apply_index(
+        &mut self,
+        space: &SpaceId,
+        through_seq: u64,
+        ops: &[IndexOp],
+    ) -> Result<(), StoreError> {
+        let (space, ops) = (*space, ops.to_vec());
+        self.run(move |c| Blocking::apply_index(c, &space, through_seq, &ops))
+            .await
+    }
+    async fn reset_index(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        let space = *space;
+        self.run(move |c| Blocking::reset_index(c, &space)).await
+    }
+    async fn index_seq(&self, space: &SpaceId) -> Result<u64, StoreError> {
+        let space = *space;
+        self.run(move |c| Blocking::index_seq(c, &space)).await
+    }
+    async fn search(
+        &self,
+        space: &SpaceId,
+        labels: &[Label],
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, StoreError> {
+        let (space, labels, text) = (*space, labels.to_vec(), text.to_owned());
+        self.run(move |c| Blocking::search(c, &space, &labels, &text, limit))
+            .await
     }
 }
 
@@ -514,13 +616,25 @@ mod tests {
     fn events_table_is_append_only() {
         let s = SqliteStore::open_in_memory(&DbKey::from_bytes([1; 32])).expect("open");
         s.conn
+            .lock()
+            .expect("lock")
             .execute(
                 "INSERT INTO events VALUES ('s', 1, 0, 'PolicySet', 1, 1, 1, x'00', x'00', x'00')",
                 [],
             )
             .expect("insert");
-        assert!(s.conn.execute("UPDATE events SET ts = 5", []).is_err());
-        assert!(s.conn.execute("DELETE FROM events", []).is_err());
+        assert!(s
+            .conn
+            .lock()
+            .expect("lock")
+            .execute("UPDATE events SET ts = 5", [])
+            .is_err());
+        assert!(s
+            .conn
+            .lock()
+            .expect("lock")
+            .execute("DELETE FROM events", [])
+            .is_err());
     }
 
     #[test]
@@ -531,6 +645,8 @@ mod tests {
         {
             let s = SqliteStore::open(&p, &k).expect("open");
             s.conn
+                .lock()
+                .expect("lock")
                 .execute_batch("PRAGMA user_version = 99;")
                 .expect("bump");
         }

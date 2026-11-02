@@ -2,7 +2,9 @@
 //!
 //! Business logic only talks to [`Store`]; no backend-specific SQL lives outside this module.
 //! Events and snapshots cross the trait boundary as ciphertext. The search index is the only
-//! plaintext the trait carries; see SPEC-01-REPORT for the server-side implication.
+//! plaintext the trait carries; server-side stores refuse it (ADR-0004).
+
+use std::future::Future;
 
 use thiserror::Error;
 
@@ -15,7 +17,7 @@ use crate::projection::IndexOp;
 pub mod postgres;
 pub mod sqlite;
 
-pub use postgres::PostgresStore;
+pub use postgres::{KeyCustody, PostgresStore};
 pub use sqlite::SqliteStore;
 
 /// Storage failures. Messages carry no payload data.
@@ -44,6 +46,10 @@ pub enum StoreError {
     /// Stored data failed to decode.
     #[error("corrupt store: {0}")]
     Corrupt(&'static str),
+    /// The operation is refused by design on this backend (e.g. plaintext search on a
+    /// zero-knowledge server store, ADR-0004).
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
     /// Backend not implemented yet.
     #[error("unimplemented: {0}")]
     Unimplemented(&'static str),
@@ -62,47 +68,70 @@ pub struct Snapshot {
 }
 
 /// Persistence for the event log, projection snapshots and the search index.
-pub trait Store {
+///
+/// Async since ADR-0005: methods return `Send` futures so the door and sync can drive any
+/// backend from a multi-threaded runtime. Blocking backends (SQLite) offload to a blocking pool.
+pub trait Store: Send + Sync {
     /// Atomically append `events` to `space`'s log. The first event's `seq` must equal the
     /// current head + 1 and the batch must be contiguous. Returns the new head.
-    fn append(&mut self, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError>;
+    fn append(
+        &mut self,
+        space: &SpaceId,
+        events: &[Event],
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Events of `space` with `seq >= from_seq`, in order.
-    fn read_from(&self, space: &SpaceId, from_seq: u64) -> Result<Vec<Event>, StoreError>;
+    fn read_from(
+        &self,
+        space: &SpaceId,
+        from_seq: u64,
+    ) -> impl Future<Output = Result<Vec<Event>, StoreError>> + Send;
 
     /// Highest `seq` in `space` (0 if empty).
-    fn head(&self, space: &SpaceId) -> Result<u64, StoreError>;
+    fn head(&self, space: &SpaceId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// All spaces with at least one event, ordered by id.
-    fn spaces(&self) -> Result<Vec<SpaceId>, StoreError>;
+    fn spaces(&self) -> impl Future<Output = Result<Vec<SpaceId>, StoreError>> + Send;
 
     /// Replace the snapshot of `space`.
-    fn save_snapshot(&mut self, space: &SpaceId, snapshot: &Snapshot) -> Result<(), StoreError>;
+    fn save_snapshot(
+        &mut self,
+        space: &SpaceId,
+        snapshot: &Snapshot,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Latest snapshot of `space`, if any.
-    fn load_snapshot(&self, space: &SpaceId) -> Result<Option<Snapshot>, StoreError>;
+    fn load_snapshot(
+        &self,
+        space: &SpaceId,
+    ) -> impl Future<Output = Result<Option<Snapshot>, StoreError>> + Send;
 
     /// Atomically apply index changes and record that the index reflects `through_seq`.
+    /// Zero-knowledge backends reject `Upsert` (plaintext) with `Unsupported` (ADR-0004).
     fn apply_index(
         &mut self,
         space: &SpaceId,
         through_seq: u64,
         ops: &[IndexOp],
-    ) -> Result<(), StoreError>;
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Drop all index entries for `space` and reset its index sequence to 0.
-    fn reset_index(&mut self, space: &SpaceId) -> Result<(), StoreError>;
+    fn reset_index(
+        &mut self,
+        space: &SpaceId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Sequence number the index of `space` reflects (0 if never indexed).
-    fn index_seq(&self, space: &SpaceId) -> Result<u64, StoreError>;
+    fn index_seq(&self, space: &SpaceId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Indexed memories in `space` carrying *all* `labels` and matching every term of `text`
     /// (empty text = label filter only). Ranked by relevance, then id. At most `limit` results.
+    /// Zero-knowledge backends return `Unsupported` (ADR-0004).
     fn search(
         &self,
         space: &SpaceId,
         labels: &[Label],
         text: &str,
         limit: usize,
-    ) -> Result<Vec<MemoryId>, StoreError>;
+    ) -> impl Future<Output = Result<Vec<MemoryId>, StoreError>> + Send;
 }

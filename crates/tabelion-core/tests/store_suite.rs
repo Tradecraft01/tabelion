@@ -42,54 +42,57 @@ fn up(id: MemoryId, labels: &[&str], text: &str) -> IndexOp {
 mod cases {
     use super::*;
 
-    pub fn empty_store<S: Store>(s: S) {
+    pub async fn empty_store<S: Store>(s: S) {
         let sp = SpaceId::new();
-        assert!(s.spaces().expect("spaces").is_empty());
-        assert_eq!(s.head(&sp).expect("head"), 0);
-        assert!(s.read_from(&sp, 1).expect("read").is_empty());
-        assert!(s.load_snapshot(&sp).expect("snap").is_none());
-        assert_eq!(s.index_seq(&sp).expect("iseq"), 0);
-        assert!(s.search(&sp, &[], "", 10).expect("search").is_empty());
+        assert!(s.spaces().await.expect("spaces").is_empty());
+        assert_eq!(s.head(&sp).await.expect("head"), 0);
+        assert!(s.read_from(&sp, 1).await.expect("read").is_empty());
+        assert!(s.load_snapshot(&sp).await.expect("snap").is_none());
+        assert_eq!(s.index_seq(&sp).await.expect("iseq"), 0);
+        assert!(s.search(&sp, &[], "", 10).await.expect("search").is_empty());
     }
 
-    pub fn append_and_read<S: Store>(mut s: S) {
+    pub async fn append_and_read<S: Store>(mut s: S) {
         let sp = SpaceId::new();
         let batch = evs(&sp, 1, 5);
-        assert_eq!(s.append(&sp, &batch).expect("append"), 5);
-        assert_eq!(s.head(&sp).expect("head"), 5);
-        assert_eq!(s.read_from(&sp, 1).expect("read"), batch);
-        assert_eq!(s.read_from(&sp, 4).expect("read"), batch[3..].to_vec());
-        assert!(s.read_from(&sp, 6).expect("read").is_empty());
-        assert_eq!(s.append(&sp, &evs(&sp, 6, 6)).expect("append"), 6);
-        assert_eq!(s.spaces().expect("spaces"), vec![sp]);
+        assert_eq!(s.append(&sp, &batch).await.expect("append"), 5);
+        assert_eq!(s.head(&sp).await.expect("head"), 5);
+        assert_eq!(s.read_from(&sp, 1).await.expect("read"), batch);
+        assert_eq!(
+            s.read_from(&sp, 4).await.expect("read"),
+            batch[3..].to_vec()
+        );
+        assert!(s.read_from(&sp, 6).await.expect("read").is_empty());
+        assert_eq!(s.append(&sp, &evs(&sp, 6, 6)).await.expect("append"), 6);
+        assert_eq!(s.spaces().await.expect("spaces"), vec![sp]);
     }
 
-    pub fn seq_is_per_space<S: Store>(mut s: S) {
+    pub async fn seq_is_per_space<S: Store>(mut s: S) {
         let a = SpaceId::new();
         let b = SpaceId::new();
-        s.append(&a, &evs(&a, 1, 3)).expect("a");
-        s.append(&b, &evs(&b, 1, 2)).expect("b");
-        assert_eq!(s.head(&a).expect("ha"), 3);
-        assert_eq!(s.head(&b).expect("hb"), 2);
-        assert_eq!(s.read_from(&b, 1).expect("rb").len(), 2);
+        s.append(&a, &evs(&a, 1, 3)).await.expect("a");
+        s.append(&b, &evs(&b, 1, 2)).await.expect("b");
+        assert_eq!(s.head(&a).await.expect("ha"), 3);
+        assert_eq!(s.head(&b).await.expect("hb"), 2);
+        assert_eq!(s.read_from(&b, 1).await.expect("rb").len(), 2);
         let mut want = vec![a, b];
         want.sort();
-        assert_eq!(s.spaces().expect("spaces"), want);
+        assert_eq!(s.spaces().await.expect("spaces"), want);
     }
 
-    pub fn rejects_bad_appends<S: Store>(mut s: S) {
+    pub async fn rejects_bad_appends<S: Store>(mut s: S) {
         let sp = SpaceId::new();
-        assert_eq!(s.append(&sp, &[]), Err(StoreError::EmptyAppend));
+        assert_eq!(s.append(&sp, &[]).await, Err(StoreError::EmptyAppend));
         assert_eq!(
-            s.append(&sp, &evs(&sp, 2, 2)),
+            s.append(&sp, &evs(&sp, 2, 2)).await,
             Err(StoreError::SeqConflict {
                 expected: 1,
                 got: 2
             })
         );
-        s.append(&sp, &evs(&sp, 1, 2)).expect("append");
+        s.append(&sp, &evs(&sp, 1, 2)).await.expect("append");
         assert_eq!(
-            s.append(&sp, &evs(&sp, 2, 2)),
+            s.append(&sp, &evs(&sp, 2, 2)).await,
             Err(StoreError::SeqConflict {
                 expected: 3,
                 got: 2
@@ -97,30 +100,34 @@ mod cases {
         );
         let mut gap = evs(&sp, 3, 3);
         gap.push(ev(&sp, 5));
-        assert_eq!(s.append(&sp, &gap), Err(StoreError::NonContiguous));
+        assert_eq!(s.append(&sp, &gap).await, Err(StoreError::NonContiguous));
         assert_eq!(
-            s.head(&sp).expect("head"),
+            s.head(&sp).await.expect("head"),
             2,
             "rejected batches leave no trace"
         );
     }
 
-    pub fn snapshots<S: Store>(mut s: S) {
+    pub async fn snapshots<S: Store>(mut s: S) {
         let sp = SpaceId::new();
         let mk = |seq: u64| Snapshot {
             seq,
             state: Encrypted::seal(&pk(), b"state", b"ad").expect("seal"),
         };
         let first = mk(3);
-        s.save_snapshot(&sp, &first).expect("save");
-        assert_eq!(s.load_snapshot(&sp).expect("load"), Some(first));
+        s.save_snapshot(&sp, &first).await.expect("save");
+        assert_eq!(s.load_snapshot(&sp).await.expect("load"), Some(first));
         let second = mk(7);
-        s.save_snapshot(&sp, &second).expect("replace");
-        assert_eq!(s.load_snapshot(&sp).expect("load"), Some(second));
-        assert!(s.load_snapshot(&SpaceId::new()).expect("other").is_none());
+        s.save_snapshot(&sp, &second).await.expect("replace");
+        assert_eq!(s.load_snapshot(&sp).await.expect("load"), Some(second));
+        assert!(s
+            .load_snapshot(&SpaceId::new())
+            .await
+            .expect("other")
+            .is_none());
     }
 
-    pub fn index_and_search<S: Store>(mut s: S) {
+    pub async fn index_and_search<S: Store>(mut s: S) {
         let sp = SpaceId::new();
         let other = SpaceId::new();
         let (tea, coffee, run) = (MemoryId::new(), MemoryId::new(), MemoryId::new());
@@ -133,34 +140,50 @@ mod cases {
                 up(run, &["health"], "Runs 5k on Sundays"),
             ],
         )
+        .await
         .expect("index");
         s.apply_index(&other, 1, &[up(MemoryId::new(), &["food"], "tea ceremony")])
+            .await
             .expect("index other");
-        assert_eq!(s.index_seq(&sp).expect("iseq"), 4);
+        assert_eq!(s.index_seq(&sp).await.expect("iseq"), 4);
 
-        assert_eq!(s.search(&sp, &[], "tea", 10).expect("q"), vec![tea]);
-        assert_eq!(s.search(&sp, &[], "TEA morning", 10).expect("q"), vec![tea]);
+        assert_eq!(s.search(&sp, &[], "tea", 10).await.expect("q"), vec![tea]);
+        assert_eq!(
+            s.search(&sp, &[], "TEA morning", 10).await.expect("q"),
+            vec![tea]
+        );
         assert!(
-            s.search(&sp, &[], "tea sunday", 10).expect("q").is_empty(),
+            s.search(&sp, &[], "tea sunday", 10)
+                .await
+                .expect("q")
+                .is_empty(),
             "terms are AND-ed"
         );
-        let mut food = s.search(&sp, &[l("food")], "", 10).expect("q");
+        let mut food = s.search(&sp, &[l("food")], "", 10).await.expect("q");
         food.sort();
         let mut want = vec![tea, coffee];
         want.sort();
         assert_eq!(food, want);
         assert_eq!(
-            s.search(&sp, &[l("food"), l("health")], "", 10).expect("q"),
+            s.search(&sp, &[l("food"), l("health")], "", 10)
+                .await
+                .expect("q"),
             vec![tea],
             "all labels required"
         );
         assert_eq!(
-            s.search(&sp, &[l("health")], "sundays", 10).expect("q"),
+            s.search(&sp, &[l("health")], "sundays", 10)
+                .await
+                .expect("q"),
             vec![run]
         );
-        assert!(s.search(&sp, &[l("work")], "", 10).expect("q").is_empty());
-        assert_eq!(s.search(&sp, &[], "", 10).expect("q").len(), 3);
-        assert_eq!(s.search(&sp, &[], "", 2).expect("q").len(), 2);
+        assert!(s
+            .search(&sp, &[l("work")], "", 10)
+            .await
+            .expect("q")
+            .is_empty());
+        assert_eq!(s.search(&sp, &[], "", 10).await.expect("q").len(), 3);
+        assert_eq!(s.search(&sp, &[], "", 2).await.expect("q").len(), 2);
         // Query syntax in user text is inert.
         for hostile in [
             "\"",
@@ -172,23 +195,27 @@ mod cases {
             "-tea",
         ] {
             s.search(&sp, &[], hostile, 10)
+                .await
                 .expect("hostile query must not error");
         }
         assert!(s
             .search(&sp, &[], "tea OR coffee", 10)
+            .await
             .expect("q")
             .is_empty());
 
         // Upsert replaces text and labels; remove drops it.
         s.apply_index(&sp, 5, &[up(tea, &["drink"], "Prefers oolong")])
+            .await
             .expect("replace");
-        assert!(s.search(&sp, &[], "green", 10).expect("q").is_empty());
+        assert!(s.search(&sp, &[], "green", 10).await.expect("q").is_empty());
         assert_eq!(
-            s.search(&sp, &[l("drink")], "oolong", 10).expect("q"),
+            s.search(&sp, &[l("drink")], "oolong", 10).await.expect("q"),
             vec![tea]
         );
         assert!(s
             .search(&sp, &[l("food"), l("health")], "", 10)
+            .await
             .expect("q")
             .is_empty());
         s.apply_index(
@@ -201,15 +228,20 @@ mod cases {
                 },
             ],
         )
+        .await
         .expect("remove");
-        assert!(s.search(&sp, &[], "oolong", 10).expect("q").is_empty());
-        assert_eq!(s.index_seq(&sp).expect("iseq"), 6);
+        assert!(s
+            .search(&sp, &[], "oolong", 10)
+            .await
+            .expect("q")
+            .is_empty());
+        assert_eq!(s.index_seq(&sp).await.expect("iseq"), 6);
 
         // Reset is per space.
-        s.reset_index(&sp).expect("reset");
-        assert_eq!(s.index_seq(&sp).expect("iseq"), 0);
-        assert!(s.search(&sp, &[], "", 10).expect("q").is_empty());
-        assert_eq!(s.search(&other, &[], "tea", 10).expect("q").len(), 1);
+        s.reset_index(&sp).await.expect("reset");
+        assert_eq!(s.index_seq(&sp).await.expect("iseq"), 0);
+        assert!(s.search(&sp, &[], "", 10).await.expect("q").is_empty());
+        assert_eq!(s.search(&other, &[], "tea", 10).await.expect("q").len(), 1);
     }
 }
 
@@ -217,12 +249,12 @@ macro_rules! store_suite {
     ($m:ident, $make:expr $(, #[$attr:meta])?) => {
         mod $m {
             use super::*;
-            $(#[$attr])? #[test] fn empty_store() { let (s, _g) = $make; cases::empty_store(s) }
-            $(#[$attr])? #[test] fn append_and_read() { let (s, _g) = $make; cases::append_and_read(s) }
-            $(#[$attr])? #[test] fn seq_is_per_space() { let (s, _g) = $make; cases::seq_is_per_space(s) }
-            $(#[$attr])? #[test] fn rejects_bad_appends() { let (s, _g) = $make; cases::rejects_bad_appends(s) }
-            $(#[$attr])? #[test] fn snapshots() { let (s, _g) = $make; cases::snapshots(s) }
-            $(#[$attr])? #[test] fn index_and_search() { let (s, _g) = $make; cases::index_and_search(s) }
+            $(#[$attr])? #[tokio::test] async fn empty_store() { let (s, _g) = $make; cases::empty_store(s).await }
+            $(#[$attr])? #[tokio::test] async fn append_and_read() { let (s, _g) = $make; cases::append_and_read(s).await }
+            $(#[$attr])? #[tokio::test] async fn seq_is_per_space() { let (s, _g) = $make; cases::seq_is_per_space(s).await }
+            $(#[$attr])? #[tokio::test] async fn rejects_bad_appends() { let (s, _g) = $make; cases::rejects_bad_appends(s).await }
+            $(#[$attr])? #[tokio::test] async fn snapshots() { let (s, _g) = $make; cases::snapshots(s).await }
+            $(#[$attr])? #[tokio::test] async fn index_and_search() { let (s, _g) = $make; cases::index_and_search(s).await }
         }
     };
 }

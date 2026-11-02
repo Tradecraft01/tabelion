@@ -32,9 +32,10 @@ fn load() -> (Fixture, VaultKey) {
     (f, key)
 }
 
-fn store_with(f: &Fixture, key: &VaultKey) -> SqliteStore {
+async fn store_with(f: &Fixture, key: &VaultKey) -> SqliteStore {
     let mut s = mem_store(key);
     s.append(&f.space_id, &f.events)
+        .await
         .expect("load fixture events");
     s
 }
@@ -51,8 +52,8 @@ fn v1_to_v2(kind: EventKind, mut v: serde_json::Value) -> Result<serde_json::Val
     Ok(v)
 }
 
-#[test]
-fn v1_fixture_is_v1() {
+#[tokio::test]
+async fn v1_fixture_is_v1() {
     let (f, _) = load();
     assert!(!f.events.is_empty());
     for e in &f.events {
@@ -62,10 +63,12 @@ fn v1_fixture_is_v1() {
     }
 }
 
-#[test]
-fn v1_fixture_loads_with_current_build() {
+#[tokio::test]
+async fn v1_fixture_loads_with_current_build() {
     let (f, key) = load();
-    let v = Vault::open(store_with(&f, &key), &key).expect("open");
+    let v = Vault::open(store_with(&f, &key).await, &key)
+        .await
+        .expect("open");
     assert_eq!(v.personal_space(), f.space_id);
     let st = v.state(&f.space_id).expect("state");
     assert_eq!(st.head, f.events.len() as u64);
@@ -78,18 +81,20 @@ fn v1_fixture_loads_with_current_build() {
         .all(|m| m.provenance.derivation == "verbatim"));
     assert_eq!(
         v.search(&f.space_id, &[l("health")], "tea", 10)
+            .await
             .expect("q")
             .len(),
         1
     );
 }
 
-#[test]
-fn v1_fixture_replays_through_simulated_v2_migration() {
+#[tokio::test]
+async fn v1_fixture_replays_through_simulated_v2_migration() {
     let (f, key) = load();
     let migrations = Migrations::new(2).with_step(1, v1_to_v2);
-    let mut v =
-        Vault::open_with_migrations(store_with(&f, &key), &key, migrations).expect("open v2");
+    let mut v = Vault::open_with_migrations(store_with(&f, &key).await, &key, migrations)
+        .await
+        .expect("open v2");
     let check = |v: &Vault<SqliteStore>| {
         let st = v.state(&f.space_id).expect("state");
         assert_eq!(st.memories.len(), 3);
@@ -106,16 +111,20 @@ fn v1_fixture_replays_through_simulated_v2_migration() {
         st.clone()
     };
     let first = check(&v);
-    v.rebuild().expect("rebuild through migration");
+    v.rebuild().await.expect("rebuild through migration");
     assert_eq!(check(&v), first);
     // Events themselves are untouched: the log still holds v1 ciphertext.
-    assert_eq!(v.store().read_from(&f.space_id, 1).expect("read"), f.events);
+    assert_eq!(
+        v.store().read_from(&f.space_id, 1).await.expect("read"),
+        f.events
+    );
 }
 
-#[test]
-fn missing_migration_step_is_an_explicit_error() {
+#[tokio::test]
+async fn missing_migration_step_is_an_explicit_error() {
     let (f, key) = load();
-    let err = Vault::open_with_migrations(store_with(&f, &key), &key, Migrations::new(2))
+    let err = Vault::open_with_migrations(store_with(&f, &key).await, &key, Migrations::new(2))
+        .await
         .expect_err("no 1->2 step");
     assert!(matches!(
         err,
@@ -126,23 +135,26 @@ fn missing_migration_step_is_an_explicit_error() {
     ));
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "generator: run once to (re)create the frozen v1 fixture"]
-fn generate_v1_fixture() {
+async fn generate_v1_fixture() {
     let vault_key = [0x5a; 32];
     let key = VaultKey::from_bytes(vault_key);
-    let mut v = Vault::init(mem_store(&key), &key).expect("init");
+    let mut v = Vault::init(mem_store(&key), &key).await.expect("init");
     let sp = v.personal_space();
     let a = v
         .propose_memory(&sp, new_memory("Prefers green tea", &["health", "food"]))
+        .await
         .expect("p");
-    v.accept_memory(&sp, a).expect("a");
+    v.accept_memory(&sp, a).await.expect("a");
     let b = v
         .propose_memory(&sp, new_memory("Old address", &["home"]))
+        .await
         .expect("p");
-    v.accept_memory(&sp, b).expect("a");
-    v.forget_memory(&sp, b).expect("f");
+    v.accept_memory(&sp, b).await.expect("a");
+    v.forget_memory(&sp, b).await.expect("f");
     v.propose_memory(&sp, new_memory("Pending review", &["work"]))
+        .await
         .expect("p");
     v.issue_grant(
         &sp,
@@ -162,10 +174,12 @@ fn generate_v1_fixture() {
             issued_by: v.owner(),
         },
     )
+    .await
     .expect("grant");
     v.set_policy(&sp, "review", serde_json::json!({"auto_accept": false}))
+        .await
         .expect("policy");
-    let events = v.store().read_from(&sp, 1).expect("read");
+    let events = v.store().read_from(&sp, 1).await.expect("read");
     let f = Fixture {
         note: "SPEC-01 frozen fixture: schema_version=1 events. Test key only. Do not regenerate."
             .into(),

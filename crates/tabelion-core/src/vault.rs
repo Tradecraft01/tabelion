@@ -87,8 +87,8 @@ impl<S: Store> std::fmt::Debug for Vault<S> {
 
 impl<S: Store> Vault<S> {
     /// Initialise an empty store: creates the personal space with one owner member.
-    pub fn init(mut store: S, key: &VaultKey) -> Result<Self> {
-        if !store.spaces()?.is_empty() {
+    pub async fn init(mut store: S, key: &VaultKey) -> Result<Self> {
+        if !store.spaces().await?.is_empty() {
             return Err(CoreError::AlreadyInitialised);
         }
         let pk = key.payload_key()?;
@@ -115,8 +115,8 @@ impl<S: Store> Vault<S> {
             state.apply(seq, ts, CURRENT_SCHEMA_VERSION, p)?;
             events.push(Event::seal(&space, seq, ts, p, &pk)?);
         }
-        store.append(&space, &events)?;
-        store.apply_index(&space, state.head, &[])?;
+        store.append(&space, &events).await?;
+        store.apply_index(&space, state.head, &[]).await?;
         tracing::info!(space = %space, "vault initialised");
         let mut spaces = BTreeMap::new();
         spaces.insert(space, state);
@@ -131,33 +131,35 @@ impl<S: Store> Vault<S> {
     }
 
     /// Open an initialised store: load snapshots, replay the tail, repair a stale index.
-    pub fn open(store: S, key: &VaultKey) -> Result<Self> {
-        Self::open_with_migrations(store, key, Migrations::current())
+    pub async fn open(store: S, key: &VaultKey) -> Result<Self> {
+        Self::open_with_migrations(store, key, Migrations::current()).await
     }
 
     /// [`Vault::open`] with an explicit migration chain (schema upgrades, fixture tests).
-    pub fn open_with_migrations(
+    pub async fn open_with_migrations(
         mut store: S,
         key: &VaultKey,
         migrations: Migrations,
     ) -> Result<Self> {
         let pk = key.payload_key()?;
         let mut spaces = BTreeMap::new();
-        for space in store.spaces()? {
-            let mut state = match store.load_snapshot(&space)? {
+        for space in store.spaces().await? {
+            let mut state = match store.load_snapshot(&space).await? {
                 Some(snap) => Self::decode_snapshot(&space, &snap, &pk).unwrap_or_else(|e| {
                     tracing::warn!(space = %space, error = %e, "snapshot unusable; replaying from scratch");
                     SpaceState::new(space)
                 }),
                 None => SpaceState::new(space),
             };
-            for e in store.read_from(&space, state.head + 1)? {
+            for e in store.read_from(&space, state.head + 1).await? {
                 state.apply_event(&e, &pk, &migrations)?;
             }
-            if store.index_seq(&space)? != state.head {
+            if store.index_seq(&space).await? != state.head {
                 tracing::info!(space = %space, "search index stale; rebuilding");
-                store.reset_index(&space)?;
-                store.apply_index(&space, state.head, &state.index_ops())?;
+                store.reset_index(&space).await?;
+                store
+                    .apply_index(&space, state.head, &state.index_ops())
+                    .await?;
             }
             spaces.insert(space, state);
         }
@@ -225,22 +227,24 @@ impl<S: Store> Vault<S> {
     }
 
     /// Validate, seal, append, project and index one event. Returns its `seq`.
-    fn commit(&mut self, space: &SpaceId, payload: EventPayload) -> Result<u64> {
+    async fn commit(&mut self, space: &SpaceId, payload: EventPayload) -> Result<u64> {
         let state = self.spaces.get_mut(space).ok_or(CoreError::UnknownSpace)?;
         state.validate(&payload)?;
         let seq = state.head + 1;
         let ts = now_millis();
         let event = Event::seal(space, seq, ts, &payload, &self.key)?;
-        self.store.append(space, std::slice::from_ref(&event))?;
+        self.store
+            .append(space, std::slice::from_ref(&event))
+            .await?;
         let ops = state.apply(seq, ts, event.schema_version, &payload)?;
         // A failure here leaves the index behind the log; `open()` detects and repairs it.
-        self.store.apply_index(space, seq, &ops)?;
+        self.store.apply_index(space, seq, &ops).await?;
         tracing::debug!(space = %space, seq, kind = event.kind.as_str(), "event committed");
         Ok(seq)
     }
 
     /// Add a member to `space`. Personal spaces accept exactly one member (the owner).
-    pub fn add_member(
+    pub async fn add_member(
         &mut self,
         space: &SpaceId,
         role: Role,
@@ -255,20 +259,22 @@ impl<S: Store> Vault<S> {
                 pubkey,
                 wrapped_space_key: None,
             }),
-        )?;
+        )
+        .await?;
         Ok(id)
     }
 
     /// Revoke a member.
-    pub fn revoke_member(&mut self, space: &SpaceId, member_id: MemberId) -> Result<u64> {
+    pub async fn revoke_member(&mut self, space: &SpaceId, member_id: MemberId) -> Result<u64> {
         self.commit(
             space,
             EventPayload::MemberRevoked(MemberRevoked { member_id }),
         )
+        .await
     }
 
     /// Propose a memory (enters the review queue as `Proposed`).
-    pub fn propose_memory(&mut self, space: &SpaceId, m: NewMemory) -> Result<MemoryId> {
+    pub async fn propose_memory(&mut self, space: &SpaceId, m: NewMemory) -> Result<MemoryId> {
         let id = MemoryId::new();
         self.commit(
             space,
@@ -280,28 +286,31 @@ impl<S: Store> Vault<S> {
                 provenance: m.provenance,
                 confidence: m.confidence,
             }),
-        )?;
+        )
+        .await?;
         Ok(id)
     }
 
     /// Accept a proposed memory (makes it searchable).
-    pub fn accept_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
+    pub async fn accept_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
         self.commit(
             space,
             EventPayload::MemoryAccepted(MemoryAccepted { memory_id }),
         )
+        .await
     }
 
     /// Forget a memory: tombstone event; content and labels leave the projection and the index.
-    pub fn forget_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
+    pub async fn forget_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
         self.commit(
             space,
             EventPayload::MemoryForgotten(MemoryForgotten { memory_id }),
         )
+        .await
     }
 
     /// Issue a grant.
-    pub fn issue_grant(&mut self, space: &SpaceId, g: NewGrant) -> Result<GrantId> {
+    pub async fn issue_grant(&mut self, space: &SpaceId, g: NewGrant) -> Result<GrantId> {
         let id = GrantId::new();
         self.commit(
             space,
@@ -314,17 +323,19 @@ impl<S: Store> Vault<S> {
                 limits: g.limits,
                 issued_by: g.issued_by,
             }),
-        )?;
+        )
+        .await?;
         Ok(id)
     }
 
     /// Revoke a grant.
-    pub fn revoke_grant(&mut self, space: &SpaceId, grant_id: GrantId) -> Result<u64> {
+    pub async fn revoke_grant(&mut self, space: &SpaceId, grant_id: GrantId) -> Result<u64> {
         self.commit(space, EventPayload::GrantRevoked(GrantRevoked { grant_id }))
+            .await
     }
 
     /// Set a policy value on `space`.
-    pub fn set_policy(
+    pub async fn set_policy(
         &mut self,
         space: &SpaceId,
         name: &str,
@@ -337,18 +348,20 @@ impl<S: Store> Vault<S> {
                 value,
             }),
         )
+        .await
     }
 
     /// Discard all projections and the search index and rebuild them by replaying every log
     /// from seq 1.
-    pub fn rebuild(&mut self) -> Result<()> {
+    pub async fn rebuild(&mut self) -> Result<()> {
         let mut rebuilt = BTreeMap::new();
-        for space in self.store.spaces()? {
-            let events = self.store.read_from(&space, 1)?;
+        for space in self.store.spaces().await? {
+            let events = self.store.read_from(&space, 1).await?;
             let state = crate::projection::replay(space, &events, &self.key, &self.migrations)?;
-            self.store.reset_index(&space)?;
+            self.store.reset_index(&space).await?;
             self.store
-                .apply_index(&space, state.head, &state.index_ops())?;
+                .apply_index(&space, state.head, &state.index_ops())
+                .await?;
             rebuilt.insert(space, state);
         }
         tracing::info!(spaces = rebuilt.len(), "projections rebuilt");
@@ -357,24 +370,26 @@ impl<S: Store> Vault<S> {
     }
 
     /// Persist an encrypted snapshot of every space's projection.
-    pub fn snapshot(&mut self) -> Result<()> {
+    pub async fn snapshot(&mut self) -> Result<()> {
         for (space, state) in &self.spaces {
             let pt =
                 Zeroizing::new(serde_json::to_vec(state).map_err(|_| CoreError::SnapshotCodec)?);
             let enc = Encrypted::seal(&self.key, &pt, &snapshot_ad(space, state.head))?;
-            self.store.save_snapshot(
-                space,
-                &Snapshot {
-                    seq: state.head,
-                    state: enc,
-                },
-            )?;
+            self.store
+                .save_snapshot(
+                    space,
+                    &Snapshot {
+                        seq: state.head,
+                        state: enc,
+                    },
+                )
+                .await?;
         }
         Ok(())
     }
 
     /// Search accepted memories in `space` carrying all `labels` and matching `text`.
-    pub fn search(
+    pub async fn search(
         &self,
         space: &SpaceId,
         labels: &[Label],
@@ -382,7 +397,7 @@ impl<S: Store> Vault<S> {
         limit: usize,
     ) -> Result<Vec<&Memory>> {
         let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
-        let ids = self.store.search(space, labels, text, limit)?;
+        let ids = self.store.search(space, labels, text, limit).await?;
         Ok(ids
             .iter()
             .filter_map(|id| state.memories.get(id))
