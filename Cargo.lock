@@ -799,6 +799,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tabelion-ledger",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -822,8 +823,11 @@ dependencies = [
 name = "tabelion-ledger"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "libsodium-rs",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
  "zeroize",

@@ -16,3 +16,7 @@ Crate: `crates/tabelion-door`. Estimated: 1 week. Depends on: SPEC-01..03.
 - Works in Claude Desktop and Cursor via config snippet in README.
 - p95 local call < 100 ms with 50k memories (criterion benchmark).
 - Denied call produces ledger entry and no data.
+
+## Ledger obligations (added at SPEC-03 review; ARCHITECTURE §5)
+9. **Chain head persistence.** Each ledger append writes the chain head `{seq, hash}` to the KeyStore (`ledger/head/<space>`) within the *same transaction* as the entries. On open, the door verifies the stored chain and requires it to reach that head exactly; otherwise open fails with `Truncated { expected_seq, found_seq }`. Tests: delete the tail → `Truncated`; delete the head record while entries exist → `Truncated`; crash between entry write and head write is impossible by construction (single transaction).
+10. **Monotonic timestamps.** `ts = max(now, previous ts)`. When raised, the entry sets `clock_adjusted = true` (reserved marker id `CLOCK_ADJUSTED_ID` appended to `object_ids`, ADR-0008 §9). Test: a clock that goes backwards yields non-decreasing `ts` and the adjusted entries are flagged.

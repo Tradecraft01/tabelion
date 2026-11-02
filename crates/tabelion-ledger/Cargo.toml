@@ -10,3 +10,12 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
+libsodium-rs = "0.3"
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "tabelion-verify"
+path = "src/bin/tabelion-verify.rs"
