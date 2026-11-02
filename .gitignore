@@ -1,0 +1,7 @@
+/target
+**/*.db
+**/*.sqlite*
+.env
+.DS_Store
+apps/desktop/node_modules
+apps/desktop/src-tauri/target

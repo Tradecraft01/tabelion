@@ -1,0 +1,92 @@
+# Tabelion Architecture
+
+Status: v0.1 draft (2026-11-02). Governs the 10-week build to v0.1. See NEVER-BREAK.md for the rules that cannot change.
+
+## 0. Design principles
+Local-first. Server never sees plaintext. Every AI read/write goes through one door. Every door event is logged in a chain nobody can edit. One codebase serves a laptop, a family and a company.
+
+## 1. System view
+
+```
+ Claude Desktop / Cursor / ChatGPT / Gemini / Ollama / agents
+                 │  MCP  (stdio local · HTTPS remote, OAuth 2.1 + PKCE)
+                 ▼
+ ┌──────────── DOOR  (tabelion-door) ─────────────────────────────┐
+ │ caller identity → grant lookup → label filter → redaction →   │
+ │ response → LEDGER entry                                       │
+ └──────────────────────────────┬────────────────────────────────┘
+                                ▼
+ ┌──────────── VAULT (tabelion-core) ─────────────────────────────┐
+ │ event log (source of truth) → projections                     │
+ │ Store trait: SQLCipher (device) | Postgres (server)           │
+ │ local vector index (sqlite-vec) · Markdown export             │
+ └──────────────────────────────┬────────────────────────────────┘
+                                ▼ optional
+ ┌──────────── SYNC relay (EU, zero-knowledge) ───────────────────┐
+ │ ciphertext blobs + encrypted CRDT ops; keys never leave devices│
+ └────────────────────────────────────────────────────────────────┘
+```
+
+## 2. Data model (all objects are projections of events)
+
+| Object | Fields | Notes |
+|---|---|---|
+| Space | id, kind {personal,family,team}, members[], policies[], licence | personal = 1 member |
+| Member | id, space_id, pubkey, role, wrapped_space_key | roles: owner, admin, member, child, agent |
+| Memory | id, space_id, type {fact,preference,event,decision,document_ref}, content(enc), labels[], provenance{source,actor,ts,derivation}, confidence, schema_version | labels drive scoping |
+| Document | id, space_id, blob_ref(enc), chunks[], labels[] | content-addressed blobs |
+| Agent | id, name, pubkey / oauth_client, owner_member | one per assistant/agent instance |
+| Grant | id, agent_id, space_id, labels[], ops{read,write,act}, ttl, limits{rate,budget,count}, issued_by, status | the permission unit |
+| LedgerEntry | seq, ts, actor, op, object_ids[], content_hash, prev_hash, sig | append-only |
+| Event | seq, ts, kind, payload(enc), schema_version | the log itself |
+
+## 3. Keys
+- master_key: Argon2id(passphrase) or OS keychain / passkey-derived.
+- space_key per space, wrapped per member (X25519 sealed box). object_key per object, wrapped by space_key.
+- Envelope `{v, alg, kid, nonce, ct}`; v1 alg = XChaCha20-Poly1305.
+- Device signing key (Ed25519) for ledger entries; public keys exported for verification.
+- Recovery: 12-word recovery code at setup. Rotation: new space_key, rewrap members, old ciphertext re-encrypted lazily.
+
+## 4. The Door (MCP server)
+Transport: stdio (local), Streamable HTTP + OAuth 2.1 (remote).
+
+Tools (`tabelion.v1`):
+- `search_context(query, labels?, limit)` → ranked memories within grant
+- `get_context_pack(task, max_tokens)` → precomputed scoped briefing
+- `remember(content, labels?, provenance)` → proposes a memory (review queue or auto-accept per policy)
+- `forget(memory_id)` → tombstone event
+- `log_action(description, object_ids?, external_ref?)` → agent declares an action it performed
+- `request_grant(labels, ops, ttl, limits)` → human approval via tray prompt
+
+Policy engine: identity → grants → label filter → redaction (PII patterns, user-flagged entities) → response. Default deny. Limits enforced per grant (rate, count, budget).
+
+Context packs: built in background by the curation model (pluggable: Apple FM / local llama.cpp / API), cached per (space, label-set), refreshed on change. Door call returns cache.
+
+## 5. Ledger
+Hash-chained, Ed25519-signed, canonical serialization. Per-space chains, periodic chain-head anchoring (optional, v1.5). Views: per agent / day / label. Exports: JSON + CSV + verifier CLI (`tabelion-verify`).
+
+## 6. Import
+Parsers: ChatGPT export, Claude export (v1); Gemini, Copilot (v1.5). Pipeline: parse → candidate memories → LLM-suggested labels → human review → events.
+
+## 7. Sync (v1.5)
+Encrypted CRDT ops (Automerge) for small objects; content-addressed encrypted blobs for documents. Relay stores ciphertext only. EU providers, EU entity. Self-host via the same binary.
+
+## 8. Deployment modes
+| Mode | Who | Runs where |
+|---|---|---|
+| Local | individual | app + door on device |
+| Synced | personal/family | + EU zero-knowledge relay |
+| Self-hosted | company | vault server + door behind their MCP gateway, their keys |
+| Hosted EU | company | same, operated by us, customer-held keys |
+
+## 9. Stack
+Rust workspace (core, door, ledger, cli). SQLCipher + sqlite-vec on device; Postgres on server. Tauri for desktop (macOS first, then Linux, Windows). libsodium/ring for crypto. MCP via official Rust SDK. AGPL-3.0 + commercial.
+
+## 10. Security posture
+Threat model in SECURITY.md. No plaintext server-side ever. Reproducible builds. External cryptography review before any paid tier. Bug bounty when funded.
+
+## 11. Performance budget
+Local door call < 100 ms p95. Pack generation off the request path. Ledger write never blocks response.
+
+## 12. What is explicitly NOT in v0.1
+Sync, mobile, family UI, admin console, knowledge map, Windows, SSO. All have their scaffolds (see NEVER-BREAK) but no implementation.

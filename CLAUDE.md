@@ -1,0 +1,31 @@
+# CLAUDE.md — working rules for Claude Code in this repo
+
+Read `docs/NEVER-BREAK.md` and `docs/ARCHITECTURE.md` before any change. Specs live in `docs/specs/`, numbered; build them in order unless told otherwise.
+
+## Non-negotiables
+- Anything in NEVER-BREAK.md changes only via an ADR in `docs/adr/` with a migration path. Ask before touching: event schema, key envelope, ledger serialization, door tool schemas, Store trait, space model.
+- Default deny in the door. A grant must exist for every read/write/act.
+- No plaintext leaves the device except through a door response inside a grant.
+- Every mutation is an event. No direct table writes from business logic.
+- Both Store backends (SQLCipher, Postgres) must pass the same test suite. Business logic contains no backend-specific SQL.
+- No vendor-specific code outside `import/` parsers and `adapters/`.
+- Ledger write never blocks the door response; it is durable within the same transaction boundary.
+- Local door call p95 < 100 ms. Add a benchmark when touching the door hot path.
+
+## Engineering conventions
+- Rust 2021, `cargo clippy -D warnings`, `cargo fmt`, tests required for every public fn in core/door/ledger.
+- Crypto only via `ring`/`libsodium` bindings; never hand-roll primitives. Any new algorithm = new `alg` id in the envelope, never a replacement.
+- Errors: `thiserror` in libraries, `anyhow` in binaries. No `unwrap()` outside tests.
+- Logging: `tracing`. Never log payloads, labels' contents, keys or memory text — only ids, sizes, timings.
+- Schema changes: bump `schema_version`, add a replay migration, add a fixture test from the previous version.
+- Commits: conventional commits. One spec = one PR.
+
+## Product rules (copy, UX, docs)
+- Never describe Tabelion as "a vault" or "storage" in user-facing text. It is the door and the record. Storage is the floor.
+- No AI chat inside the app. It is infrastructure.
+- Permission prompts are the brand moment: calm, explicit, two taps.
+- Model-agnostic wording: "works with every model, owned by none".
+
+## Process
+- At the end of each spec, write `docs/specs/SPEC-NN-REPORT.md`: what shipped, what deviated from spec and why, open questions. Keep it under one page.
+- If a spec is ambiguous, implement the most conservative reading (least data exposed, least surface) and flag it in the report.
