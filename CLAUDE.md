@@ -17,7 +17,7 @@ Read `docs/NEVER-BREAK.md` and `docs/ARCHITECTURE.md` before any change. Specs l
 - Crypto only via `ring`/`libsodium` bindings; never hand-roll primitives. Any new algorithm = new `alg` id in the envelope, never a replacement.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. No `unwrap()` outside tests.
 - Logging: `tracing`. Never log payloads, labels' contents, keys or memory text — only ids, sizes, timings.
-- Schema changes: bump `schema_version`, add a replay migration, add a fixture test from the previous version.
+- Schema changes: bump `schema_version`, add a replay migration, add a fixture test from the previous version. Every schema bump freezes a fixture (`tests/fixtures/events_vN.json`, written by the new code through an `#[ignore]` generator) in the same commit as the bump; frozen fixtures are never regenerated.
 - Commits: conventional commits. One spec = one PR.
 
 ## Product rules (copy, UX, docs)

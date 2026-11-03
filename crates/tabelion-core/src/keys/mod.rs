@@ -79,6 +79,11 @@ pub fn kid_of(key: &[u8; KEY_LEN]) -> Result<Kid, CryptoError> {
     Ok(kid)
 }
 
+/// Lowercase hex of any bytes (fingerprints).
+pub fn kid_hex_bytes(bytes: &[u8]) -> String {
+    hex(bytes)
+}
+
 /// Lowercase hex of a kid (storage keys, logs).
 pub fn kid_hex(kid: &Kid) -> String {
     hex(kid)

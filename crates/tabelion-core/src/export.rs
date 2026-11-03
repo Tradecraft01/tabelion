@@ -92,6 +92,7 @@ mod tests {
     fn mem(content: Option<&str>) -> Memory {
         Memory {
             forget_proposed: None,
+            forget_reason: None,
             id: MemoryId::new(),
             space_id: SpaceId::new(),
             memory_type: MemoryType::Preference,
@@ -102,6 +103,8 @@ mod tests {
                 actor: "me \"x\"".into(),
                 ts: 7,
                 derivation: "verbatim".into(),
+                origin_ref: None,
+                supersedes: None,
             },
             confidence: 0.75,
             status: MemoryStatus::Accepted,

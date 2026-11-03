@@ -33,7 +33,7 @@ pub use keys::{
     MemberKeyPair, MemoryBody, RecoveryCode, SealingKey, Setup, SpaceKey,
 };
 pub use model::{
-    GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
+    ForgetReason, GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
     SESSION_MAX_TTL_SECS,
 };
 pub use projection::{ForgetProposal, Grant, Member, Memory, MemoryStatus, Space, SpaceState};

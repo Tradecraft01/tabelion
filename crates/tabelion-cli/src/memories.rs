@@ -36,6 +36,7 @@ pub fn display_source(cfg: &DoorConfig, m: &Memory) -> String {
     if p.source == "door" {
         format!("door:{}", agent_name(cfg, &p.actor))
     } else if let Some(rest) = p.source.strip_prefix("import:") {
+        // v5: `import:<vendor>`; a v4 string carried `:<conversation id>` too.
         format!("import:{}", clean(rest.split(':').next().unwrap_or(rest)))
     } else {
         clean(&p.source)
@@ -141,6 +142,7 @@ pub async fn show(dir: &Path, a: &Args) -> Result<()> {
         (MemoryStatus::Accepted, true) => yellow("accepted, forget requested"),
         (MemoryStatus::Proposed, _) => yellow("proposed (waiting for review)"),
         (MemoryStatus::Forgotten, _) => dim("forgotten"),
+        (MemoryStatus::Rejected, _) => dim("rejected at review"),
     };
     let p = &m.provenance;
     let kv = |k: &str, v: String| println!("{:<11} {v}", dim(k));
@@ -158,15 +160,23 @@ pub async fn show(dir: &Path, a: &Args) -> Result<()> {
         "source",
         format!(
             "{} · derivation {} · {}",
-            if p.source.starts_with("import:") {
-                clean(&p.source)
-            } else {
-                source(&cfg, m)
-            },
+            source(&cfg, m),
             clean(&p.derivation),
             utc(p.ts)
         ),
     );
+    if let Some(r) = &p.origin_ref {
+        kv("origin", clean(r));
+    }
+    if let Some(old) = &p.supersedes {
+        kv(
+            "replaces",
+            format!("{} (accepted with other labels)", short(old)),
+        );
+    }
+    if m.forget_reason == Some(tabelion_core::ForgetReason::Relabel) {
+        kv("note", "replaced by a copy with other labels".into());
+    }
     kv("confidence", format!("{:.2}", m.confidence));
     kv("added", utc(m.proposed_at));
     if let Some(t) = m.accepted_at {
@@ -245,10 +255,7 @@ pub async fn forget(dir: &Path, a: &Args) -> Result<()> {
         let st = v
             .state(&space(&cfg, &v))
             .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-        let live = st
-            .memories
-            .values()
-            .filter(|m| m.status != MemoryStatus::Forgotten);
+        let live = st.memories.values().filter(|m| !m.status.is_gone());
         let m = by_prefix(live, |m| m.id.to_string(), prefix, "memory")?;
         (m.id, excerpt(m.content.as_deref().unwrap_or(""), 60))
     };

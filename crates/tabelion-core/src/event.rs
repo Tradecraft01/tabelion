@@ -17,7 +17,7 @@ use crate::error::{CoreError, Result};
 use crate::ids::{AgentId, GrantId, MemberId, MemoryId, SpaceId};
 use crate::keys::{KeyResolver, MemoryBody, SealingKey};
 use crate::model::{
-    GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
+    ForgetReason, GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
 };
 
 /// Schema version written by this build.
@@ -29,7 +29,10 @@ use crate::model::{
 ///   changes; [`upcast_v2_to_v3`] is the identity.
 /// - v4 (SPEC-06b review, ADR-0012): `GrantIssued` gains an optional `scope` (absent =
 ///   standing); [`upcast_v3_to_v4`] is the identity.
-pub const CURRENT_SCHEMA_VERSION: u16 = 4;
+/// - v5 (SPEC-05 review, ADR-0013): provenance gains `origin_ref` and `supersedes`;
+///   `MemoryForgotten` gains an optional `reason`; new kind `MemoryRejected`.
+///   [`upcast_v4_to_v5`] splits the v4 `import:<vendor>:<ref>` source string.
+pub const CURRENT_SCHEMA_VERSION: u16 = 5;
 
 /// One immutable entry in a space's log. `seq` is monotonic per space, starting at 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,11 +72,13 @@ pub enum EventKind {
     PolicySet,
     /// An agent asked to forget a memory; pending owner review (v3).
     ForgetProposed,
+    /// The owner rejected a proposed memory (v5): tombstoned and crypto-shredded.
+    MemoryRejected,
 }
 
 impl EventKind {
     /// All kinds.
-    pub const ALL: [EventKind; 10] = [
+    pub const ALL: [EventKind; 11] = [
         EventKind::SpaceCreated,
         EventKind::MemberAdded,
         EventKind::MemberRevoked,
@@ -84,6 +89,7 @@ impl EventKind {
         EventKind::GrantRevoked,
         EventKind::PolicySet,
         EventKind::ForgetProposed,
+        EventKind::MemoryRejected,
     ];
 
     /// Stable storage name.
@@ -99,6 +105,7 @@ impl EventKind {
             EventKind::GrantRevoked => "GrantRevoked",
             EventKind::PolicySet => "PolicySet",
             EventKind::ForgetProposed => "ForgetProposed",
+            EventKind::MemoryRejected => "MemoryRejected",
         }
     }
 
@@ -179,6 +186,16 @@ pub struct MemoryAccepted {
 pub struct MemoryForgotten {
     /// Forgotten memory.
     pub memory_id: MemoryId,
+    /// Why, when not a plain forget (v5; absent before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ForgetReason>,
+}
+
+/// Payload of `MemoryRejected` (v5): the owner rejected a proposed memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRejected {
+    /// Rejected (proposed) memory.
+    pub memory_id: MemoryId,
 }
 
 /// Payload of `ForgetProposed` (v3): an agent asked to forget a memory it did not create under
@@ -252,6 +269,8 @@ pub enum EventPayload {
     PolicySet(PolicySet),
     /// See [`ForgetProposed`].
     ForgetProposed(ForgetProposed),
+    /// See [`MemoryRejected`].
+    MemoryRejected(MemoryRejected),
 }
 
 impl EventPayload {
@@ -268,6 +287,7 @@ impl EventPayload {
             EventPayload::GrantRevoked(_) => EventKind::GrantRevoked,
             EventPayload::PolicySet(_) => EventKind::PolicySet,
             EventPayload::ForgetProposed(_) => EventKind::ForgetProposed,
+            EventPayload::MemoryRejected(_) => EventKind::MemoryRejected,
         }
     }
 
@@ -283,6 +303,7 @@ impl EventPayload {
             EventPayload::GrantRevoked(p) => serde_json::to_vec(p),
             EventPayload::PolicySet(p) => serde_json::to_vec(p),
             EventPayload::ForgetProposed(p) => serde_json::to_vec(p),
+            EventPayload::MemoryRejected(p) => serde_json::to_vec(p),
         }
     }
 
@@ -302,6 +323,7 @@ impl EventPayload {
             EventKind::GrantRevoked => EventPayload::GrantRevoked(d(v)?),
             EventKind::PolicySet => EventPayload::PolicySet(d(v)?),
             EventKind::ForgetProposed => EventPayload::ForgetProposed(d(v)?),
+            EventKind::MemoryRejected => EventPayload::MemoryRejected(d(v)?),
         })
     }
 }
@@ -394,12 +416,13 @@ impl Default for Migrations {
 }
 
 impl Migrations {
-    /// The chain used by this build: v1 → v2 → v3 → v4.
+    /// The chain used by this build: v1 → v2 → v3 → v4 → v5.
     pub fn current() -> Self {
         Self::new(CURRENT_SCHEMA_VERSION)
             .with_step(1, upcast_v1_to_v2)
             .with_step(2, upcast_v2_to_v3)
             .with_step(3, upcast_v3_to_v4)
+            .with_step(4, upcast_v4_to_v5)
     }
 
     /// Build a chain targeting `target`. Used by future schema bumps and fixture tests.
@@ -451,6 +474,28 @@ impl Migrations {
         }
         Ok(v)
     }
+}
+
+/// v4 → v5: a `MemoryProposed` whose provenance source is `import:<vendor>:<ref>` (SPEC-05 on
+/// a v4 build) gets `source: import:<vendor>` and `origin_ref: <ref>`. Everything else is
+/// unchanged (the new fields are optional).
+pub fn upcast_v4_to_v5(kind: EventKind, mut v: serde_json::Value) -> Result<serde_json::Value> {
+    if kind != EventKind::MemoryProposed {
+        return Ok(v);
+    }
+    let Some(p) = v.get_mut("provenance") else {
+        return Ok(v);
+    };
+    let Ok(mut prov) = serde_json::from_value::<Provenance>(p.clone()) else {
+        return Ok(v);
+    };
+    if prov.split_legacy_import() {
+        *p = serde_json::to_value(&prov).map_err(|_| CoreError::Codec {
+            kind,
+            schema_version: 4,
+        })?;
+    }
+    Ok(v)
 }
 
 /// v3 → v4: identity. v4 only adds the optional `GrantIssued.scope` (absent = standing).

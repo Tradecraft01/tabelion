@@ -50,6 +50,7 @@ Bring in what other assistants learned
   tabelion review accept <id> [--labels a,b]
   tabelion review reject <id>
   tabelion review accept-all --label X [--yes]
+  tabelion review clear-rejected [--yes]         let imports propose rejected texts again
 
 AI clients (agents)
   tabelion agent add <name> [--install claude-desktop|cursor | --print]
@@ -63,6 +64,8 @@ What agents may see
   tabelion revoke <grant-id>
   tabelion requests [--all]              grant requests waiting for you
   tabelion approve <request-id> [--ttl SECS] [--labels a,b] [--once]
+                                         --once: until that client disconnects (≤ 1 h); a daemon
+                                         restart also ends it, and the agent must ask again
   tabelion deny <request-id>
 
 The record (ledger)

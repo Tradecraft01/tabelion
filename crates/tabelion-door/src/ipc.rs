@@ -161,11 +161,13 @@ pub enum OpCall {
         #[serde(default)]
         labels: Option<Vec<Label>>,
     },
-    /// Reject (forget) a proposed memory.
+    /// Reject a proposed memory (`MemoryRejected`; its text is fingerprinted for imports).
     Reject {
         /// Memory.
         memory_id: MemoryId,
     },
+    /// Forget every rejected-text fingerprint.
+    ClearRejected,
     /// Requests waiting for the owner.
     Pending,
     /// Make every ledger entry enqueued so far durable.

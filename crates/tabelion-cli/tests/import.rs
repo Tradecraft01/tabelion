@@ -33,7 +33,9 @@ fn import_review_and_what_agents_see() {
         "{out}"
     );
     assert!(
-        out.contains("8 candidate memories proposed (0 already known, 0 repeated"),
+        out.contains(
+            "8 candidate memories proposed (0 already known, 0 rejected before, 0 repeated"
+        ),
         "{out}"
     );
     assert!(!out.contains("dentist"), "the summary shows no content");
@@ -73,9 +75,14 @@ fn import_review_and_what_agents_see() {
     let dentist = id_of(&e.ok(&["review"]), "dentist");
     assert!(e.ok(&["review", "accept", &dentist]).contains("(health)"));
     let tea = id_of(&e.ok(&["review"]), "I prefer green tea");
-    assert!(e
-        .ok(&["review", "accept", &tea, "--labels", "food,preferences"])
-        .contains("(food,preferences)"));
+    let out = e.ok(&["review", "accept", &tea, "--labels", "food,preferences"]);
+    assert!(out.contains("(food,preferences)"), "{out}");
+    let new_tea = out.split_whitespace().nth(1).expect("id").to_owned();
+    let shown = e.ok(&["show", &new_tea]);
+    assert!(
+        shown.contains("replaces") && shown.contains(&tea[..8]),
+        "{shown}"
+    );
     let springfield = id_of(&e.ok(&["review"]), "Springfield");
     assert!(e
         .ok(&["review", "reject", &springfield])
@@ -103,23 +110,39 @@ fn import_review_and_what_agents_see() {
     // Accepted memories carry their provenance.
     let shown = e.ok(&["show", &dentist]);
     assert!(
-        shown.contains("import:chatgpt:a1b2c3d4-0000-4000-8000-000000000001")
-            && shown.contains("derivation extract_v1"),
+        shown.contains("import:chatgpt · derivation extract_v1")
+            && shown.contains("origin")
+            && shown.contains("a1b2c3d4-0000-4000-8000-000000000001"),
         "{shown}"
     );
     assert!(e.ok(&["review"]).contains("3 waiting"));
-    // Importing again proposes nothing that is accepted or still waiting.
+    // Importing again proposes nothing accepted, waiting or rejected.
     let out = e.ok(&[
         "import",
         &fixture("chatgpt_conversations.json"),
         "--from",
         "chatgpt",
     ]);
-    assert!(out.contains("already known"), "{out}");
     assert!(
-        e.ok(&["review"]).contains("4 waiting"),
-        "only the rejected one comes back"
+        out.contains("0 candidate memories proposed") && out.contains("1 rejected before"),
+        "{out}"
     );
+    assert!(
+        e.ok(&["review"]).contains("3 waiting"),
+        "the rejected one stays out"
+    );
+    e.fails(&["review", "clear-rejected"], 1); // needs --yes off a TTY
+    assert!(e
+        .ok(&["review", "clear-rejected", "--yes"])
+        .contains("Cleared 1"));
+    let out = e.ok(&[
+        "import",
+        &fixture("chatgpt_conversations.json"),
+        "--from",
+        "chatgpt",
+    ]);
+    assert!(out.contains("1 candidate memories proposed"), "{out}");
+    assert!(e.ok(&["review"]).contains("4 waiting"));
     // The record: owner entries, no text.
     let tail = e.ok(&["ledger", "tail", "-n", "40"]);
     assert!(

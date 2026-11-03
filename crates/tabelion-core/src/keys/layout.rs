@@ -13,6 +13,9 @@ pub const NS_SPACE_KEYS: &str = "space_keys";
 pub const NS_SPACE_WRAPS: &str = "space_wraps";
 /// Object keys: `{space}/{memory}` → envelope under the object-wrap key. Deleted on forget.
 pub const NS_OBJECT_KEYS: &str = "object_keys";
+/// Rejected-text fingerprints (ADR-0013): `{space}/{kid}/{hex HMAC(normalized text)}` → empty.
+/// Keyed per space-key generation; no text, only fingerprints under a space-derived key.
+pub const NS_REJECTED: &str = "rejected";
 
 /// Prefix for all records of `space` in a namespace.
 pub fn space_prefix(space: &SpaceId) -> String {

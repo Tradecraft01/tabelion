@@ -50,8 +50,11 @@ fn chatgpt_export_gives_the_expected_candidates() {
         "active branch only (the edited-away \"I prefer coffee\" is not there), no code, no questions"
     );
     assert_eq!(
-        c[0].provenance_source(),
-        "import:chatgpt:a1b2c3d4-0000-4000-8000-000000000001"
+        (c[0].provenance_source(), c[0].origin_ref()),
+        (
+            "import:chatgpt".to_owned(),
+            "a1b2c3d4-0000-4000-8000-000000000001".to_owned()
+        )
     );
     assert_eq!(c[0].message_ts, 1_714_557_601_000);
     assert!(c[..5].iter().all(|c| (0.3..=0.7).contains(&c.confidence)));
@@ -88,8 +91,11 @@ fn claude_export_gives_the_expected_candidates() {
         ]
     );
     assert_eq!(
-        c[2].provenance_source(),
-        "import:claude:d1b2c3d4-0000-4000-8000-000000000004"
+        (c[2].provenance_source(), c[2].origin_ref()),
+        (
+            "import:claude".to_owned(),
+            "d1b2c3d4-0000-4000-8000-000000000004".to_owned()
+        )
     );
     assert_eq!(c[0].message_ts, 1_717_232_401_000);
     let (_, plain, _) = candidates("claude_conversations.json", None);
@@ -146,9 +152,11 @@ async fn nothing_is_searchable_until_accepted_and_provenance_stays() {
                     labels: cand.labels.clone(),
                     provenance: Provenance {
                         source: cand.provenance_source(),
+                        origin_ref: Some(cand.origin_ref()),
                         actor: import::extract::ACTOR.into(),
                         ts: cand.message_ts,
                         derivation: import::extract::DERIVATION.into(),
+                        supersedes: None,
                     },
                     confidence: cand.confidence,
                 },
@@ -171,8 +179,14 @@ async fn nothing_is_searchable_until_accepted_and_provenance_stays() {
     assert_eq!(hits.len(), 1);
     let m = hits[0];
     assert_eq!(
-        m.provenance.source,
-        "import:claude:e1b2c3d4-0000-4000-8000-000000000005"
+        (
+            m.provenance.source.as_str(),
+            m.provenance.origin_ref.as_deref()
+        ),
+        (
+            "import:claude",
+            Some("e1b2c3d4-0000-4000-8000-000000000005")
+        )
     );
     assert_eq!(
         (

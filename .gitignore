@@ -5,3 +5,7 @@
 .DS_Store
 apps/desktop/node_modules
 apps/desktop/src-tauri/target
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+fuzz/Cargo.lock

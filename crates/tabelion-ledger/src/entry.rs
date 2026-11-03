@@ -161,6 +161,10 @@ ops! {
     ForgetProposed = 16, "forget_proposed";
     /// The owner refused an agent's grant request (ADR-0011).
     GrantDenied = 17, "grant_denied";
+    /// The owner rejected a proposed memory at review (ADR-0013).
+    MemoryRejected = 18, "memory_rejected";
+    /// The owner cleared the rejected-text fingerprints (ADR-0013).
+    RejectionsCleared = 19, "rejections_cleared";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.

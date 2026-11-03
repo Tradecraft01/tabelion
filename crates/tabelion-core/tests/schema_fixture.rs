@@ -4,6 +4,14 @@
 //! - `events_v1.json`: written by SPEC-01 (`schema_version = 1`, legacy_v0 keys). Frozen.
 //! - `events_v2.json`: written by SPEC-02 (`schema_version = 2`, HKDF hierarchy, plus the key
 //!   records needed to read it). Frozen.
+//! - `events_v3.json`: v3 (ForgetProposed), generated retroactively at 9ac88de, the last v3
+//!   build (generator source: `fixtures/events_v3.generator.rs.txt`). Frozen.
+//! - `events_v4.json`: v4 (session grant scope, v4 import source string), frozen at the v4
+//!   commit by `generate_v4_fixture`.
+//! - `events_v5.json`: v5 (structured provenance, MemoryRejected, forget reason), frozen at
+//!   the v5 commit by `generate_v5_fixture`.
+//!
+//! CLAUDE.md: every schema bump freezes a fixture at the same commit.
 //!
 //! Never regenerate a fixture to make a test pass: they represent data already on devices.
 
@@ -38,6 +46,13 @@ struct FixtureV2 {
 }
 
 const KEY_NAMESPACES: [&str; 4] = [NS_DEVICE, NS_SPACE_KEYS, NS_SPACE_WRAPS, NS_OBJECT_KEYS];
+
+fn load_named(name: &str) -> (FixtureV2, MasterKey) {
+    let raw = std::fs::read_to_string(fixture_path(name)).expect("fixture present");
+    let f: FixtureV2 = serde_json::from_str(&raw).expect("fixture parses");
+    let key = MasterKey::from_bytes(f.master_key);
+    (f, key)
+}
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -395,7 +410,7 @@ async fn v2_fixture_replays_under_v3_and_takes_forget_proposals() {
 
 #[tokio::test]
 async fn v2_fixture_replays_under_v4_and_takes_session_grants() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+    const { assert!(CURRENT_SCHEMA_VERSION >= 4) };
     let (f, key) = load_v2();
     let mut v = Vault::open(store_v2(&f, &key).await, &key)
         .await
@@ -478,7 +493,10 @@ async fn v2_fixture_replays_under_v4_and_takes_session_grants() {
 #[tokio::test]
 #[ignore = "generator: ran once at the v4 commit to freeze events_v4.json; never to update it"]
 async fn generate_v4_fixture() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 4, "only a v4 build writes the v4 fixture");
+    assert_eq!(
+        CURRENT_SCHEMA_VERSION, 4,
+        "only a v4 build writes the v4 fixture"
+    );
     let path = fixture_path("events_v4.json");
     assert!(!path.exists(), "fixture is frozen; refusing to overwrite");
     let master_key = [0x4d; 32];
@@ -500,6 +518,8 @@ async fn generate_v4_fixture() {
         actor: "owner-import".into(),
         ts: 1_714_557_604_000,
         derivation: "extract_v1".into(),
+        origin_ref: None,
+        supersedes: None,
     };
     imported.confidence = 0.6;
     let i = v.propose_memory(&sp, imported).await.expect("p");
@@ -511,7 +531,9 @@ async fn generate_v4_fixture() {
     v.accept_memory(&sp, b).await.expect("a");
     v.forget_memory(&sp, b).await.expect("f");
     let agent = AgentId::new();
-    v.propose_forget(&sp, a, agent).await.expect("forget proposed (v3 kind)");
+    v.propose_forget(&sp, a, agent)
+        .await
+        .expect("forget proposed (v3 kind)");
     let grant = |ttl| NewGrant {
         agent_id: agent,
         labels: vec![l("food")],
@@ -543,4 +565,224 @@ async fn generate_v4_fixture() {
         key_records,
     };
     std::fs::write(path, serde_json::to_string_pretty(&f).expect("ser") + "\n").expect("write");
+}
+
+// ---------------------------------------------------------------- v3, v4 fixtures under v5
+
+#[tokio::test]
+async fn v3_fixture_is_v3_and_replays_under_v5() {
+    let (f, key) = load_named("events_v3.json");
+    assert!(f.events.iter().all(|e| e.schema_version == 3));
+    assert!(f.events.iter().any(|e| e.kind == EventKind::ForgetProposed));
+    let v = Vault::open(store_v2(&f, &key).await, &key)
+        .await
+        .expect("open v3 under v5");
+    let st = v.state(&f.space_id).expect("state");
+    let tea = st
+        .memories
+        .values()
+        .find(|m| m.content.as_deref() == Some("Prefers green tea"))
+        .expect("tea");
+    assert!(tea.forget_proposed.is_some(), "v3 ForgetProposed replays");
+    assert_eq!(tea.forget_reason, None);
+    assert!(st.grants.values().all(|g| g.scope == GrantScope::Standing));
+    assert_eq!(
+        st.memories
+            .values()
+            .filter(|m| m.status == MemoryStatus::Forgotten)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn v4_fixture_is_v4_and_its_import_source_splits_under_v5() {
+    let (f, key) = load_named("events_v4.json");
+    assert!(f.events.iter().all(|e| e.schema_version == 4));
+    let mut v = Vault::open(store_v2(&f, &key).await, &key)
+        .await
+        .expect("open v4 under v5");
+    let check = |v: &Vault<SqliteStore>| {
+        let st = v.state(&f.space_id).expect("state");
+        let m = st
+            .memories
+            .values()
+            .find(|m| m.content.as_deref() == Some("My dentist is Dr Example"))
+            .expect("imported");
+        assert_eq!(m.provenance.source, "import:chatgpt", "v4→v5 split");
+        assert_eq!(
+            m.provenance.origin_ref.as_deref(),
+            Some("a1b2c3d4-0000-4000-8000-000000000001")
+        );
+        assert_eq!(m.provenance.supersedes, None);
+        let manual = st
+            .memories
+            .values()
+            .find(|m| m.content.as_deref() == Some("Prefers green tea"))
+            .expect("manual");
+        assert_eq!(
+            (
+                manual.provenance.source.as_str(),
+                manual.provenance.origin_ref.as_deref()
+            ),
+            ("manual", None)
+        );
+        assert_eq!(
+            st.grants
+                .values()
+                .filter(|g| g.scope == GrantScope::Session)
+                .count(),
+            1
+        );
+    };
+    check(&v);
+    v.rebuild().await.expect("rebuild");
+    check(&v);
+    // Events are never rewritten: the log still holds the v4 bytes.
+    assert_eq!(
+        v.store().read_from(&f.space_id, 1).await.expect("read"),
+        f.events
+    );
+}
+
+#[tokio::test]
+async fn snapshot_with_the_v4_source_string_is_split_on_load() {
+    let s = setup();
+    let key = s.master_key.clone();
+    let mut v = Vault::init(mem_store(&key), &s).await.expect("init");
+    let sp = v.personal_space();
+    let mut m = new_memory("Old-style import", &["food"]);
+    m.provenance = Provenance::new("import:claude:conv-9", "owner-import", 1, "extract_v1");
+    let id = v.propose_memory(&sp, m).await.expect("p");
+    // What a v4 build would have snapshotted: the joined string.
+    v.snapshot().await.expect("snapshot");
+    let v = Vault::open(v.into_store(), &key)
+        .await
+        .expect("reopen from snapshot");
+    let p = &v.state(&sp).expect("s").memories[&id].provenance;
+    assert_eq!(
+        (p.source.as_str(), p.origin_ref.as_deref()),
+        ("import:claude", Some("conv-9"))
+    );
+}
+
+// ---------------------------------------------------------------- v5 fixture (frozen)
+
+const KEY_NAMESPACES_V5: [&str; 5] = [
+    NS_DEVICE,
+    NS_SPACE_KEYS,
+    NS_SPACE_WRAPS,
+    NS_OBJECT_KEYS,
+    NS_REJECTED,
+];
+
+#[tokio::test]
+#[ignore = "generator: ran once at the v5 commit to freeze events_v5.json; never to update it"]
+async fn generate_v5_fixture() {
+    assert_eq!(
+        CURRENT_SCHEMA_VERSION, 5,
+        "only a v5 build writes the v5 fixture"
+    );
+    let path = fixture_path("events_v5.json");
+    assert!(!path.exists(), "fixture is frozen; refusing to overwrite");
+    let master_key = [0x5e; 32];
+    let setup = Setup::with_master_key(MasterKey::from_bytes(master_key)).expect("setup");
+    let mut v = Vault::init(mem_store(&setup.master_key), &setup)
+        .await
+        .expect("init");
+    let sp = v.personal_space();
+    let imp = |text: &str, labels: &[&str], supersedes| NewMemory {
+        memory_type: MemoryType::Fact,
+        content: text.into(),
+        labels: labels.iter().map(|s| l(s)).collect(),
+        provenance: Provenance {
+            source: "import:chatgpt".into(),
+            actor: "owner-import".into(),
+            ts: 1_714_557_604_000,
+            derivation: "extract_v1".into(),
+            origin_ref: Some("a1b2c3d4-0000-4000-8000-000000000001".into()),
+            supersedes,
+        },
+        confidence: 0.6,
+    };
+    // Accepted as proposed.
+    let a = v
+        .propose_memory(&sp, imp("My dentist is Dr Example", &["health"], None))
+        .await
+        .expect("p");
+    v.accept_memory(&sp, a).await.expect("a");
+    // Relabelled on accept: forget(reason relabel) + accepted copy with supersedes.
+    let b = v
+        .propose_memory(&sp, imp("I prefer green tea", &["preferences"], None))
+        .await
+        .expect("p");
+    v.forget_memory_with(&sp, b, Some(ForgetReason::Relabel))
+        .await
+        .expect("f");
+    let c = v
+        .propose_memory(&sp, imp("I prefer green tea", &["food"], Some(b)))
+        .await
+        .expect("p");
+    v.accept_memory(&sp, c).await.expect("a");
+    // Rejected (fingerprint record in NS_REJECTED).
+    let d = v
+        .propose_memory(&sp, imp("My bank is Example Bank", &["finance"], None))
+        .await
+        .expect("p");
+    v.reject_memory(&sp, d).await.expect("reject");
+    let events = v.store().read_from(&sp, 1).await.expect("read");
+    let mut key_records = Vec::new();
+    for ns in KEY_NAMESPACES_V5 {
+        for (name, value) in v.store().kv_list(ns, "").await.expect("list") {
+            key_records.push((ns.to_string(), name, value));
+        }
+    }
+    let f = FixtureV2 {
+        note: "SPEC-05 review frozen fixture: schema_version=5 events (structured provenance with origin_ref/supersedes, forget reason relabel, MemoryRejected) + key records incl. one rejection fingerprint. Test key only. Do not regenerate.".into(),
+        master_key,
+        space_id: sp,
+        events,
+        key_records,
+    };
+    std::fs::write(path, serde_json::to_string_pretty(&f).expect("ser") + "\n").expect("write");
+}
+
+#[tokio::test]
+async fn v5_fixture_is_v5_and_replays() {
+    let (f, key) = load_named("events_v5.json");
+    assert!(f.events.iter().all(|e| e.schema_version == 5));
+    assert!(f.events.iter().any(|e| e.kind == EventKind::MemoryRejected));
+    let v = Vault::open(store_v2(&f, &key).await, &key)
+        .await
+        .expect("open v5");
+    let st = v.state(&f.space_id).expect("state");
+    let relabelled = st
+        .memories
+        .values()
+        .find(|m| m.forget_reason == Some(ForgetReason::Relabel))
+        .expect("relabelled original");
+    let copy = st
+        .memories
+        .values()
+        .find(|m| m.provenance.supersedes == Some(relabelled.id))
+        .expect("copy");
+    assert_eq!(
+        (copy.status, copy.content.as_deref()),
+        (MemoryStatus::Accepted, Some("I prefer green tea"))
+    );
+    assert_eq!(
+        copy.provenance.origin_ref.as_deref(),
+        Some("a1b2c3d4-0000-4000-8000-000000000001")
+    );
+    let rejected: Vec<_> = st
+        .memories
+        .values()
+        .filter(|m| m.status == MemoryStatus::Rejected)
+        .collect();
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0].content.is_none());
+    assert!(v
+        .is_rejected(&f.space_id, "my bank is example bank")
+        .await
+        .expect("r"));
 }

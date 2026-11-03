@@ -45,7 +45,7 @@ If a change touches one of these, stop and write an ADR first.
 - Keychain, Secure Enclave, on-device models behind traits. Core builds and passes tests on Linux with software backends.
 
 ## 9. Provenance and licence metadata
-- Every memory carries `{source, actor, ts, derivation}`. Every space carries `licence` (default: `private`).
+- Every memory carries `{source, actor, ts, derivation}`, plus the optional `origin_ref` (where in the source) and `supersedes` (the memory it replaces) since schema v5 (ADR-0013). Every space carries `licence` (default: `private`).
 - Required for future export/licensing of knowledge packages; cheap now, impossible later.
 
 ## 10. Observability without content

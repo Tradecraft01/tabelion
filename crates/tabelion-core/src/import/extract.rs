@@ -36,10 +36,14 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// Provenance `source`: `import:<vendor>:<conversation id>` (the conversation id rides in
-    /// the source; `Provenance` has no separate field — see SPEC-05-REPORT).
+    /// Provenance `source`: `import:<vendor>`.
     pub fn provenance_source(&self) -> String {
-        format!("import:{}:{}", self.source.tag(), self.conversation_id)
+        format!("import:{}", self.source.tag())
+    }
+
+    /// Provenance `origin_ref`: the conversation id (`memory` for the memory section).
+    pub fn origin_ref(&self) -> String {
+        self.conversation_id.clone()
     }
 }
 
@@ -274,7 +278,8 @@ mod tests {
         assert!(got
             .iter()
             .all(|c| (0.3..=0.8).contains(&c.confidence) && c.message_ts == 7));
-        assert_eq!(got[0].provenance_source(), "import:claude:c");
+        assert_eq!(got[0].provenance_source(), "import:claude");
+        assert_eq!(got[0].origin_ref(), "c");
         assert!(got[1].labels.iter().any(|l| l.as_str() == "health"));
     }
 }

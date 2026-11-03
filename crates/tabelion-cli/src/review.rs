@@ -74,7 +74,7 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
         return Ok(());
     }
     let mut owner = Owner::open(dir).await?;
-    let (mut proposed, mut known) = (0usize, 0usize);
+    let (mut proposed, mut known, mut rejected) = (0usize, 0usize, 0usize);
     for chunk in cands.chunks(BATCH) {
         let items: Vec<ImportItem> = chunk
             .iter()
@@ -82,6 +82,7 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
                 content: c.text.clone(),
                 labels: c.labels.clone(),
                 source: c.provenance_source(),
+                origin_ref: Some(c.origin_ref()),
                 ts: c.message_ts,
                 confidence: c.confidence,
             })
@@ -89,10 +90,10 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
         let r = owner.call(json!({"op": "import", "items": items})).await?;
         proposed += r["proposed"].as_array().map_or(0, Vec::len);
         known += r["duplicates"].as_u64().unwrap_or(0) as usize;
+        rejected += r["rejected"].as_u64().unwrap_or(0) as usize;
     }
     println!(
-        "{proposed} candidate memories proposed ({} already known, {repeats} repeated in the export).",
-        known
+        "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
     );
     println!("None of them is visible to any agent until you accept it: tabelion review");
     Ok(())
@@ -129,8 +130,9 @@ pub async fn review(dir: &Path, a: &Args) -> Result<()> {
         Some("accept") => accept(dir, a).await,
         Some("reject") => reject(dir, a).await,
         Some("accept-all") => accept_all(dir, a).await,
+        Some("clear-rejected") => clear_rejected(dir, a).await,
         Some(other) => Err(usage(format!(
-            "unknown review action {other:?}: use accept, reject or accept-all"
+            "unknown review action {other:?}: use accept, reject, accept-all or clear-rejected"
         ))),
     }
 }
@@ -243,7 +245,10 @@ async fn reject(dir: &Path, a: &Args) -> Result<()> {
         .await?
         .call(json!({"op": "reject", "memory_id": id}))
         .await?;
-    println!("Rejected {}; its text is destroyed.", short(&id));
+    println!(
+        "Rejected {}; its text is destroyed, and future imports skip it (undo: tabelion review clear-rejected).",
+        short(&id)
+    );
     Ok(())
 }
 
@@ -295,6 +300,22 @@ async fn accept_all(dir: &Path, a: &Args) -> Result<()> {
         "Accepted {} proposals labelled {}.",
         ids.len(),
         label.as_str()
+    );
+    Ok(())
+}
+
+async fn clear_rejected(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["yes"], 2)?;
+    if !a.has("yes") && !std::io::stdin().is_terminal() {
+        bail!("this lets future imports propose every rejected text again; add --yes to confirm");
+    }
+    let r = Owner::open(dir)
+        .await?
+        .call(json!({"op": "clear_rejected"}))
+        .await?;
+    println!(
+        "Cleared {} rejection fingerprints; future imports may propose those texts again.",
+        r["cleared"]
     );
     Ok(())
 }
