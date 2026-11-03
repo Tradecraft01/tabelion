@@ -7,6 +7,7 @@
 
 mod agents;
 mod args;
+mod client;
 mod clients;
 mod doctor;
 mod ledger_cmd;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use tabelion_core::keys::MacKeychainProvider;
 use tabelion_core::{Setup, SqliteStore, Vault};
-use tabelion_door::{serve_stdio, Door, DoorConfig, DoorOptions};
+use tabelion_door::{Door, DoorConfig, DoorOptions};
 
 use crate::args::{tilde, usage, Args, UsageError};
 use crate::unlock::{
@@ -61,7 +62,9 @@ The record (ledger)
   tabelion ledger verify [FILE]
 
 Plumbing
-  tabelion door [--agent NAME]           the MCP server a client launches (key: TABELION_AGENT_KEY)
+  tabelion door [--agent NAME]           what an MCP client launches (key: TABELION_AGENT_KEY)
+  tabelion serve [--idle-timeout SECS]   the background daemon (started for you when needed)
+  tabelion stop                          stop the daemon
   tabelion keychain add|remove           store / remove the unlock key in the macOS Keychain
 
 Ids: the first 4+ characters shown by list/grants/requests are enough.
@@ -144,21 +147,126 @@ fn keychain(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn door(dir: &Path, a: &Args) -> Result<()> {
-    a.only(&["agent"], 1)?;
+/// `tabelion serve`: the daemon, the single writer for this home (ADR-0011).
+async fn serve(dir: &Path, a: &Args) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    a.only(&["idle-timeout", "passphrase-stdin"], 1)?;
+    key_file(dir)?;
+    let mode = std::fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        bail!(
+            "{} is readable by other users; run `chmod 700 {}` first",
+            tilde(dir),
+            tilde(dir)
+        );
+    }
+    let mut lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(tabelion_door::ipc::LOCK))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let pid =
+                std::fs::read_to_string(dir.join(tabelion_door::ipc::LOCK)).unwrap_or_default();
+            println!(
+                "The Tabelion daemon is already running (pid {}).",
+                pid.trim()
+            );
+            return Ok(());
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    lock.set_len(0)?;
+    write!(lock, "{}", std::process::id())?;
+    lock.flush()?;
+
     let cfg = config(dir)?;
-    let key = std::env::var("TABELION_AGENT_KEY").ok();
-    let identity = cfg.identify(a.flag("agent"), key.as_deref());
-    let v = open_vault_with(dir, false).await?;
+    let idle = match a.num::<u64>("idle-timeout")? {
+        Some(s) => s,
+        None => match std::env::var("TABELION_IDLE_TIMEOUT").ok() {
+            Some(v) => v
+                .parse()
+                .map_err(|_| usage("TABELION_IDLE_TIMEOUT must be a whole number of seconds"))?,
+            None => cfg.daemon_idle_secs.unwrap_or(300),
+        },
+    };
+    let v = open_vault_with(dir, a.has("passphrase-stdin")).await?;
+    let notifier = Arc::new(tabelion_door::AppNotifier::default());
     let door = Door::open(
         v,
         DoorOptions {
             space: cfg.space,
+            approver: Arc::clone(&notifier) as Arc<dyn tabelion_door::Approver>,
             ..DoorOptions::default()
         },
     )
     .await?;
-    serve_stdio(Arc::clone(&door), identity).await?;
+    tabelion_door::daemon::run(
+        door,
+        &notifier,
+        tabelion_door::DaemonOptions {
+            home: dir.to_path_buf(),
+            idle: std::time::Duration::from_secs(idle.max(1)),
+        },
+    )
+    .await?;
+    // `lock` is released when the process exits.
+    drop(lock);
+    Ok(())
+}
+
+/// `tabelion door`: what an MCP client launches. A stdio↔socket proxy to the daemon, which it
+/// starts if needed (ADR-0011). Never reads a passphrase: stdin is the MCP channel.
+async fn door(dir: &Path, a: &Args) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    a.only(&["agent"], 1)?;
+    config(dir)?;
+    let key = std::env::var("TABELION_AGENT_KEY").ok();
+    let (mut r, mut w) = client::connect_as(
+        dir,
+        None,
+        serde_json::json!({"role": "door", "agent": a.flag("agent"), "key": key}),
+    )
+    .await?;
+    let mut stdout = tokio::io::stdout();
+    let down = async {
+        let n = tokio::io::copy(&mut r, &mut stdout).await;
+        let _ = stdout.flush().await;
+        n
+    };
+    let up = async {
+        let n = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
+        let _ = w.shutdown().await;
+        n
+    };
+    tokio::pin!(down);
+    tokio::select! {
+        // The daemon closed first (it stopped or crashed): the client sees the server exit.
+        d = &mut down => { d?; }
+        u = up => {
+            u?;
+            // The client is done; let the daemon finish its replies.
+            (&mut down).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `tabelion stop`
+async fn stop(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&[], 1)?;
+    match client::Owner::if_running(dir).await? {
+        Some(mut o) => {
+            o.call(serde_json::json!({"op": "shutdown"})).await?;
+            client::wait_stopped(dir).await?;
+            println!("The Tabelion daemon stopped; its record is flushed.");
+        }
+        None => println!("The Tabelion daemon is not running."),
+    }
     Ok(())
 }
 
@@ -194,6 +302,8 @@ async fn run(a: Args) -> Result<()> {
         (Some("ledger"), Some("tail")) => ledger_cmd::tail(&dir, &a).await,
         (Some("ledger"), _) => Err(usage("use `tabelion ledger tail|export|verify`")),
         (Some("door"), _) => door(&dir, &a).await,
+        (Some("serve"), _) => serve(&dir, &a).await,
+        (Some("stop"), _) => stop(&dir, &a).await,
         (Some("keychain"), _) => keychain(&dir, &a),
         (Some(other), _) => Err(usage(format!("unknown command {other:?}"))),
         (None, _) => Ok(()),

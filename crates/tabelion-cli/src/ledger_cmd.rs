@@ -17,6 +17,8 @@ use crate::unlock::{config, open_vault, space};
 
 async fn stored_chain(dir: &Path) -> Result<(DoorConfig, Vault<SqliteStore>, Chain, PublicKey)> {
     let cfg = config(dir)?;
+    // Entries are written after the response; make everything enqueued so far durable.
+    crate::client::flush_if_running(dir).await?;
     let v = open_vault(dir).await?;
     let pk = Signer::public_key(v.signer());
     let chain = load_chain(v.store(), &space(&cfg, &v), &[pk])

@@ -4,12 +4,15 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use serde_json::json;
 use tabelion_core::projection::GrantStatus;
-use tabelion_core::{AgentId, Grant, Label, Limits, NewGrant, Ops, SqliteStore, Vault};
-use tabelion_door::requests::{decide, decided, pending};
-use tabelion_door::{DoorConfig, OwnerDecision, NS_LEDGER};
+use tabelion_core::{AgentId, Grant, Label, Limits, Ops, SqliteStore, Vault};
+use tabelion_door::ipc::RequestMsg;
+use tabelion_door::requests::{decided, pending};
+use tabelion_door::{DecidedRequest, DoorConfig, NS_LEDGER};
 
 use crate::args::{tilde, usage, Args};
+use crate::client::Owner;
 use crate::clients::{self, Client, Uninstalled};
 use crate::memories::agent_name;
 use crate::ui::{by_prefix, clean, dim, excerpt, green, now_ms, short, span, table, utc, yellow};
@@ -260,7 +263,7 @@ pub async fn grant(dir: &Path, a: &Args) -> Result<()> {
         return Err(usage("give at least one of --read --write --act"));
     }
     let labels = a.labels()?;
-    let ttl = a.num("ttl")?.unwrap_or(30 * 86_400);
+    let ttl: u64 = a.num::<u64>("ttl")?.unwrap_or(30 * 86_400);
     let limits = Limits {
         rate_per_min: a.num("rate")?,
         budget: None,
@@ -268,22 +271,14 @@ pub async fn grant(dir: &Path, a: &Args) -> Result<()> {
     };
     let cfg = config(dir)?;
     let agent = agent_by_name(&cfg, name)?;
-    let mut v = open_vault(dir).await?;
-    let sp = space(&cfg, &v);
-    let owner = v.owner();
-    let id = v
-        .issue_grant(
-            &sp,
-            NewGrant {
-                agent_id: agent,
-                labels: labels.clone(),
-                ops,
-                ttl_secs: ttl,
-                limits,
-                issued_by: owner,
-            },
+    let r = Owner::open(dir)
+        .await?
+        .call(
+            json!({"op": "grant", "agent_id": agent, "labels": labels, "ops": ops,
+                     "ttl_secs": ttl, "limits": limits}),
         )
         .await?;
+    let id = r["grant_id"].as_str().unwrap_or("").to_owned();
     println!(
         "Grant {}: {name} may {} memories labelled {} for {}.",
         short(&id),
@@ -346,18 +341,22 @@ pub async fn revoke(dir: &Path, a: &Args) -> Result<()> {
     a.only(&[], 2)?;
     let prefix = a.need(1, "grant id (see `tabelion grants`)")?;
     let cfg = config(dir)?;
-    let mut v = open_vault(dir).await?;
-    let sp = space(&cfg, &v);
-    let st = v
-        .state(&sp)
-        .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-    let active = st
-        .grants
-        .values()
-        .filter(|g| g.status == GrantStatus::Active);
-    let g = by_prefix(active, |g| g.id.to_string(), prefix, "active grant")?;
-    let (id, who) = (g.id, agent_name(&cfg, &g.agent_id.to_string()));
-    v.revoke_grant(&sp, id).await?;
+    let (id, who) = {
+        let v = open_vault(dir).await?;
+        let st = v
+            .state(&space(&cfg, &v))
+            .ok_or_else(|| anyhow::anyhow!("space not found"))?;
+        let active = st
+            .grants
+            .values()
+            .filter(|g| g.status == GrantStatus::Active);
+        let g = by_prefix(active, |g| g.id.to_string(), prefix, "active grant")?;
+        (g.id, agent_name(&cfg, &g.agent_id.to_string()))
+    };
+    Owner::open(dir)
+        .await?
+        .call(json!({"op": "revoke", "grant_id": id}))
+        .await?;
     println!(
         "Grant {} revoked; {who} loses it on its next call.",
         short(&id)
@@ -443,34 +442,29 @@ pub async fn requests(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// `tabelion approve <id> [--ttl SECS]` / `tabelion deny <id>`
+/// `tabelion approve <id> [--ttl SECS] [--labels a,b]` / `tabelion deny <id>`
 pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
-    a.only(if approve { &["ttl"] } else { &[] }, 2)?;
+    a.only(if approve { &["ttl", "labels"] } else { &[] }, 2)?;
     let prefix = a.need(1, "request id (see `tabelion requests`)")?;
-    let cfg = config(dir)?;
-    let mut v = open_vault(dir).await?;
-    let sp = space(&cfg, &v);
-    let p = pending(&v, &sp).await?;
+    let ttl: Option<u64> = a.num("ttl")?;
+    let labels = a.flag("labels").map(|_| a.labels()).transpose()?;
+    let mut o = Owner::open(dir).await?;
+    let p: Vec<RequestMsg> =
+        serde_json::from_value(o.call(json!({"op": "pending"})).await?["requests"].take())?;
     let r = by_prefix(&p, |r| r.request_id.to_string(), prefix, "pending request")?;
-    let decision = if approve {
-        OwnerDecision::Approve {
-            ttl_secs: a.num("ttl")?,
-        }
+    let op = if approve {
+        json!({"op": "approve", "request_id": r.request_id, "ttl_secs": ttl, "labels": labels})
     } else {
-        OwnerDecision::Deny
+        json!({"op": "deny", "request_id": r.request_id})
     };
-    let d = decide(&mut v, &sp, r.request_id, decision, now_ms()).await?;
-    let who = d
-        .request
-        .agent_name
-        .as_deref()
-        .map_or_else(|| "the agent".into(), clean);
+    let d: DecidedRequest = serde_json::from_value(o.call(op).await?)?;
+    let who = clean(&r.agent);
     match d.grant_id {
         Some(g) => println!(
             "Approved. Grant {}: {who} may {} memories labelled {} for {}. It can retry now.",
             short(&g),
             ops_str(&d.request.ops),
-            labels_str(&d.request.labels),
+            labels_str(d.labels.as_deref().unwrap_or(&d.request.labels)),
             span(i64::try_from(d.ttl_secs.unwrap_or(0)).unwrap_or(i64::MAX))
         ),
         None => println!("Denied. Nothing was shared with {who}."),

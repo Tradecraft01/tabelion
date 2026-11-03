@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Fault injection for tests in dependent crates (SqliteStore::exec_test_sql). Never in releases.
+test-hooks = []
+
 [dependencies]
 tabelion-ledger = { path = "../tabelion-ledger" }
 thiserror.workspace = true

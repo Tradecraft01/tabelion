@@ -204,3 +204,17 @@ pub trait KeyStore: Send + Sync {
     /// delete + WAL checkpoint). Called after shredding.
     fn purge(&mut self) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
+
+/// Events and KeyStore records written in **one** transaction (ADR-0011): an owner approval
+/// appends `GrantIssued` and moves the request record together, or does neither. A sibling of
+/// [`Store`] and [`KeyStore`], which are unchanged.
+pub trait AtomicStore: Store + KeyStore {
+    /// Append `events` (same rules as [`Store::append`]) and apply `ops` atomically. Returns the
+    /// new head.
+    fn append_with_kv(
+        &mut self,
+        space: &SpaceId,
+        events: &[Event],
+        ops: Vec<KvOp>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+}

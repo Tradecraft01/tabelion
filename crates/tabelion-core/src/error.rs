@@ -116,6 +116,10 @@ pub enum CoreError {
     /// Input validation failed.
     #[error("invalid input: {0}")]
     Invalid(&'static str),
+    /// The vault was opened read-only ([`crate::Vault::open_reader`]); writes go through the
+    /// writer process (ADR-0011).
+    #[error("opened read-only; writes go through the Tabelion daemon")]
+    ReadOnly,
     /// Filesystem error during export.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

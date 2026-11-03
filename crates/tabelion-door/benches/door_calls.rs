@@ -83,38 +83,29 @@ fn bench(c: &mut Criterion) {
                 .iter(|| async { f.door.call(&reader, tool, args(a.clone())).await })
         });
     }
-    // SPEC-06: the owner writes from another process (CLI) between calls, so the door must
-    // reload before answering. Only the door call is timed.
-    let mut owner = rt.block_on(async {
-        Vault::open(file_store(f.dir.path()), &master())
-            .await
-            .expect("owner handle")
-    });
-    let sp = owner.personal_space();
-    g.bench_function("search_after_owner_write", |b| {
-        b.iter_custom(|iters| {
-            rt.block_on(async {
-                let mut total = Duration::ZERO;
-                for i in 0..iters {
-                    owner.refresh().await.expect("owner refresh");
-                    owner
-                        .set_policy(&sp, "bench", json!({"i": i}))
-                        .await
-                        .expect("owner write");
-                    let t = std::time::Instant::now();
-                    let r = f
-                        .door
-                        .call(
-                            &reader,
-                            "search_context",
-                            args(json!({"query": "invoice train", "limit": 10})),
-                        )
-                        .await;
-                    total += t.elapsed();
-                    assert!(!r.is_error);
-                }
-                total
-            })
+    // SPEC-06b: owner decisions go through the same door (single writer); a revoke + grant
+    // pair, then a search, is the owner-path cost per round.
+    g.bench_function("owner_grant_then_search", |b| {
+        b.to_async(&rt).iter(|| async {
+            let (gid, _) = f
+                .door
+                .owner_grant(tabelion_door::OwnerGrant {
+                    agent_id: reader.agent_id().expect("id"),
+                    labels: vec![l("food")],
+                    ops: ops(true, false, false),
+                    ttl_secs: 60,
+                    limits: Limits::default(),
+                })
+                .await
+                .expect("grant");
+            f.door.owner_revoke(gid).await.expect("revoke");
+            f.door
+                .call(
+                    &reader,
+                    "search_context",
+                    args(json!({"query": "invoice train", "limit": 10})),
+                )
+                .await
         })
     });
     g.finish();

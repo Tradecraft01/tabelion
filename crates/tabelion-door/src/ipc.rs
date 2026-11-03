@@ -1,0 +1,323 @@
+//! `tabelion.ipc.v1`: the local protocol between the daemon and its clients (door proxies, the
+//! owner CLI, the desktop app of SPEC-07). Newline-delimited JSON over a Unix socket
+//! (ADR-0011, SPEC-06b §4). Additive changes only; a new version is served alongside.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tabelion_core::{AgentId, GrantId, Label, Limits, MemoryId, Ops};
+
+use crate::door::GrantRequest;
+
+/// Protocol version spoken by this build.
+pub const PROTOCOL: u32 = 1;
+
+/// Socket file name inside the Tabelion home.
+pub const SOCKET: &str = "door.sock";
+/// Lock file name inside the Tabelion home (held by the running daemon; holds its pid).
+pub const LOCK: &str = "daemon.lock";
+
+/// First line from a client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    /// Protocol version.
+    pub v: u32,
+    /// Who connects.
+    pub hello: Role,
+}
+
+/// Client roles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Role {
+    /// An MCP client's door proxy; after `welcome` the stream is MCP JSON-RPC.
+    Door {
+        /// `--agent` name.
+        #[serde(default)]
+        agent: Option<String>,
+        /// `TABELION_AGENT_KEY`.
+        #[serde(default)]
+        key: Option<String>,
+    },
+    /// The owner's CLI: request/response operations.
+    Owner,
+    /// The desktop app (SPEC-07): `request` events and `decide`.
+    App,
+}
+
+/// First line from the daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHello {
+    /// Protocol version.
+    pub v: u32,
+    /// Accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome: Option<Welcome>,
+    /// Refused (the connection is closed after this line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+}
+
+/// Accepted connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    /// Daemon build version.
+    pub daemon: String,
+    /// Daemon pid.
+    pub pid: u32,
+}
+
+/// An error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Stable code: `unsupported_version, bad_hello, not_allowed, invalid, not_found,
+    /// unsupported, internal`.
+    pub code: String,
+    /// Human-readable, one line, never content.
+    pub message: String,
+}
+
+/// A request line (owner and app roles).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    /// Correlation id, echoed in the reply.
+    pub id: u64,
+    /// The operation.
+    #[serde(flatten)]
+    pub op: OpCall,
+}
+
+/// Operations. Owner: all but none are app-only. App: `pending`, `decide`, `status`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpCall {
+    /// Add an accepted memory.
+    Remember {
+        /// Text.
+        content: String,
+        /// Labels.
+        labels: Vec<Label>,
+    },
+    /// Forget a memory.
+    Forget {
+        /// Memory.
+        memory_id: MemoryId,
+    },
+    /// Issue a grant.
+    Grant {
+        /// Agent.
+        agent_id: AgentId,
+        /// Labels.
+        labels: Vec<Label>,
+        /// Operations.
+        ops: Ops,
+        /// Seconds.
+        ttl_secs: u64,
+        /// Limits.
+        #[serde(default)]
+        limits: Limits,
+    },
+    /// Revoke a grant.
+    Revoke {
+        /// Grant.
+        grant_id: GrantId,
+    },
+    /// Approve a pending request (owner shorthand for `decide` + `allow`).
+    Approve {
+        /// Request.
+        request_id: uuid::Uuid,
+        /// Shorter TTL.
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        /// Narrower labels.
+        #[serde(default)]
+        labels: Option<Vec<Label>>,
+    },
+    /// Deny a pending request.
+    Deny {
+        /// Request.
+        request_id: uuid::Uuid,
+    },
+    /// Decide a pending request (app, SPEC-07).
+    Decide {
+        /// Request.
+        request_id: uuid::Uuid,
+        /// Decision.
+        decision: DecisionMsg,
+    },
+    /// Requests waiting for the owner.
+    Pending,
+    /// Make every ledger entry enqueued so far durable.
+    Flush,
+    /// Daemon status.
+    Status,
+    /// Flush and exit.
+    Shutdown,
+}
+
+/// A reply line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    /// Echoed id.
+    pub id: u64,
+    /// Result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<Value>,
+    /// Failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err: Option<ErrorBody>,
+}
+
+/// A pushed event (app role).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// A grant request is waiting for the owner.
+    Request {
+        /// The request.
+        request: RequestMsg,
+    },
+}
+
+/// A grant request as shown to the owner (SPEC-07 prompt).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestMsg {
+    /// Id.
+    pub request_id: uuid::Uuid,
+    /// Agent name (identified agents only are ever shown).
+    pub agent: String,
+    /// Labels.
+    pub labels: Vec<Label>,
+    /// Operations.
+    pub ops: Ops,
+    /// Seconds.
+    pub ttl_secs: u64,
+    /// Limits.
+    pub limits: Limits,
+    /// Agent-supplied reason (untrusted text).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Unix ms.
+    pub at: i64,
+}
+
+impl From<&GrantRequest> for RequestMsg {
+    fn from(r: &GrantRequest) -> Self {
+        Self {
+            request_id: r.request_id,
+            agent: r.agent_name.clone().unwrap_or_default(),
+            labels: r.labels.clone(),
+            ops: r.ops,
+            ttl_secs: r.ttl_secs,
+            limits: r.limits,
+            reason: r.reason.clone(),
+            at: r.at,
+        }
+    }
+}
+
+/// The owner's answer to a request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionMsg {
+    /// Allow, optionally for less time and fewer labels than asked.
+    Allow {
+        /// Shorter TTL.
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        /// Non-empty subset of the requested labels.
+        #[serde(default)]
+        labels: Option<Vec<Label>>,
+    },
+    /// Allow for this client session only. Defined for SPEC-07; answered `unsupported` now.
+    AllowOnce {},
+    /// Refuse.
+    Deny,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_format_is_stable() {
+        let h: Hello = serde_json::from_value(
+            json!({"v": 1, "hello": {"role": "door", "agent": "cursor", "key": "k"}}),
+        )
+        .expect("hello");
+        assert_eq!(
+            h.hello,
+            Role::Door {
+                agent: Some("cursor".into()),
+                key: Some("k".into())
+            }
+        );
+        let h: Hello =
+            serde_json::from_value(json!({"v": 1, "hello": {"role": "owner"}})).expect("owner");
+        assert_eq!(h.hello, Role::Owner);
+        assert!(
+            serde_json::from_value::<Hello>(json!({"v": 1, "hello": {"role": "root"}})).is_err()
+        );
+
+        let rid = uuid::Uuid::nil();
+        let c: Call = serde_json::from_value(
+            json!({"id": 1, "op": "approve", "request_id": rid, "ttl_secs": 600}),
+        )
+        .expect("approve");
+        assert_eq!(
+            c.op,
+            OpCall::Approve {
+                request_id: rid,
+                ttl_secs: Some(600),
+                labels: None
+            }
+        );
+        for (d, want) in [
+            (json!("deny"), DecisionMsg::Deny),
+            (json!({"allow_once": {}}), DecisionMsg::AllowOnce {}),
+            (
+                json!({"allow": {"ttl_secs": 60, "labels": ["food"]}}),
+                DecisionMsg::Allow {
+                    ttl_secs: Some(60),
+                    labels: Some(vec![Label::new("food").expect("l")]),
+                },
+            ),
+        ] {
+            let c: Call = serde_json::from_value(
+                json!({"id": 2, "op": "decide", "request_id": rid, "decision": d}),
+            )
+            .expect("decide");
+            assert_eq!(
+                c.op,
+                OpCall::Decide {
+                    request_id: rid,
+                    decision: want.clone()
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(&want).expect("ser"),
+                serde_json::to_value(match &c.op {
+                    OpCall::Decide { decision, .. } => decision,
+                    _ => unreachable!(),
+                })
+                .expect("ser")
+            );
+        }
+        assert!(serde_json::from_value::<Call>(json!({"id": 3, "op": "drop_tables"})).is_err());
+        let e = serde_json::to_value(Event::Request {
+            request: RequestMsg {
+                request_id: rid,
+                agent: "cursor".into(),
+                labels: vec![],
+                ops: Ops::default(),
+                ttl_secs: 60,
+                limits: Limits::default(),
+                reason: None,
+                at: 0,
+            },
+        })
+        .expect("event");
+        assert_eq!(e["event"], "request");
+        assert_eq!(e["request"]["agent"], "cursor");
+    }
+}

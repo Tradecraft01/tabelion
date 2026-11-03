@@ -1,0 +1,459 @@
+//! The daemon (ADR-0011): the single writer for one Tabelion home. It serves door proxies (MCP
+//! over the socket), the owner's CLI and the desktop app on `<home>/door.sock`, speaking
+//! [`crate::ipc`]. The caller (the `tabelion serve` command) holds the home's lock and opens
+//! the vault; this module owns the socket, the connections and the shutdown.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rmcp::ServiceExt;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tabelion_core::AtomicStore;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, watch, Notify};
+
+use crate::config::DoorConfig;
+use crate::door::{Approver, Decision, Door, GrantRequest};
+use crate::ipc::{
+    Call, DecisionMsg, ErrorBody, Event, Hello, OpCall, Reply, RequestMsg, Role, ServerHello,
+    Welcome, PROTOCOL, SOCKET,
+};
+use crate::mcp::DoorServer;
+use crate::owner::OwnerGrant;
+use crate::requests::{self, OwnerDecision};
+use crate::DoorError;
+
+/// Longest accepted line on the owner/app channel (a memory is at most a few KiB).
+const MAX_LINE: u64 = 1 << 20;
+/// Time a client has to send its `hello`.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Defers every request and tells connected apps once it is persisted (SPEC-07 prompts).
+#[derive(Debug)]
+pub struct AppNotifier {
+    tx: broadcast::Sender<GrantRequest>,
+}
+
+impl Default for AppNotifier {
+    fn default() -> Self {
+        Self {
+            tx: broadcast::channel(64).0,
+        }
+    }
+}
+
+impl AppNotifier {
+    /// Receive requests as they are persisted (what connected apps are sent).
+    pub fn subscribe(&self) -> broadcast::Receiver<GrantRequest> {
+        self.tx.subscribe()
+    }
+}
+
+impl Approver for AppNotifier {
+    fn decide(&self, _: &GrantRequest) -> Decision {
+        Decision::Pending
+    }
+
+    fn pending(&self, req: &GrantRequest) {
+        // No app connected is fine: the request stays pending for the CLI.
+        let _ = self.tx.send(req.clone());
+    }
+}
+
+/// Daemon settings.
+#[derive(Clone, Debug)]
+pub struct DaemonOptions {
+    /// Tabelion home (socket and `door.json` live here).
+    pub home: PathBuf,
+    /// Exit after this long with no connections.
+    pub idle: Duration,
+}
+
+struct Shared<S: AtomicStore + Clone + Send + Sync + 'static> {
+    door: Arc<Door<S>>,
+    events: broadcast::Sender<GrantRequest>,
+    active: AtomicUsize,
+    changed: Notify,
+    shutdown: watch::Sender<bool>,
+    started: Instant,
+    opts: DaemonOptions,
+}
+
+/// Decrements the connection count when a connection ends.
+struct ConnGuard<S: AtomicStore + Clone + Send + Sync + 'static>(Arc<Shared<S>>);
+
+impl<S: AtomicStore + Clone + Send + Sync + 'static> Drop for ConnGuard<S> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed.notify_one();
+    }
+}
+
+/// Why the daemon stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// No connections for the idle timeout.
+    Idle,
+    /// An owner sent `shutdown`.
+    Requested,
+    /// SIGTERM or SIGINT.
+    Signal,
+}
+
+fn io(e: std::io::Error) -> DoorError {
+    DoorError::Config(format!("socket: {e}"))
+}
+
+/// Serve until idle, `shutdown` or a signal; then flush the ledger and remove the socket. The
+/// caller must hold the home's lock (so no other daemon owns the socket).
+pub async fn run<S>(
+    door: Arc<Door<S>>,
+    notifier: &AppNotifier,
+    opts: DaemonOptions,
+) -> Result<Stopped, DoorError>
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let sock = opts.home.join(SOCKET);
+    // Any socket file here is stale: we hold the lock.
+    match std::fs::remove_file(&sock) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let listener = UnixListener::bind(&sock).map_err(io)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+    }
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let shared = Arc::new(Shared {
+        door: Arc::clone(&door),
+        events: notifier.tx.clone(),
+        active: AtomicUsize::new(0),
+        changed: Notify::new(),
+        shutdown,
+        started: Instant::now(),
+        opts,
+    });
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).map_err(io)?;
+    let mut int = signal(SignalKind::interrupt()).map_err(io)?;
+    tracing::info!(idle_secs = shared.opts.idle.as_secs(), "daemon listening");
+    let stopped = loop {
+        let idle = async {
+            loop {
+                if shared.active.load(Ordering::SeqCst) == 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(shared.opts.idle) => {
+                            if shared.active.load(Ordering::SeqCst) == 0 { return; }
+                        }
+                        _ = shared.changed.notified() => {}
+                    }
+                } else {
+                    shared.changed.notified().await;
+                }
+            }
+        };
+        tokio::select! {
+            r = listener.accept() => match r {
+                Ok((stream, _)) => {
+                    shared.active.fetch_add(1, Ordering::SeqCst);
+                    let guard = ConnGuard(Arc::clone(&shared));
+                    tokio::spawn(async move {
+                        let s = Arc::clone(&guard.0);
+                        if let Err(e) = connection(s, stream).await {
+                            tracing::debug!(error = %e, "connection ended with an error");
+                        }
+                        drop(guard);
+                    });
+                }
+                Err(e) => tracing::warn!(error = %e, "accept failed"),
+            },
+            _ = idle => break Stopped::Idle,
+            _ = shutdown_rx.changed() => break Stopped::Requested,
+            _ = term.recv() => break Stopped::Signal,
+            _ = int.recv() => break Stopped::Signal,
+        }
+    };
+    drop(listener);
+    let _ = std::fs::remove_file(&sock);
+    door.flush().await?;
+    tracing::info!(?stopped, "daemon stopped; ledger flushed");
+    Ok(stopped)
+}
+
+async fn write_line<T: Serialize>(w: &mut OwnedWriteHalf, v: &T) -> std::io::Result<()> {
+    let mut s = serde_json::to_string(v).map_err(std::io::Error::other)?;
+    s.push('\n');
+    w.write_all(s.as_bytes()).await?;
+    w.flush().await
+}
+
+async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    let n = (&mut *r).take(MAX_LINE).read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') && n as u64 >= MAX_LINE {
+        return Err(std::io::Error::other("line too long"));
+    }
+    Ok(Some(line))
+}
+
+fn refused(code: &str, message: impl Into<String>) -> ServerHello {
+    ServerHello {
+        v: PROTOCOL,
+        welcome: None,
+        error: Some(ErrorBody {
+            code: code.into(),
+            message: message.into(),
+        }),
+    }
+}
+
+async fn connection<S>(shared: Arc<Shared<S>>, stream: UnixStream) -> std::io::Result<()>
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    let first = match tokio::time::timeout(HELLO_TIMEOUT, read_line(&mut r)).await {
+        Ok(Ok(Some(l))) => l,
+        _ => return Ok(()),
+    };
+    let hello: Hello = match serde_json::from_str(&first) {
+        Ok(h) => h,
+        Err(_) => {
+            // Tell an old/new client the version we speak, then close.
+            let v: Option<u32> = serde_json::from_str::<Value>(&first)
+                .ok()
+                .and_then(|v| v.get("v").and_then(Value::as_u64))
+                .and_then(|v| u32::try_from(v).ok());
+            let r = match v {
+                Some(v) if v != PROTOCOL => refused(
+                    "unsupported_version",
+                    format!("this daemon speaks tabelion.ipc.v{PROTOCOL}, not v{v}"),
+                ),
+                _ => refused("bad_hello", "expected {\"v\":1,\"hello\":{\"role\":…}}"),
+            };
+            return write_line(&mut w, &r).await;
+        }
+    };
+    if hello.v != PROTOCOL {
+        let r = refused(
+            "unsupported_version",
+            format!(
+                "this daemon speaks tabelion.ipc.v{PROTOCOL}, not v{}",
+                hello.v
+            ),
+        );
+        return write_line(&mut w, &r).await;
+    }
+    let welcome = ServerHello {
+        v: PROTOCOL,
+        welcome: Some(Welcome {
+            daemon: env!("CARGO_PKG_VERSION").into(),
+            pid: std::process::id(),
+        }),
+        error: None,
+    };
+    match hello.hello {
+        Role::Door { agent, key } => {
+            // door.json is re-read per connection: `agent add/rekey` apply to new connections.
+            let cfg = match DoorConfig::load(&shared.opts.home.join("door.json")) {
+                Ok(c) => c,
+                Err(e) => return write_line(&mut w, &refused("internal", e.to_string())).await,
+            };
+            let identity = cfg.identify(agent.as_deref(), key.as_deref());
+            write_line(&mut w, &welcome).await?;
+            let server = DoorServer::new(Arc::clone(&shared.door), identity);
+            match server.serve((r, w)).await {
+                Ok(running) => {
+                    let _ = running.waiting().await;
+                }
+                Err(e) => tracing::debug!(error = %e, "mcp session did not start"),
+            }
+            Ok(())
+        }
+        Role::Owner => {
+            write_line(&mut w, &welcome).await?;
+            while let Some(line) = read_line(&mut r).await? {
+                let reply = handle(&shared, false, &line).await;
+                write_line(&mut w, &reply).await?;
+            }
+            Ok(())
+        }
+        Role::App => {
+            write_line(&mut w, &welcome).await?;
+            let mut events = shared.events.subscribe();
+            loop {
+                tokio::select! {
+                    line = read_line(&mut r) => match line? {
+                        Some(line) => {
+                            let reply = handle(&shared, true, &line).await;
+                            write_line(&mut w, &reply).await?;
+                        }
+                        None => return Ok(()),
+                    },
+                    ev = events.recv() => match ev {
+                        Ok(req) if req.agent_id.is_some() => {
+                            let e = Event::Request { request: RequestMsg::from(&req) };
+                            write_line(&mut w, &e).await?;
+                        }
+                        Ok(_) => {}
+                        // Missed some: the app can ask for `pending`.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn err(id: u64, code: &str, message: impl Into<String>) -> Reply {
+    Reply {
+        id,
+        ok: None,
+        err: Some(ErrorBody {
+            code: code.into(),
+            message: message.into(),
+        }),
+    }
+}
+
+fn from_door(id: u64, e: DoorError) -> Reply {
+    let code = match &e {
+        DoorError::Config(m) if m.starts_with("no ") => "not_found",
+        DoorError::Config(_) | DoorError::Core(tabelion_core::CoreError::Projection(_)) => {
+            "invalid"
+        }
+        DoorError::Core(tabelion_core::CoreError::Invalid(_)) => "invalid",
+        _ => "internal",
+    };
+    err(id, code, e.to_string())
+}
+
+fn ok(id: u64, v: Value) -> Reply {
+    Reply {
+        id,
+        ok: Some(v),
+        err: None,
+    }
+}
+
+async fn handle<S>(shared: &Arc<Shared<S>>, app: bool, line: &str) -> Reply
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let call: Call = match serde_json::from_str(line) {
+        Ok(c) => c,
+        Err(e) => {
+            let id = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|v| v.get("id").and_then(Value::as_u64))
+                .unwrap_or(0);
+            return err(id, "invalid", format!("bad request: {e}"));
+        }
+    };
+    let id = call.id;
+    let door = &shared.door;
+    let app_allowed = matches!(
+        call.op,
+        OpCall::Pending | OpCall::Decide { .. } | OpCall::Status
+    );
+    if app && !app_allowed {
+        return err(
+            id,
+            "not_allowed",
+            "the app role may only list, decide and ask status",
+        );
+    }
+    let r = match call.op {
+        OpCall::Remember { content, labels } => {
+            if content.trim().is_empty() || content.chars().count() > 65_536 || labels.is_empty() {
+                return err(id, "invalid", "text (1–65536 chars) and at least one label");
+            }
+            door.owner_remember(content, labels)
+                .await
+                .map(|m| json!({"memory_id": m}))
+        }
+        OpCall::Forget { memory_id } => door.owner_forget(memory_id).await.map(|()| json!({})),
+        OpCall::Grant {
+            agent_id,
+            labels,
+            ops,
+            ttl_secs,
+            limits,
+        } => door
+            .owner_grant(OwnerGrant {
+                agent_id,
+                labels,
+                ops,
+                ttl_secs,
+                limits,
+            })
+            .await
+            .map(|(g, exp)| json!({"grant_id": g, "expires_at": exp})),
+        OpCall::Revoke { grant_id } => door.owner_revoke(grant_id).await.map(|()| json!({})),
+        OpCall::Approve {
+            request_id,
+            ttl_secs,
+            labels,
+        }
+        | OpCall::Decide {
+            request_id,
+            decision: DecisionMsg::Allow { ttl_secs, labels },
+        } => door
+            .owner_decide(request_id, OwnerDecision::Approve { ttl_secs, labels })
+            .await
+            .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
+        OpCall::Deny { request_id }
+        | OpCall::Decide {
+            request_id,
+            decision: DecisionMsg::Deny,
+        } => door
+            .owner_decide(request_id, OwnerDecision::Deny)
+            .await
+            .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
+        OpCall::Decide {
+            decision: DecisionMsg::AllowOnce {},
+            ..
+        } => return err(id, "unsupported", "allow_once arrives with SPEC-07"),
+        OpCall::Pending => {
+            let v = door.vault().read().await;
+            requests::pending(&v, &door.space()).await.map(|p| {
+                let msgs: Vec<RequestMsg> = p.iter().map(RequestMsg::from).collect();
+                json!({"requests": msgs})
+            })
+        }
+        OpCall::Flush => door.flush().await.map(|h| json!({"ledger_seq": h.seq})),
+        OpCall::Status => door.flush().await.map(|h| {
+            json!({
+                "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": PROTOCOL,
+                "uptime_secs": shared.started.elapsed().as_secs(),
+                // This connection included.
+                "connections": shared.active.load(Ordering::SeqCst),
+                "idle_timeout_secs": shared.opts.idle.as_secs(),
+                "ledger_seq": h.seq,
+            })
+        }),
+        OpCall::Shutdown => {
+            let _ = shared.shutdown.send(true);
+            Ok(json!({}))
+        }
+    };
+    match r {
+        Ok(v) => ok(id, v),
+        Err(e) => from_door(id, e),
+    }
+}

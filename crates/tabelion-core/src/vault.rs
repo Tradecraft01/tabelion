@@ -27,7 +27,7 @@ use crate::model::{
     normalize_labels, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
 };
 use crate::projection::{MemberStatus, Memory, MemoryStatus, SpaceState};
-use crate::store::{KeyStore, Snapshot, Store};
+use crate::store::{AtomicStore, KeyStore, KvOp, Snapshot, Store};
 
 /// Input for [`Vault::propose_memory`].
 #[derive(Clone, Debug)]
@@ -349,6 +349,8 @@ pub struct Vault<S: Store + KeyStore> {
     personal: SpaceId,
     owner: MemberId,
     spaces: BTreeMap<SpaceId, SpaceState>,
+    /// Opened with [`Vault::open_reader`]: never writes (ADR-0011).
+    reader: bool,
 }
 
 impl<S: Store + KeyStore> std::fmt::Debug for Vault<S> {
@@ -378,6 +380,7 @@ impl<S: Store + KeyStore> Vault<S> {
             personal: SpaceId::new(),
             owner: MemberId::new(),
             spaces: BTreeMap::new(),
+            reader: false,
         }
     }
 
@@ -402,6 +405,40 @@ impl<S: Store + KeyStore> Vault<S> {
     /// tail, upgrade SPEC-01 data, and repair interrupted operations.
     pub async fn open(store: S, master: &MasterKey) -> Result<Self> {
         Self::open_with_migrations(store, master, Migrations::current()).await
+    }
+
+    /// Open for reading while another process is the writer (ADR-0011: the daemon). Nothing is
+    /// written: no open-time repairs (they are left to the writer) and every mutation fails
+    /// with [`CoreError::ReadOnly`].
+    pub async fn open_reader(store: S, master: &MasterKey) -> Result<Self> {
+        let legacy = legacy_v0::payload_key(master)?;
+        let space_ids = store.spaces().await?;
+        let (identity, signer) = match store.kv_get(NS_DEVICE, DEVICE_IDENTITY).await? {
+            Some(raw) => open_identity(&raw, master)?,
+            None => return Err(CoreError::NotInitialised),
+        };
+        let mut v = Self::empty(store, Migrations::current(), identity, signer, legacy);
+        v.reader = true;
+        for space in space_ids {
+            v.load_space(space).await?;
+        }
+        let (personal, owner) = v.find_personal().ok_or(CoreError::NotInitialised)?;
+        v.personal = personal;
+        v.owner = owner;
+        Ok(v)
+    }
+
+    /// True if opened with [`Vault::open_reader`].
+    pub fn is_reader(&self) -> bool {
+        self.reader
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.reader {
+            Err(CoreError::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 
     /// [`Vault::open`] with an explicit migration chain (schema upgrades, fixture tests).
@@ -448,6 +485,12 @@ impl<S: Store + KeyStore> Vault<S> {
             }
         }
 
+        if self.reader {
+            // Repairs below write; the writer process makes them.
+            self.crypto.insert(space, crypto);
+            self.spaces.insert(space, state);
+            return Ok(());
+        }
         if is_legacy {
             // SPEC-01 space (everything under the legacy key): give it a space key.
             let key = SpaceKey::generate()?;
@@ -576,6 +619,7 @@ impl<S: Store + KeyStore> Vault<S> {
 
     /// Create a family or team space owned by this device's identity.
     pub async fn create_space(&mut self, kind: SpaceKind) -> Result<SpaceId> {
+        self.writable()?;
         if kind == SpaceKind::Personal {
             return Err(CoreError::Invalid("only one personal space"));
         }
@@ -641,6 +685,7 @@ impl<S: Store + KeyStore> Vault<S> {
         payload: EventPayload,
         body: Option<&MemoryBody>,
     ) -> Result<u64> {
+        self.writable()?;
         let state = self.spaces.get_mut(space).ok_or(CoreError::UnknownSpace)?;
         let key = self
             .crypto
@@ -669,6 +714,7 @@ impl<S: Store + KeyStore> Vault<S> {
         role: Role,
         pubkey: Option<[u8; 32]>,
     ) -> Result<MemberId> {
+        self.writable()?;
         let id = MemberId::new();
         let added = MemberAdded {
             member_id: id,
@@ -692,6 +738,7 @@ impl<S: Store + KeyStore> Vault<S> {
 
     /// Revoke a member, then rotate the space key (revocation = rotate + rewrap).
     pub async fn revoke_member(&mut self, space: &SpaceId, member_id: MemberId) -> Result<u64> {
+        self.writable()?;
         let seq = self
             .commit(
                 space,
@@ -706,6 +753,7 @@ impl<S: Store + KeyStore> Vault<S> {
     /// drop revoked members' wraps. Old data stays readable through the retired key until
     /// re-wrapped ([`Vault::reencrypt_retired`]). Returns the new kid.
     pub async fn rotate_space_key(&mut self, space: &SpaceId) -> Result<Kid> {
+        self.writable()?;
         let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
         let pks = self.member_pks(state);
         let revoked: Vec<[u8; 32]> = state
@@ -751,6 +799,7 @@ impl<S: Store + KeyStore> Vault<S> {
     /// Re-wrap object keys still wrapped under retired generations with the current one.
     /// Returns how many were re-wrapped. Safe to run at any time (lazy re-encryption).
     pub async fn reencrypt_retired(&mut self, space: &SpaceId) -> Result<usize> {
+        self.writable()?;
         let wraps = load_object_wraps(&self.store, space).await?;
         let crypto = self.crypto.get(space).ok_or(CoreError::NoSpaceKey)?;
         let current = crypto.object_wrap_key()?;
@@ -919,6 +968,7 @@ impl<S: Store + KeyStore> Vault<S> {
     }
 
     async fn snapshot_space(&mut self, space: &SpaceId) -> Result<()> {
+        self.writable()?;
         let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
         let key = self
             .crypto
@@ -932,91 +982,6 @@ impl<S: Store + KeyStore> Vault<S> {
             state: enc,
         };
         self.store.save_snapshot(space, &snap).await?;
-        Ok(())
-    }
-
-    /// True if the store holds events of `space` this vault has not applied: another process
-    /// (the CLI while a door runs, or a second door) appended them. One indexed query.
-    pub async fn is_behind(&self, space: &SpaceId) -> Result<bool> {
-        let known = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?.head;
-        Ok(self.store.head(space).await? != known)
-    }
-
-    /// Catch up with events appended to the store by another process: every space whose
-    /// stored head moved is brought up to date (see [`Vault::refresh_space`]) and spaces
-    /// created elsewhere are loaded. Discovering spaces scans the log; when only known spaces
-    /// matter (the door), use [`Vault::refresh_space`]. Returns whether anything changed.
-    pub async fn refresh(&mut self) -> Result<bool> {
-        let mut changed = false;
-        for space in self.store.spaces().await? {
-            changed |= if self.spaces.contains_key(&space) {
-                self.refresh_space(&space).await?
-            } else {
-                self.load_space(space).await?;
-                true
-            };
-        }
-        if changed {
-            tracing::debug!("vault refreshed from store");
-        }
-        Ok(changed)
-    }
-
-    /// Catch up one known space: apply only the events after this vault's head (keys and the
-    /// new memories' object wraps are re-read); if that fails for any reason, reload the space
-    /// from its snapshot and log. Returns whether anything changed. Nothing is written except
-    /// the repairs [`Vault::open`] also makes.
-    pub async fn refresh_space(&mut self, space: &SpaceId) -> Result<bool> {
-        if !self.is_behind(space).await? {
-            return Ok(false);
-        }
-        if let Err(e) = self.catch_up_space(*space).await {
-            tracing::info!(space = %space, error = %e, "incremental catch-up failed; reloading space");
-            self.load_space(*space).await?;
-        }
-        Ok(true)
-    }
-
-    /// Apply only the events after this vault's head (the common case: a few owner writes).
-    /// Key records are re-read (rotation by the other process), and only the object-key wraps
-    /// of memories the new events seal are fetched. On error the caller reloads the space,
-    /// which also discards any partly applied state.
-    async fn catch_up_space(&mut self, space: SpaceId) -> Result<()> {
-        let head = self.spaces.get(&space).ok_or(CoreError::UnknownSpace)?.head;
-        let events = self.store.read_from(&space, head + 1).await?;
-        let crypto = load_space_crypto(&self.store, &space, &self.identity, &self.legacy)
-            .await?
-            .ok_or(CoreError::NoSpaceKey)?;
-        let mut wraps = HashMap::new();
-        for e in &events {
-            if let EventPayload::MemoryProposed(MemoryProposed {
-                memory_id,
-                body: MemoryBodyRef::Sealed(_),
-                ..
-            }) = e.open(&space, &crypto.payload, &self.migrations)?
-            {
-                let name = object_key_name(&space, &memory_id);
-                if let Some(raw) = self.store.kv_get(NS_OBJECT_KEYS, &name).await? {
-                    let w: Encrypted = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
-                    wraps.insert(memory_id, w);
-                }
-            }
-        }
-        let state = self.spaces.get_mut(&space).ok_or(CoreError::UnknownSpace)?;
-        {
-            let bodies = body_resolver(space, &wraps, &crypto.object_wrap);
-            for e in &events {
-                state.apply_event(e, &crypto.payload, &self.migrations, &bodies)?;
-            }
-        }
-        // The writer updated the shared search index in its own commit; repair if it didn't.
-        if self.store.index_seq(&space).await? != state.head {
-            self.store.reset_index(&space).await?;
-            self.store
-                .apply_index(&space, state.head, &state.index_ops())
-                .await?;
-        }
-        self.crypto.insert(space, crypto);
         Ok(())
     }
 
@@ -1081,6 +1046,50 @@ impl<S: Store + KeyStore> Vault<S> {
     pub fn export_markdown(&self, space: &SpaceId, dir: &Path) -> Result<usize> {
         let state = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?;
         crate::export::export_markdown(state, dir)
+    }
+}
+
+impl<S: AtomicStore> Vault<S> {
+    /// [`Vault::issue_grant`], with `kv` KeyStore operations committed in the **same**
+    /// transaction as the `GrantIssued` event (ADR-0011: approving a request issues the grant
+    /// and moves the request record together, or does neither).
+    ///
+    /// The caller picks `id` (e.g. [`GrantId::new`]) so the records can name the grant.
+    pub async fn issue_grant_with(
+        &mut self,
+        space: &SpaceId,
+        id: GrantId,
+        g: NewGrant,
+        kv: Vec<KvOp>,
+    ) -> Result<GrantId> {
+        self.writable()?;
+        let payload = EventPayload::GrantIssued(GrantIssued {
+            grant_id: id,
+            agent_id: g.agent_id,
+            labels: normalize_labels(g.labels),
+            ops: g.ops,
+            ttl_secs: g.ttl_secs,
+            limits: g.limits,
+            issued_by: g.issued_by,
+        });
+        let state = self.spaces.get_mut(space).ok_or(CoreError::UnknownSpace)?;
+        let key = self
+            .crypto
+            .get(space)
+            .ok_or(CoreError::NoSpaceKey)?
+            .payload_key()?;
+        state.validate_with_body(&payload, None)?;
+        let seq = state.head + 1;
+        let ts = now_millis();
+        let event = Event::seal(space, seq, ts, &payload, key)?;
+        // Nothing is applied in memory unless the transaction committed.
+        self.store
+            .append_with_kv(space, std::slice::from_ref(&event), kv)
+            .await?;
+        let ops = state.apply_with_body(seq, ts, event.schema_version, &payload, None)?;
+        self.store.apply_index(space, seq, &ops).await?;
+        tracing::debug!(space = %space, seq, "grant issued with records");
+        Ok(id)
     }
 }
 
@@ -1281,5 +1290,138 @@ mod shred_tests {
                 .is_none(),
             "shred completed on open"
         );
+    }
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    //! ADR-0011 §7: the grant event and the KeyStore records commit together or not at all.
+    use super::*;
+    use crate::store::SqliteStore;
+
+    fn put(k: &str) -> KvOp {
+        KvOp::Put {
+            ns: "requests".into(),
+            key: k.into(),
+            value: b"sealed".to_vec(),
+        }
+    }
+
+    async fn vault() -> Vault<SqliteStore> {
+        let setup = Setup::with_master_key(MasterKey::from_bytes([7; 32])).expect("setup");
+        let store = SqliteStore::open_in_memory(&setup.master_key.db_key().expect("db key"))
+            .expect("store");
+        Vault::init(store, &setup).await.expect("init")
+    }
+
+    fn grant(v: &Vault<SqliteStore>) -> NewGrant {
+        NewGrant {
+            agent_id: AgentId::new(),
+            labels: vec![Label::new("food").expect("label")],
+            ops: Ops {
+                read: true,
+                write: false,
+                act: false,
+            },
+            ttl_secs: 60,
+            limits: Default::default(),
+            issued_by: v.owner(),
+        }
+    }
+
+    #[tokio::test]
+    async fn grant_and_records_commit_together() {
+        let mut v = vault().await;
+        let sp = v.personal_space();
+        v.store
+            .kv_put("requests", "pending/1", b"x")
+            .await
+            .expect("seed");
+        let id = v
+            .issue_grant_with(
+                &sp,
+                GrantId::new(),
+                grant(&v),
+                vec![
+                    KvOp::Delete {
+                        ns: "requests".into(),
+                        key: "pending/1".into(),
+                    },
+                    put("decided/1"),
+                ],
+            )
+            .await
+            .expect("issue");
+        assert!(v.state(&sp).expect("s").grants.contains_key(&id));
+        assert_eq!(
+            v.store.kv_get("requests", "pending/1").await.expect("g"),
+            None
+        );
+        assert!(v
+            .store
+            .kv_get("requests", "decided/1")
+            .await
+            .expect("g")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn crash_between_event_and_records_leaves_neither() {
+        let mut v = vault().await;
+        let sp = v.personal_space();
+        let head = v.state(&sp).expect("s").head;
+        v.store
+            .kv_put("requests", "pending/1", b"x")
+            .await
+            .expect("seed");
+        // Fault injected *after* the event row is inserted, inside the same transaction.
+        v.store
+            .exec_test_sql(
+                "CREATE TEMP TRIGGER crash BEFORE INSERT ON key_records WHEN NEW.k = 'decided/1'
+                 BEGIN SELECT RAISE(ABORT, 'crash'); END;",
+            )
+            .expect("trigger");
+        let err = v
+            .issue_grant_with(
+                &sp,
+                GrantId::new(),
+                grant(&v),
+                vec![
+                    KvOp::Delete {
+                        ns: "requests".into(),
+                        key: "pending/1".into(),
+                    },
+                    put("decided/1"),
+                ],
+            )
+            .await;
+        assert!(err.is_err());
+        assert_eq!(
+            v.store.head(&sp).await.expect("head"),
+            head,
+            "no event stored"
+        );
+        assert_eq!(
+            v.state(&sp).expect("s").head,
+            head,
+            "nothing applied in memory"
+        );
+        assert!(v.state(&sp).expect("s").grants.is_empty());
+        assert!(
+            v.store
+                .kv_get("requests", "pending/1")
+                .await
+                .expect("g")
+                .is_some(),
+            "request still pending"
+        );
+        // The vault keeps working: the next commit gets the same seq.
+        v.store.exec_test_sql("DROP TRIGGER crash;").expect("drop");
+        let id = v
+            .issue_grant_with(&sp, GrantId::new(), grant(&v), vec![put("decided/1")])
+            .await
+            .expect("retry");
+        assert_eq!(v.state(&sp).expect("s").head, head + 1);
+        assert!(v.state(&sp).expect("s").grants.contains_key(&id));
     }
 }

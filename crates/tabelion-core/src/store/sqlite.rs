@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
-use super::{KeyStore, KvOp, Snapshot, Store, StoreError};
+use super::{AtomicStore, KeyStore, KvOp, Snapshot, Store, StoreError};
 use crate::envelope::Encrypted;
 use crate::event::{Event, EventKind};
 use crate::ids::{MemoryId, SpaceId};
@@ -393,50 +393,11 @@ trait Blocking {
 
 impl Blocking for Connection {
     fn append(&mut self, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError> {
-        let first = events.first().ok_or(StoreError::EmptyAppend)?;
-        if events
-            .windows(2)
-            .any(|w| w[1].seq != w[0].seq.wrapping_add(1))
-        {
-            return Err(StoreError::NonContiguous);
-        }
         let tx = self
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(be)?;
-        let head = head_conn(&tx, space)?;
-        let expected = head.saturating_add(1);
-        if first.seq != expected {
-            return Err(StoreError::SeqConflict {
-                expected,
-                got: first.seq,
-            });
-        }
-        let sid = space.to_string();
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    "INSERT INTO events (space_id, seq, ts, kind, schema_version, env_v, alg, kid, nonce, ct)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                )
-                .map_err(be)?;
-            for e in events {
-                stmt.execute(params![
-                    sid,
-                    to_i64(e.seq)?,
-                    e.ts,
-                    e.kind.as_str(),
-                    e.schema_version,
-                    e.payload.v,
-                    e.payload.alg,
-                    &e.payload.kid[..],
-                    e.payload.nonce,
-                    e.payload.ct,
-                ])
-                .map_err(be)?;
-            }
-        }
+        let last = append_in(&tx, space, events)?;
         tx.commit().map_err(be)?;
-        let last = events.last().map(|e| e.seq).unwrap_or(head);
         tracing::debug!(space = %space, count = events.len(), head = last, "events appended");
         Ok(last)
     }
@@ -708,6 +669,70 @@ impl Blocking for Connection {
     }
 }
 
+/// Insert `events` inside an open transaction (checks contiguity and the head). Returns the new
+/// head.
+fn append_in(tx: &Connection, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError> {
+    let first = events.first().ok_or(StoreError::EmptyAppend)?;
+    if events
+        .windows(2)
+        .any(|w| w[1].seq != w[0].seq.wrapping_add(1))
+    {
+        return Err(StoreError::NonContiguous);
+    }
+    let head = head_conn(tx, space)?;
+    let expected = head.saturating_add(1);
+    if first.seq != expected {
+        return Err(StoreError::SeqConflict {
+            expected,
+            got: first.seq,
+        });
+    }
+    let sid = space.to_string();
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO events (space_id, seq, ts, kind, schema_version, env_v, alg, kid, nonce, ct)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .map_err(be)?;
+    for e in events {
+        stmt.execute(params![
+            sid,
+            to_i64(e.seq)?,
+            e.ts,
+            e.kind.as_str(),
+            e.schema_version,
+            e.payload.v,
+            e.payload.alg,
+            &e.payload.kid[..],
+            e.payload.nonce,
+            e.payload.ct,
+        ])
+        .map_err(be)?;
+    }
+    Ok(events.last().map_or(head, |e| e.seq))
+}
+
+/// Apply KeyStore ops inside an open transaction.
+fn kv_in(tx: &Connection, ops: &[KvOp]) -> Result<(), StoreError> {
+    let mut put = tx
+        .prepare_cached(
+            "INSERT INTO key_records (ns, k, v) VALUES (?1, ?2, ?3)
+             ON CONFLICT(ns, k) DO UPDATE SET v = excluded.v",
+        )
+        .map_err(be)?;
+    let mut del = tx
+        .prepare_cached("DELETE FROM key_records WHERE ns = ?1 AND k = ?2")
+        .map_err(be)?;
+    for op in ops {
+        match op {
+            KvOp::Put { ns, key, value } => put.execute(params![ns, key, value]),
+            KvOp::Delete { ns, key } => del.execute(params![ns, key]),
+        }
+        .map_err(be)?;
+    }
+    Ok(())
+}
+
 impl Store for SqliteStore {
     async fn append(&mut self, space: &SpaceId, events: &[Event]) -> Result<u64, StoreError> {
         let (space, events) = (*space, events.to_vec());
@@ -867,24 +892,7 @@ impl KeyStore for SqliteStore {
             let tx = c
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(be)?;
-            {
-                let mut put = tx
-                    .prepare_cached(
-                        "INSERT INTO key_records (ns, k, v) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(ns, k) DO UPDATE SET v = excluded.v",
-                    )
-                    .map_err(be)?;
-                let mut del = tx
-                    .prepare_cached("DELETE FROM key_records WHERE ns = ?1 AND k = ?2")
-                    .map_err(be)?;
-                for op in &ops {
-                    match op {
-                        KvOp::Put { ns, key, value } => put.execute(params![ns, key, value]),
-                        KvOp::Delete { ns, key } => del.execute(params![ns, key]),
-                    }
-                    .map_err(be)?;
-                }
-            }
+            kv_in(&tx, &ops)?;
             tx.commit().map_err(be)
         })
         .await
@@ -898,6 +906,41 @@ impl KeyStore for SqliteStore {
                 .map_err(be)
         })
         .await
+    }
+}
+
+impl AtomicStore for SqliteStore {
+    async fn append_with_kv(
+        &mut self,
+        space: &SpaceId,
+        events: &[Event],
+        ops: Vec<KvOp>,
+    ) -> Result<u64, StoreError> {
+        let (space, events) = (*space, events.to_vec());
+        self.run(move |c| {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(be)?;
+            let last = append_in(&tx, &space, &events)?;
+            kv_in(&tx, &ops)?;
+            tx.commit().map_err(be)?;
+            Ok(last)
+        })
+        .await
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl SqliteStore {
+    /// Run raw SQL on this store's connection. **Tests only** (fault injection, e.g. a trigger
+    /// that aborts a write to simulate a crash inside a transaction). Enabled by the
+    /// `test-hooks` feature, never in release builds.
+    pub fn exec_test_sql(&self, sql: &str) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .map_err(|_| StoreError::Backend("connection lock poisoned".into()))?
+            .execute_batch(sql)
+            .map_err(be)
     }
 }
 

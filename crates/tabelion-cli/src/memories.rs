@@ -5,10 +5,11 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use tabelion_core::projection::GrantStatus;
-use tabelion_core::{Label, Memory, MemoryStatus, MemoryType, NewMemory, Provenance};
+use tabelion_core::{Label, Memory, MemoryStatus};
 use tabelion_door::DoorConfig;
 
 use crate::args::{usage, Args};
+use crate::client::Owner;
 use crate::ui::{by_prefix, clean, dim, excerpt, green, now_ms, short, table, utc, yellow};
 use crate::unlock::{config, open_vault, space};
 
@@ -211,27 +212,12 @@ pub async fn remember(dir: &Path, a: &Args) -> Result<()> {
         return Err(usage("the text is empty"));
     }
     let labels = a.labels()?;
-    let cfg = config(dir)?;
-    let mut v = open_vault(dir).await?;
-    let sp = space(&cfg, &v);
-    let id = v
-        .propose_memory(
-            &sp,
-            NewMemory {
-                memory_type: MemoryType::Fact,
-                content: text,
-                labels: labels.clone(),
-                provenance: Provenance {
-                    source: "manual".into(),
-                    actor: v.owner().to_string(),
-                    ts: now_ms(),
-                    derivation: "verbatim".into(),
-                },
-                confidence: 1.0,
-            },
-        )
+    config(dir)?;
+    let r = Owner::open(dir)
+        .await?
+        .call(serde_json::json!({"op": "remember", "content": text, "labels": labels}))
         .await?;
-    v.accept_memory(&sp, id).await?;
+    let id = r["memory_id"].as_str().unwrap_or("").to_owned();
     println!("Memory {} added ({}).", short(&id), labels_str(&labels));
     Ok(())
 }
@@ -242,17 +228,18 @@ pub async fn forget(dir: &Path, a: &Args) -> Result<()> {
     a.only(&["yes"], 2)?;
     let prefix = a.need(1, "memory id (see `tabelion list`)")?;
     let cfg = config(dir)?;
-    let mut v = open_vault(dir).await?;
-    let sp = space(&cfg, &v);
-    let st = v
-        .state(&sp)
-        .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-    let live = st
-        .memories
-        .values()
-        .filter(|m| m.status != MemoryStatus::Forgotten);
-    let m = by_prefix(live, |m| m.id.to_string(), prefix, "memory")?;
-    let (id, preview) = (m.id, excerpt(m.content.as_deref().unwrap_or(""), 60));
+    let (id, preview) = {
+        let v = open_vault(dir).await?;
+        let st = v
+            .state(&space(&cfg, &v))
+            .ok_or_else(|| anyhow::anyhow!("space not found"))?;
+        let live = st
+            .memories
+            .values()
+            .filter(|m| m.status != MemoryStatus::Forgotten);
+        let m = by_prefix(live, |m| m.id.to_string(), prefix, "memory")?;
+        (m.id, excerpt(m.content.as_deref().unwrap_or(""), 60))
+    };
     if !a.has("yes") {
         if !std::io::stdin().is_terminal() {
             bail!("forgetting cannot be undone; add --yes to confirm");
@@ -268,7 +255,10 @@ pub async fn forget(dir: &Path, a: &Args) -> Result<()> {
             return Ok(());
         }
     }
-    v.forget_memory(&sp, id).await?;
+    Owner::open(dir)
+        .await?
+        .call(serde_json::json!({"op": "forget", "memory_id": id}))
+        .await?;
     println!(
         "Forgotten {}: its key is destroyed, so no agent and no export can read it again.",
         short(&id)

@@ -9,11 +9,29 @@ use tabelion_core::Label;
 
 /// Flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
-    "dir", "labels", "ttl", "rate", "count", "agent", "install", "out", "format", "n",
+    "dir",
+    "labels",
+    "ttl",
+    "rate",
+    "count",
+    "agent",
+    "install",
+    "out",
+    "format",
+    "n",
+    "idle-timeout",
 ];
 /// Flags that don't.
 const BOOL_FLAGS: &[&str] = &[
-    "read", "write", "act", "pending", "print", "all", "yes", "help",
+    "read",
+    "write",
+    "act",
+    "pending",
+    "print",
+    "all",
+    "yes",
+    "help",
+    "passphrase-stdin",
 ];
 
 /// A usage mistake: printed as one line plus a pointer to `--help`, exit code 2.

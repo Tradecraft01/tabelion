@@ -9,7 +9,7 @@ use tabelion_door::{load_chain, Identity};
 use crate::args::{tilde, Args};
 use crate::clients::{self, Client};
 use crate::ui::{dim, green, red, yellow};
-use crate::unlock::{config, key_file, keychain_enabled, open_vault_with, space};
+use crate::unlock::{config, key_file, keychain_enabled, open_reader_with, space};
 
 /// Where the running binary stands relative to `$PATH`.
 pub enum OnPath {
@@ -160,7 +160,10 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             std::process::exit(1);
         }
     };
-    match open_vault_with(dir, false).await {
+    if let Err(e) = crate::client::flush_if_running(dir).await {
+        r.warn(&format!("daemon did not flush: {e:#}"));
+    }
+    match open_reader_with(dir, false).await {
         Ok(v) => {
             r.ok("unlocks and opens your data");
             let pk = tabelion_ledger::Signer::public_key(v.signer());
@@ -175,6 +178,8 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
         }
         Err(e) => r.fail(&format!("cannot open your data: {e:#}")),
     }
+
+    daemon_status(&mut r, dir).await;
 
     let my_dir = canon(dir);
     for c in Client::ALL {
@@ -248,4 +253,26 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
     }
     println!("All checks passed.");
     Ok(())
+}
+
+/// Running daemon (pid, uptime, connections) or not; flags a stale socket.
+async fn daemon_status(r: &mut Report, dir: &Path) {
+    let sock = dir.join(tabelion_door::ipc::SOCKET);
+    match crate::client::Owner::if_running(dir).await {
+        Ok(Some(mut o)) => match o.call(serde_json::json!({"op": "status"})).await {
+            Ok(st) => r.ok(&format!(
+                "daemon running: pid {}, up {}, {} other connection(s), stops after {} idle",
+                st["pid"],
+                crate::ui::span(st["uptime_secs"].as_i64().unwrap_or(0)),
+                st["connections"].as_u64().unwrap_or(1).saturating_sub(1),
+                crate::ui::span(st["idle_timeout_secs"].as_i64().unwrap_or(0)),
+            )),
+            Err(e) => r.fail(&format!("daemon answers but status failed: {e:#}")),
+        },
+        Ok(None) if sock.exists() => r.warn(
+            "daemon socket present but nobody answers (crashed?); it is replaced on the next start",
+        ),
+        Ok(None) => r.ok("daemon not running (starts with the first door or owner command)"),
+        Err(e) => r.fail(&format!("daemon: {e:#}")),
+    }
 }
