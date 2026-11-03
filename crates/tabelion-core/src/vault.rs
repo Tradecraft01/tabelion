@@ -76,6 +76,19 @@ fn snapshot_ad(space: &SpaceId, seq: u64) -> Vec<u8> {
     ad
 }
 
+/// Associated data of an auxiliary record: binds it to (space, namespace, key) so a sealed
+/// record copied to another slot fails to open.
+fn record_ad(space: &SpaceId, ns: &str, key: &str) -> Vec<u8> {
+    let mut ad = Vec::with_capacity(64 + ns.len() + key.len());
+    ad.extend_from_slice(b"tabelion.record\x00\x01");
+    ad.extend_from_slice(space.as_bytes());
+    for part in [ns, key] {
+        ad.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        ad.extend_from_slice(part.as_bytes());
+    }
+    ad
+}
+
 /// Device identity record (sealed seeds; public keys in the clear).
 #[derive(Serialize, Deserialize)]
 struct IdentityRecord {
@@ -920,6 +933,122 @@ impl<S: Store + KeyStore> Vault<S> {
         };
         self.store.save_snapshot(space, &snap).await?;
         Ok(())
+    }
+
+    /// True if the store holds events of `space` this vault has not applied: another process
+    /// (the CLI while a door runs, or a second door) appended them. One indexed query.
+    pub async fn is_behind(&self, space: &SpaceId) -> Result<bool> {
+        let known = self.spaces.get(space).ok_or(CoreError::UnknownSpace)?.head;
+        Ok(self.store.head(space).await? != known)
+    }
+
+    /// Catch up with events appended to the store by another process: every space whose
+    /// stored head moved is brought up to date (see [`Vault::refresh_space`]) and spaces
+    /// created elsewhere are loaded. Discovering spaces scans the log; when only known spaces
+    /// matter (the door), use [`Vault::refresh_space`]. Returns whether anything changed.
+    pub async fn refresh(&mut self) -> Result<bool> {
+        let mut changed = false;
+        for space in self.store.spaces().await? {
+            changed |= if self.spaces.contains_key(&space) {
+                self.refresh_space(&space).await?
+            } else {
+                self.load_space(space).await?;
+                true
+            };
+        }
+        if changed {
+            tracing::debug!("vault refreshed from store");
+        }
+        Ok(changed)
+    }
+
+    /// Catch up one known space: apply only the events after this vault's head (keys and the
+    /// new memories' object wraps are re-read); if that fails for any reason, reload the space
+    /// from its snapshot and log. Returns whether anything changed. Nothing is written except
+    /// the repairs [`Vault::open`] also makes.
+    pub async fn refresh_space(&mut self, space: &SpaceId) -> Result<bool> {
+        if !self.is_behind(space).await? {
+            return Ok(false);
+        }
+        if let Err(e) = self.catch_up_space(*space).await {
+            tracing::info!(space = %space, error = %e, "incremental catch-up failed; reloading space");
+            self.load_space(*space).await?;
+        }
+        Ok(true)
+    }
+
+    /// Apply only the events after this vault's head (the common case: a few owner writes).
+    /// Key records are re-read (rotation by the other process), and only the object-key wraps
+    /// of memories the new events seal are fetched. On error the caller reloads the space,
+    /// which also discards any partly applied state.
+    async fn catch_up_space(&mut self, space: SpaceId) -> Result<()> {
+        let head = self.spaces.get(&space).ok_or(CoreError::UnknownSpace)?.head;
+        let events = self.store.read_from(&space, head + 1).await?;
+        let crypto = load_space_crypto(&self.store, &space, &self.identity, &self.legacy)
+            .await?
+            .ok_or(CoreError::NoSpaceKey)?;
+        let mut wraps = HashMap::new();
+        for e in &events {
+            if let EventPayload::MemoryProposed(MemoryProposed {
+                memory_id,
+                body: MemoryBodyRef::Sealed(_),
+                ..
+            }) = e.open(&space, &crypto.payload, &self.migrations)?
+            {
+                let name = object_key_name(&space, &memory_id);
+                if let Some(raw) = self.store.kv_get(NS_OBJECT_KEYS, &name).await? {
+                    let w: Encrypted = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
+                    wraps.insert(memory_id, w);
+                }
+            }
+        }
+        let state = self.spaces.get_mut(&space).ok_or(CoreError::UnknownSpace)?;
+        {
+            let bodies = body_resolver(space, &wraps, &crypto.object_wrap);
+            for e in &events {
+                state.apply_event(e, &crypto.payload, &self.migrations, &bodies)?;
+            }
+        }
+        // The writer updated the shared search index in its own commit; repair if it didn't.
+        if self.store.index_seq(&space).await? != state.head {
+            self.store.reset_index(&space).await?;
+            self.store
+                .apply_index(&space, state.head, &state.index_ops())
+                .await?;
+        }
+        self.crypto.insert(space, crypto);
+        Ok(())
+    }
+
+    /// Seal an auxiliary record (door/CLI bookkeeping kept in the [`KeyStore`], e.g. pending
+    /// grant requests) under `space`'s current payload key, bound to `(space, ns, key)`.
+    /// KeyStore values stay ciphertext (ADR-0006).
+    pub fn seal_record(
+        &self,
+        space: &SpaceId,
+        ns: &str,
+        key: &str,
+        plaintext: &[u8],
+    ) -> Result<Encrypted> {
+        let k = self
+            .crypto
+            .get(space)
+            .ok_or(CoreError::UnknownSpace)?
+            .payload_key()?;
+        Ok(Encrypted::seal(k, plaintext, &record_ad(space, ns, key))?)
+    }
+
+    /// Open a record sealed by [`Vault::seal_record`] for the same `(space, ns, key)`. Any
+    /// generation of the space key this device holds can open it.
+    pub fn open_record(
+        &self,
+        space: &SpaceId,
+        ns: &str,
+        key: &str,
+        sealed: &Encrypted,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let c = self.crypto.get(space).ok_or(CoreError::UnknownSpace)?;
+        Ok(sealed.open(&c.payload, &record_ad(space, ns, key))?)
     }
 
     /// Persist an encrypted snapshot of every space's projection.

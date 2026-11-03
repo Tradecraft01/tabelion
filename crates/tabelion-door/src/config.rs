@@ -25,6 +25,9 @@ pub struct AgentEntry {
     pub agent_id: AgentId,
     /// Hex SHA-256 of the agent key.
     pub key_sha256: String,
+    /// When registered (unix ms). Absent in configs written before SPEC-06.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Door configuration file (`door.json`).
@@ -67,6 +70,18 @@ fn key_hash(key: &str) -> [u8; 32] {
     sha256::hash(key.as_bytes())
 }
 
+fn new_key() -> Result<String, DoorError> {
+    libsodium_rs::ensure_init().map_err(|_| DoorError::Config("libsodium init".into()))?;
+    Ok(hex::encode(&libsodium_rs::random::bytes(32)))
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 impl DoorConfig {
     /// Load from a JSON file.
     pub fn load(path: &Path) -> Result<Self, DoorError> {
@@ -98,15 +113,28 @@ impl DoorConfig {
         if self.agents.iter().any(|a| a.name == name) {
             return Err(DoorError::Config(format!("agent {name:?} already exists")));
         }
-        libsodium_rs::ensure_init().map_err(|_| DoorError::Config("libsodium init".into()))?;
-        let key = hex::encode(&libsodium_rs::random::bytes(32));
+        let key = new_key()?;
         let entry = AgentEntry {
             name: name.to_owned(),
             agent_id: AgentId::new(),
             key_sha256: hex::encode(&key_hash(&key)),
+            created_at: Some(now_millis()),
         };
         self.agents.push(entry.clone());
         Ok((entry, key))
+    }
+
+    /// Replace an agent's key (the old key stops identifying it at once). The agent id, and so
+    /// its grants, stay. Returns the entry and the new key (shown once, never stored).
+    pub fn rekey_agent(&mut self, name: &str) -> Result<(AgentEntry, String), DoorError> {
+        let key = new_key()?;
+        let entry = self
+            .agents
+            .iter_mut()
+            .find(|a| a.name == name)
+            .ok_or_else(|| DoorError::Config(format!("unknown agent {name:?}")))?;
+        entry.key_sha256 = hex::encode(&key_hash(&key));
+        Ok((entry.clone(), key))
     }
 
     /// Resolve a caller. Unknown name, missing or wrong key → [`Identity::Unknown`].
@@ -158,6 +186,29 @@ mod tests {
         assert!(c.add_agent("claude-desktop").is_err(), "duplicate");
         assert!(c.add_agent("bad name").is_err());
         assert!(c.add_agent("").is_err());
+    }
+
+    #[test]
+    fn rekey_replaces_the_key_and_keeps_the_agent() {
+        let mut c = DoorConfig::default();
+        let (entry, old) = c.add_agent("cursor").expect("add");
+        assert!(entry.created_at.is_some());
+        let (again, new) = c.rekey_agent("cursor").expect("rekey");
+        assert_eq!(again.agent_id, entry.agent_id);
+        assert_ne!(old, new);
+        assert_eq!(c.identify(Some("cursor"), Some(&old)), Identity::Unknown);
+        assert!(c.identify(Some("cursor"), Some(&new)).agent_id().is_some());
+        assert!(c.rekey_agent("nobody").is_err());
+    }
+
+    #[test]
+    fn pre_spec06_config_without_created_at_loads() {
+        let raw = r#"{"agents":[{"name":"a","agent_id":"0190f2a0-0000-7000-8000-000000000001","key_sha256":"00"}]}"#;
+        let c: DoorConfig = serde_json::from_str(raw).expect("old config");
+        assert_eq!(c.agents[0].created_at, None);
+        assert!(!serde_json::to_string(&c)
+            .expect("ser")
+            .contains("created_at"));
     }
 
     #[test]

@@ -83,6 +83,40 @@ fn bench(c: &mut Criterion) {
                 .iter(|| async { f.door.call(&reader, tool, args(a.clone())).await })
         });
     }
+    // SPEC-06: the owner writes from another process (CLI) between calls, so the door must
+    // reload before answering. Only the door call is timed.
+    let mut owner = rt.block_on(async {
+        Vault::open(file_store(f.dir.path()), &master())
+            .await
+            .expect("owner handle")
+    });
+    let sp = owner.personal_space();
+    g.bench_function("search_after_owner_write", |b| {
+        b.iter_custom(|iters| {
+            rt.block_on(async {
+                let mut total = Duration::ZERO;
+                for i in 0..iters {
+                    owner.refresh().await.expect("owner refresh");
+                    owner
+                        .set_policy(&sp, "bench", json!({"i": i}))
+                        .await
+                        .expect("owner write");
+                    let t = std::time::Instant::now();
+                    let r = f
+                        .door
+                        .call(
+                            &reader,
+                            "search_context",
+                            args(json!({"query": "invoice train", "limit": 10})),
+                        )
+                        .await;
+                    total += t.elapsed();
+                    assert!(!r.is_error);
+                }
+                total
+            })
+        })
+    });
     g.finish();
     rt.block_on(async { f.door.flush().await.expect("flush") });
 }

@@ -1,0 +1,479 @@
+//! `agents`, `agent add|rekey`, `uninstall`, `grant`, `grants`, `revoke`, `requests`,
+//! `approve`, `deny` (SPEC-06 §1–2).
+
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use tabelion_core::projection::GrantStatus;
+use tabelion_core::{AgentId, Grant, Label, Limits, NewGrant, Ops, SqliteStore, Vault};
+use tabelion_door::requests::{decide, decided, pending};
+use tabelion_door::{DoorConfig, OwnerDecision, NS_LEDGER};
+
+use crate::args::{tilde, usage, Args};
+use crate::clients::{self, Client, Uninstalled};
+use crate::memories::agent_name;
+use crate::ui::{by_prefix, clean, dim, excerpt, green, now_ms, short, span, table, utc, yellow};
+use crate::unlock::{config, open_vault, save_config, space};
+
+fn labels_str(l: &[Label]) -> String {
+    l.iter().map(Label::as_str).collect::<Vec<_>>().join(",")
+}
+
+/// `read,write,act` subset.
+pub fn ops_str(o: &Ops) -> String {
+    let mut v = Vec::new();
+    if o.read {
+        v.push("read");
+    }
+    if o.write {
+        v.push("write");
+    }
+    if o.act {
+        v.push("act");
+    }
+    v.join(",")
+}
+
+fn agent_by_name(cfg: &DoorConfig, name: &str) -> Result<AgentId> {
+    cfg.agents
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| e.agent_id)
+        .with_context(|| format!("unknown agent {name:?}; see `tabelion agents`"))
+}
+
+fn exe() -> Result<std::path::PathBuf> {
+    let e = std::env::current_exe().context("cannot find the tabelion binary")?;
+    Ok(e.canonicalize().unwrap_or(e))
+}
+
+fn grant_state(g: &Grant, now: i64) -> String {
+    match g.status {
+        GrantStatus::Revoked => "revoked".into(),
+        GrantStatus::Active if g.is_live(now) => {
+            format!("{} left", span((g.expires_at - now) / 1000))
+        }
+        GrantStatus::Active => "expired".into(),
+    }
+}
+
+async fn usage_count(v: &Vault<SqliteStore>, g: &Grant) -> Result<String> {
+    use tabelion_core::KeyStore;
+    let used = v
+        .store()
+        .kv_get(NS_LEDGER, &format!("usage/{}", g.id))
+        .await?
+        .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+        .map_or(0, u64::from_be_bytes);
+    Ok(match g.limits.count {
+        Some(c) => format!("{used}/{c}"),
+        None => used.to_string(),
+    })
+}
+
+/// `tabelion agent add <name> [--install CLIENT | --print]` and `agent rekey <name> …`.
+pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
+    a.only(&["install", "print"], 3)?;
+    let name = a.need(2, "agent name, e.g. claude-desktop")?;
+    let client = a.flag("install").map(Client::parse).transpose()?;
+    if client.is_some() && a.has("print") {
+        return Err(usage("use either --install or --print"));
+    }
+    let mut cfg = config(dir)?;
+    let (entry, key) = if rekey {
+        cfg.rekey_agent(name)?
+    } else {
+        if cfg.agents.iter().any(|e| e.name == name) {
+            bail!(
+                "agent {name:?} already exists; to connect it to a client again run \
+                 `tabelion agent rekey {name} --install <client>`"
+            );
+        }
+        cfg.add_agent(name)?
+    };
+    let exe = exe()?;
+    let mcp = clients::entry(&exe, dir, &entry.name, &key);
+    let verb = if rekey { "has a new key" } else { "registered" };
+    match client {
+        Some(c) => {
+            let done = clients::install(c, &mcp)?;
+            save_config(dir, &cfg)?;
+            println!("Agent {name} {verb}.");
+            println!(
+                "{} {}: mcpServers.tabelion {} in {}.",
+                green("Installed into"),
+                c.name(),
+                if done.replaced { "replaced" } else { "added" },
+                tilde(&done.path)
+            );
+            if let Some(b) = &done.backup {
+                println!("Backup of the previous file: {}", tilde(b));
+            }
+            println!(
+                "The agent key was written there and is not shown. Quit and reopen {} to connect.",
+                c.name()
+            );
+        }
+        None => {
+            save_config(dir, &cfg)?;
+            if !a.has("print") {
+                println!("Agent {name} {verb}.");
+            }
+            println!(
+                "Agent key for {name} (connects this one client; it is not your recovery code). Shown once:"
+            );
+            println!("  {key}");
+            println!("MCP client config entry:");
+            println!("{}", clients::print_entry(&mcp)?);
+            if !a.has("print") {
+                println!(
+                    "{}",
+                    dim(&format!("Tip: `tabelion agent rekey {name} --install claude-desktop` (or cursor) writes this for you."))
+                );
+            }
+        }
+    }
+    if rekey {
+        println!("The previous key no longer works; grants are unchanged.");
+    } else if !a.has("print") {
+        println!(
+            "{}",
+            dim(&format!(
+                "It can see nothing yet. Grant access, e.g.: tabelion grant {name} --labels food --read"
+            ))
+        );
+    }
+    if !cfg!(target_os = "macos") {
+        println!("(Linux/CI: the door also needs TABELION_PASSPHRASE in its environment.)");
+    }
+    Ok(())
+}
+
+/// `tabelion uninstall <client>`
+pub fn uninstall(a: &Args) -> Result<()> {
+    a.only(&[], 2)?;
+    let c = Client::parse(a.need(1, "client: claude-desktop or cursor")?)?;
+    let path = c.config_path()?;
+    match clients::uninstall(c)? {
+        Uninstalled::NotInstalled => println!("Tabelion is not installed in {}.", c.name()),
+        Uninstalled::RestoredBackup(b) => println!(
+            "Removed from {}: {} restored from {}.",
+            c.name(),
+            tilde(&path),
+            tilde(&b)
+        ),
+        Uninstalled::Removed => println!(
+            "Removed mcpServers.tabelion from {}; everything else kept.",
+            tilde(&path)
+        ),
+        Uninstalled::Deleted => println!(
+            "Removed {} (it only held the Tabelion entry).",
+            tilde(&path)
+        ),
+    }
+    println!("Quit and reopen {} to apply.", c.name());
+    Ok(())
+}
+
+/// `tabelion agents`
+pub async fn agents(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&[], 1)?;
+    let cfg = config(dir)?;
+    if cfg.agents.is_empty() {
+        println!(
+            "No agents yet. Add one: tabelion agent add claude-desktop --install claude-desktop"
+        );
+        return Ok(());
+    }
+    let v = open_vault(dir).await?;
+    let st = v
+        .state(&space(&cfg, &v))
+        .ok_or_else(|| anyhow::anyhow!("space not found"))?;
+    let now = now_ms();
+    let installed: Vec<(Client, String)> = Client::ALL
+        .iter()
+        .filter_map(|c| {
+            clients::inspect(*c)
+                .ok()
+                .flatten()
+                .and_then(|f| f.agent)
+                .map(|n| (*c, n))
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for e in &cfg.agents {
+        let mut live: Vec<&Grant> = st
+            .grants
+            .values()
+            .filter(|g| g.agent_id == e.agent_id && g.status == GrantStatus::Active)
+            .filter(|g| g.is_live(now))
+            .collect();
+        live.sort_by_key(|g| g.expires_at);
+        let grants = if live.is_empty() {
+            "none".to_owned()
+        } else {
+            live.iter()
+                .map(|g| {
+                    format!(
+                        "{} {} ({})",
+                        ops_str(&g.ops),
+                        labels_str(&g.labels),
+                        grant_state(g, now)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let clients: Vec<&str> = installed
+            .iter()
+            .filter(|(_, n)| *n == e.name)
+            .map(|(c, _)| c.name())
+            .collect();
+        rows.push(vec![
+            e.name.clone(),
+            e.created_at.map_or_else(|| "-".into(), utc),
+            if clients.is_empty() {
+                "-".into()
+            } else {
+                clients.join(", ")
+            },
+            grants,
+        ]);
+    }
+    table(&["AGENT", "CREATED", "CLIENT", "LIVE GRANTS"], &rows);
+    Ok(())
+}
+
+/// `tabelion grant <agent> --labels a,b [--read] [--write] [--act] [--ttl S] [--rate N] [--count N]`
+pub async fn grant(dir: &Path, a: &Args) -> Result<()> {
+    a.only(
+        &["labels", "read", "write", "act", "ttl", "rate", "count"],
+        2,
+    )?;
+    let name = a.need(1, "agent name (see `tabelion agents`)")?;
+    let ops = Ops {
+        read: a.has("read"),
+        write: a.has("write"),
+        act: a.has("act"),
+    };
+    if !(ops.read || ops.write || ops.act) {
+        return Err(usage("give at least one of --read --write --act"));
+    }
+    let labels = a.labels()?;
+    let ttl = a.num("ttl")?.unwrap_or(30 * 86_400);
+    let limits = Limits {
+        rate_per_min: a.num("rate")?,
+        budget: None,
+        count: a.num("count")?,
+    };
+    let cfg = config(dir)?;
+    let agent = agent_by_name(&cfg, name)?;
+    let mut v = open_vault(dir).await?;
+    let sp = space(&cfg, &v);
+    let owner = v.owner();
+    let id = v
+        .issue_grant(
+            &sp,
+            NewGrant {
+                agent_id: agent,
+                labels: labels.clone(),
+                ops,
+                ttl_secs: ttl,
+                limits,
+                issued_by: owner,
+            },
+        )
+        .await?;
+    println!(
+        "Grant {}: {name} may {} memories labelled {} for {}.",
+        short(&id),
+        ops_str(&ops),
+        labels_str(&labels),
+        span(i64::try_from(ttl).unwrap_or(i64::MAX))
+    );
+    Ok(())
+}
+
+/// `tabelion grants [--agent NAME] [--all]`
+pub async fn grants(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["agent", "all"], 1)?;
+    let cfg = config(dir)?;
+    let only = a
+        .flag("agent")
+        .map(|n| agent_by_name(&cfg, n))
+        .transpose()?;
+    let v = open_vault(dir).await?;
+    let st = v
+        .state(&space(&cfg, &v))
+        .ok_or_else(|| anyhow::anyhow!("space not found"))?;
+    let now = now_ms();
+    let mut gs: Vec<&Grant> = st
+        .grants
+        .values()
+        .filter(|g| only.is_none_or(|id| g.agent_id == id))
+        .filter(|g| a.has("all") || (g.status == GrantStatus::Active && g.is_live(now)))
+        .collect();
+    gs.sort_by_key(|g| g.issued_at);
+    if gs.is_empty() {
+        println!(
+            "No {}grants{}.",
+            if a.has("all") { "" } else { "live " },
+            if a.has("all") {
+                ""
+            } else {
+                " (--all shows expired and revoked)"
+            }
+        );
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    for g in gs {
+        rows.push(vec![
+            short(&g.id),
+            agent_name(&cfg, &g.agent_id.to_string()),
+            ops_str(&g.ops),
+            labels_str(&g.labels),
+            grant_state(g, now),
+            usage_count(&v, g).await?,
+        ]);
+    }
+    table(&["ID", "AGENT", "OPS", "LABELS", "STATE", "CALLS"], &rows);
+    Ok(())
+}
+
+/// `tabelion revoke <grant-id>`
+pub async fn revoke(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&[], 2)?;
+    let prefix = a.need(1, "grant id (see `tabelion grants`)")?;
+    let cfg = config(dir)?;
+    let mut v = open_vault(dir).await?;
+    let sp = space(&cfg, &v);
+    let st = v
+        .state(&sp)
+        .ok_or_else(|| anyhow::anyhow!("space not found"))?;
+    let active = st
+        .grants
+        .values()
+        .filter(|g| g.status == GrantStatus::Active);
+    let g = by_prefix(active, |g| g.id.to_string(), prefix, "active grant")?;
+    let (id, who) = (g.id, agent_name(&cfg, &g.agent_id.to_string()));
+    v.revoke_grant(&sp, id).await?;
+    println!(
+        "Grant {} revoked; {who} loses it on its next call.",
+        short(&id)
+    );
+    Ok(())
+}
+
+/// `tabelion requests [--all]`
+pub async fn requests(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["all"], 1)?;
+    let cfg = config(dir)?;
+    let v = open_vault(dir).await?;
+    let sp = space(&cfg, &v);
+    let now = now_ms();
+    let p = pending(&v, &sp).await?;
+    if p.is_empty() {
+        println!("No grant requests waiting.");
+    } else {
+        let rows: Vec<Vec<String>> = p
+            .iter()
+            .map(|r| {
+                vec![
+                    short(&r.request_id),
+                    r.agent_name.as_deref().map_or_else(|| "?".into(), clean),
+                    ops_str(&r.ops),
+                    labels_str(&r.labels),
+                    span(i64::try_from(r.ttl_secs).unwrap_or(i64::MAX)),
+                    format!("{} ago", span((now - r.at) / 1000)),
+                    r.reason
+                        .as_deref()
+                        .map_or_else(|| "-".into(), |s| format!("\"{}\"", excerpt(s, 50))),
+                ]
+            })
+            .collect();
+        table(
+            &[
+                "ID",
+                "AGENT",
+                "OPS",
+                "LABELS",
+                "FOR",
+                "ASKED",
+                "REASON (from the agent)",
+            ],
+            &rows,
+        );
+        println!(
+            "{}",
+            dim("Decide: tabelion approve <id> [--ttl SECS]  ·  tabelion deny <id>")
+        );
+    }
+    if a.has("all") {
+        let d = decided(&v, &sp).await?;
+        if !d.is_empty() {
+            println!();
+            let rows: Vec<Vec<String>> = d
+                .iter()
+                .take(20)
+                .map(|r| {
+                    vec![
+                        short(&r.request.request_id),
+                        r.request
+                            .agent_name
+                            .as_deref()
+                            .map_or_else(|| "?".into(), clean),
+                        if r.approved {
+                            green("approved")
+                        } else {
+                            yellow("denied")
+                        },
+                        ops_str(&r.request.ops),
+                        labels_str(&r.request.labels),
+                        utc(r.decided_at),
+                    ]
+                })
+                .collect();
+            table(
+                &["ID", "AGENT", "DECISION", "OPS", "LABELS", "DECIDED"],
+                &rows,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `tabelion approve <id> [--ttl SECS]` / `tabelion deny <id>`
+pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
+    a.only(if approve { &["ttl"] } else { &[] }, 2)?;
+    let prefix = a.need(1, "request id (see `tabelion requests`)")?;
+    let cfg = config(dir)?;
+    let mut v = open_vault(dir).await?;
+    let sp = space(&cfg, &v);
+    let p = pending(&v, &sp).await?;
+    let r = by_prefix(&p, |r| r.request_id.to_string(), prefix, "pending request")?;
+    let decision = if approve {
+        OwnerDecision::Approve {
+            ttl_secs: a.num("ttl")?,
+        }
+    } else {
+        OwnerDecision::Deny
+    };
+    let d = decide(&mut v, &sp, r.request_id, decision, now_ms()).await?;
+    let who = d
+        .request
+        .agent_name
+        .as_deref()
+        .map_or_else(|| "the agent".into(), clean);
+    match d.grant_id {
+        Some(g) => println!(
+            "Approved. Grant {}: {who} may {} memories labelled {} for {}. It can retry now.",
+            short(&g),
+            ops_str(&d.request.ops),
+            labels_str(&d.request.labels),
+            span(i64::try_from(d.ttl_secs.unwrap_or(0)).unwrap_or(i64::MAX))
+        ),
+        None => println!("Denied. Nothing was shared with {who}."),
+    }
+    Ok(())
+}
