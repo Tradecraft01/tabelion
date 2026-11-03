@@ -336,7 +336,7 @@ async fn generate_v2_fixture() {
 
 #[tokio::test]
 async fn v2_fixture_replays_under_v3_and_takes_forget_proposals() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    const { assert!(CURRENT_SCHEMA_VERSION >= 3) };
     let (f, key) = load_v2();
     let mut v = Vault::open(store_v2(&f, &key).await, &key)
         .await
@@ -366,7 +366,7 @@ async fn v2_fixture_replays_under_v3_and_takes_forget_proposals() {
     let new = &log[seq as usize - 1];
     assert_eq!(
         (new.kind, new.schema_version),
-        (EventKind::ForgetProposed, 3)
+        (EventKind::ForgetProposed, CURRENT_SCHEMA_VERSION)
     );
 
     // Mixed v2 + v3 log replays; the proposal survives; owner approval forgets.
@@ -389,4 +389,86 @@ async fn v2_fixture_replays_under_v3_and_takes_forget_proposals() {
         v.propose_forget(&f.space_id, tea, agent).await.is_err(),
         "already forgotten"
     );
+}
+
+// ---------------------------------------------------------------- v3 → v4 (grant scope)
+
+#[tokio::test]
+async fn v2_fixture_replays_under_v4_and_takes_session_grants() {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+    let (f, key) = load_v2();
+    let mut v = Vault::open(store_v2(&f, &key).await, &key)
+        .await
+        .expect("open v2 under v4");
+    let sp = f.space_id;
+    assert!(
+        v.state(&sp)
+            .expect("state")
+            .grants
+            .values()
+            .all(|g| g.scope == GrantScope::Standing),
+        "grants issued before v4 are standing"
+    );
+    let owner = v.owner();
+    let grant = |ttl| NewGrant {
+        agent_id: AgentId::new(),
+        labels: vec![Label::new("food").expect("l")],
+        ops: Ops {
+            read: true,
+            write: false,
+            act: false,
+        },
+        ttl_secs: ttl,
+        limits: Limits::default(),
+        issued_by: owner,
+    };
+    assert!(
+        v.issue_grant_with(
+            &sp,
+            GrantId::new(),
+            grant(3601),
+            GrantScope::Session,
+            vec![]
+        )
+        .await
+        .is_err(),
+        "session grants last at most an hour"
+    );
+    let session = v
+        .issue_grant_with(&sp, GrantId::new(), grant(600), GrantScope::Session, vec![])
+        .await
+        .expect("session grant");
+    let standing = v
+        .issue_grant(&sp, grant(600))
+        .await
+        .expect("standing grant");
+    let log = v.store().read_from(&sp, 1).await.expect("read");
+    assert!(log[..f.events.len()].iter().all(|e| e.schema_version == 2));
+    assert!(log[f.events.len()..]
+        .iter()
+        .all(|e| e.schema_version == CURRENT_SCHEMA_VERSION));
+    // A standing grant encodes exactly as before v4: no `scope` key.
+    let g = tabelion_core::event::GrantIssued {
+        grant_id: GrantId::new(),
+        agent_id: AgentId::new(),
+        labels: vec![],
+        ops: Ops::default(),
+        ttl_secs: 1,
+        limits: Limits::default(),
+        issued_by: owner,
+        scope: GrantScope::Standing,
+    };
+    assert!(serde_json::to_value(&g)
+        .expect("ser")
+        .get("scope")
+        .is_none());
+    let mut s = g.clone();
+    s.scope = GrantScope::Session;
+    assert_eq!(serde_json::to_value(&s).expect("ser")["scope"], "session");
+
+    // The mixed v2 + v4 log replays with scopes intact.
+    let v = Vault::open(v.into_store(), &key).await.expect("reopen");
+    let st = v.state(&sp).expect("state");
+    assert_eq!(st.grants[&session].scope, GrantScope::Session);
+    assert_eq!(st.grants[&standing].scope, GrantScope::Standing);
 }

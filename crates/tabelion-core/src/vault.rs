@@ -24,7 +24,8 @@ use crate::keys::{
     MemoryBody, ObjectKey, SealingKey, Setup, SpaceKey,
 };
 use crate::model::{
-    normalize_labels, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
+    normalize_labels, GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role,
+    SpaceKind, SESSION_MAX_TTL_SECS,
 };
 use crate::projection::{MemberStatus, Memory, MemoryStatus, SpaceState};
 use crate::store::{AtomicStore, KeyStore, KvOp, Snapshot, Store};
@@ -909,6 +910,7 @@ impl<S: Store + KeyStore> Vault<S> {
                 ttl_secs: g.ttl_secs,
                 limits: g.limits,
                 issued_by: g.issued_by,
+                scope: GrantScope::Standing,
             }),
         )
         .await?;
@@ -1060,9 +1062,13 @@ impl<S: AtomicStore> Vault<S> {
         space: &SpaceId,
         id: GrantId,
         g: NewGrant,
+        scope: GrantScope,
         kv: Vec<KvOp>,
     ) -> Result<GrantId> {
         self.writable()?;
+        if scope == GrantScope::Session && g.ttl_secs > SESSION_MAX_TTL_SECS {
+            return Err(CoreError::Invalid("session grants last at most 3600 s"));
+        }
         let payload = EventPayload::GrantIssued(GrantIssued {
             grant_id: id,
             agent_id: g.agent_id,
@@ -1071,6 +1077,7 @@ impl<S: AtomicStore> Vault<S> {
             ttl_secs: g.ttl_secs,
             limits: g.limits,
             issued_by: g.issued_by,
+            scope,
         });
         let state = self.spaces.get_mut(space).ok_or(CoreError::UnknownSpace)?;
         let key = self
@@ -1342,6 +1349,7 @@ mod atomic_tests {
                 &sp,
                 GrantId::new(),
                 grant(&v),
+                GrantScope::Standing,
                 vec![
                     KvOp::Delete {
                         ns: "requests".into(),
@@ -1386,6 +1394,7 @@ mod atomic_tests {
                 &sp,
                 GrantId::new(),
                 grant(&v),
+                GrantScope::Standing,
                 vec![
                     KvOp::Delete {
                         ns: "requests".into(),
@@ -1418,7 +1427,13 @@ mod atomic_tests {
         // The vault keeps working: the next commit gets the same seq.
         v.store.exec_test_sql("DROP TRIGGER crash;").expect("drop");
         let id = v
-            .issue_grant_with(&sp, GrantId::new(), grant(&v), vec![put("decided/1")])
+            .issue_grant_with(
+                &sp,
+                GrantId::new(),
+                grant(&v),
+                GrantScope::Standing,
+                vec![put("decided/1")],
+            )
             .await
             .expect("retry");
         assert_eq!(v.state(&sp).expect("s").head, head + 1);

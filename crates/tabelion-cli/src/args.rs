@@ -32,6 +32,7 @@ const BOOL_FLAGS: &[&str] = &[
     "yes",
     "help",
     "passphrase-stdin",
+    "once",
 ];
 
 /// A usage mistake: printed as one line plus a pointer to `--help`, exit code 2.

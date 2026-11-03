@@ -76,6 +76,8 @@ pub struct DaemonOptions {
 
 struct Shared<S: AtomicStore + Clone + Send + Sync + 'static> {
     door: Arc<Door<S>>,
+    /// Open door connections → session grants bound to them (ADR-0012).
+    sessions: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Vec<tabelion_core::GrantId>>>,
     events: broadcast::Sender<GrantRequest>,
     active: AtomicUsize,
     changed: Notify,
@@ -132,8 +134,14 @@ where
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
     let (shutdown, mut shutdown_rx) = watch::channel(false);
+    // No connection survives a restart, so neither does any session grant.
+    let swept = door.revoke_session_grants().await?;
+    if swept > 0 {
+        tracing::info!(swept, "session grants of a previous run revoked");
+    }
     let shared = Arc::new(Shared {
         door: Arc::clone(&door),
+        sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         events: notifier.tx.clone(),
         active: AtomicUsize::new(0),
         changed: Notify::new(),
@@ -265,20 +273,39 @@ where
         error: None,
     };
     match hello.hello {
-        Role::Door { agent, key } => {
+        Role::Door {
+            agent,
+            key,
+            resumed,
+        } => {
             // door.json is re-read per connection: `agent add/rekey` apply to new connections.
             let cfg = match DoorConfig::load(&shared.opts.home.join("door.json")) {
                 Ok(c) => c,
                 Err(e) => return write_line(&mut w, &refused("internal", e.to_string())).await,
             };
             let identity = cfg.identify(agent.as_deref(), key.as_deref());
+            // Calls the proxy failed while no daemon was up are recorded here.
+            for tool in resumed.iter().take(1024) {
+                shared
+                    .door
+                    .record_refusal(&identity, tool, "daemon_restarted");
+            }
+            let conn = uuid::Uuid::new_v4();
+            lock(&shared.sessions).insert(conn, Vec::new());
             write_line(&mut w, &welcome).await?;
-            let server = DoorServer::new(Arc::clone(&shared.door), identity);
+            let server = DoorServer::with_session(Arc::clone(&shared.door), identity, conn);
             match server.serve((r, w)).await {
                 Ok(running) => {
                     let _ = running.waiting().await;
                 }
                 Err(e) => tracing::debug!(error = %e, "mcp session did not start"),
+            }
+            // The connection is gone: so are its "allow once" grants.
+            let bound = lock(&shared.sessions).remove(&conn).unwrap_or_default();
+            for g in bound {
+                if let Err(e) = shared.door.system_revoke(g).await {
+                    tracing::error!(error = %e, "cannot revoke a session grant");
+                }
             }
             Ok(())
         }
@@ -315,6 +342,58 @@ where
                 }
             }
         }
+    }
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// "Allow once": only while the requesting connection is open; the grant is bound to it.
+async fn allow_once<S>(shared: &Arc<Shared<S>>, id: u64, request_id: uuid::Uuid) -> Reply
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let door = &shared.door;
+    let session = {
+        let v = door.vault().read().await;
+        match requests::pending(&v, &door.space()).await {
+            Ok(p) => p
+                .into_iter()
+                .find(|r| r.request_id == request_id)
+                .and_then(|r| r.session),
+            Err(e) => return from_door(id, e),
+        }
+    };
+    let Some(conn) = session.filter(|c| lock(&shared.sessions).contains_key(c)) else {
+        return err(
+            id,
+            "invalid",
+            "the requesting client is no longer connected; allow it for a time instead",
+        );
+    };
+    let d = match door.owner_decide(request_id, OwnerDecision::Once).await {
+        Ok(d) => d,
+        Err(e) => return from_door(id, e),
+    };
+    if let Some(g) = d.grant_id {
+        let still_open = match lock(&shared.sessions).get_mut(&conn) {
+            Some(bound) => {
+                bound.push(g);
+                true
+            }
+            None => false,
+        };
+        if !still_open {
+            // Disconnected while we decided: end it at once.
+            if let Err(e) = door.system_revoke(g).await {
+                return from_door(id, e);
+            }
+        }
+    }
+    match serde_json::to_value(d) {
+        Ok(v) => ok(id, v),
+        Err(_) => err(id, "internal", "cannot encode the decision"),
     }
 }
 
@@ -424,9 +503,9 @@ where
             .await
             .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
         OpCall::Decide {
+            request_id,
             decision: DecisionMsg::AllowOnce {},
-            ..
-        } => return err(id, "unsupported", "allow_once arrives with SPEC-07"),
+        } => return allow_once(shared, id, request_id).await,
         OpCall::Pending => {
             let v = door.vault().read().await;
             requests::pending(&v, &door.space()).await.map(|p| {

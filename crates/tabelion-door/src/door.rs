@@ -61,6 +61,9 @@ pub struct GrantRequest {
     pub reason: Option<String>,
     /// When (unix ms).
     pub at: i64,
+    /// Daemon connection the request came from ("allow once" binds to it; ADR-0012).
+    #[serde(default)]
+    pub session: Option<uuid::Uuid>,
 }
 
 /// Owner's decision on a grant request.
@@ -399,6 +402,18 @@ where
         tool: &str,
         args: Option<JsonObject>,
     ) -> ToolResponse {
+        self.call_session(who, None, tool, args).await
+    }
+
+    /// [`Door::call`] from a known client connection (the daemon's door connections): grant
+    /// requests remember it, so the owner can "allow once" for that connection (ADR-0012).
+    pub async fn call_session(
+        self: &Arc<Self>,
+        who: &Identity,
+        session: Option<uuid::Uuid>,
+        tool: &str,
+        args: Option<JsonObject>,
+    ) -> ToolResponse {
         if self.ledger.is_failed() {
             return ToolResponse {
                 is_error: true,
@@ -419,7 +434,7 @@ where
             "remember" => self.remember(who, &args).await,
             "forget" => self.forget(who, &args).await,
             "log_action" => self.log_action(who, &args).await,
-            "request_grant" => self.request_grant(who, &args).await,
+            "request_grant" => self.request_grant(who, session, &args).await,
             _ => Err(DenyReason::UnknownTool.into()),
         };
         let response = match result {
@@ -465,6 +480,18 @@ where
             is_error: false,
             body,
         })
+    }
+
+    /// Record a refusal the door did not produce itself: the proxy answered an in-flight call
+    /// with `daemon_restarted` while no daemon was up (ADR-0012 §5). Unknown tool names are
+    /// recorded as `unknown`.
+    pub fn record_refusal(&self, who: &Identity, tool: &str, reason: &str) {
+        let tool = if self.tools.iter().any(|t| t.name == tool) {
+            tool
+        } else {
+            "unknown"
+        };
+        let _ = self.refuse(who, tool, reason, Vec::new());
     }
 
     /// Refusal: an `AccessDenied` ledger entry and a body with no data.
@@ -783,7 +810,12 @@ where
         })
     }
 
-    async fn request_grant(&self, who: &Identity, args: &JsonObject) -> Handled {
+    async fn request_grant(
+        &self,
+        who: &Identity,
+        session: Option<uuid::Uuid>,
+        args: &JsonObject,
+    ) -> Handled {
         let a: RequestGrantArgs = parse(args)?;
         let labels = labels_arg(&a.labels, 16)?;
         check(
@@ -817,6 +849,7 @@ where
             },
             reason: a.reason,
             at: now,
+            session: session.filter(|_| who.agent_id().is_some()),
         };
         let content_hash = hash_json(&json!({
             "labels": req.labels, "ops": req.ops, "ttl": req.ttl_secs, "limits": req.limits,

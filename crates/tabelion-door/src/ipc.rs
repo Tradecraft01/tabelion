@@ -37,6 +37,10 @@ pub enum Role {
         /// `TABELION_AGENT_KEY`.
         #[serde(default)]
         key: Option<String>,
+        /// Reconnecting after a daemon loss: tools of the calls the proxy answered with
+        /// `daemon_restarted`, recorded by this daemon (ADR-0012 §5).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resumed: Vec<String>,
     },
     /// The owner's CLI: request/response operations.
     Owner,
@@ -228,7 +232,8 @@ pub enum DecisionMsg {
         #[serde(default)]
         labels: Option<Vec<Label>>,
     },
-    /// Allow for this client session only. Defined for SPEC-07; answered `unsupported` now.
+    /// Allow for the requesting client's connection only: a session grant ending on
+    /// disconnect or after `min(requested, 3600 s)` (ADR-0012).
     AllowOnce {},
     /// Refuse.
     Deny,
@@ -249,7 +254,8 @@ mod tests {
             h.hello,
             Role::Door {
                 agent: Some("cursor".into()),
-                key: Some("k".into())
+                key: Some("k".into()),
+                resumed: vec![],
             }
         );
         let h: Hello =

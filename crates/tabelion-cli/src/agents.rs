@@ -444,7 +444,19 @@ pub async fn requests(dir: &Path, a: &Args) -> Result<()> {
 
 /// `tabelion approve <id> [--ttl SECS] [--labels a,b]` / `tabelion deny <id>`
 pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
-    a.only(if approve { &["ttl", "labels"] } else { &[] }, 2)?;
+    a.only(
+        if approve {
+            &["ttl", "labels", "once"]
+        } else {
+            &[]
+        },
+        2,
+    )?;
+    if a.has("once") && (a.has("ttl") || a.has("labels")) {
+        return Err(crate::args::usage(
+            "--once lasts for the client's session (at most an hour); it takes no --ttl or --labels",
+        ));
+    }
     let prefix = a.need(1, "request id (see `tabelion requests`)")?;
     let ttl: Option<u64> = a.num("ttl")?;
     let labels = a.flag("labels").map(|_| a.labels()).transpose()?;
@@ -452,7 +464,9 @@ pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
     let p: Vec<RequestMsg> =
         serde_json::from_value(o.call(json!({"op": "pending"})).await?["requests"].take())?;
     let r = by_prefix(&p, |r| r.request_id.to_string(), prefix, "pending request")?;
-    let op = if approve {
+    let op = if approve && a.has("once") {
+        json!({"op": "decide", "request_id": r.request_id, "decision": {"allow_once": {}}})
+    } else if approve {
         json!({"op": "approve", "request_id": r.request_id, "ttl_secs": ttl, "labels": labels})
     } else {
         json!({"op": "deny", "request_id": r.request_id})
@@ -460,6 +474,13 @@ pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
     let d: DecidedRequest = serde_json::from_value(o.call(op).await?)?;
     let who = clean(&r.agent);
     match d.grant_id {
+        Some(g) if d.scope == tabelion_core::GrantScope::Session => println!(
+            "Approved once. Grant {}: {who} may {} memories labelled {} until it disconnects (at most {}). It can retry now.",
+            short(&g),
+            ops_str(&d.request.ops),
+            labels_str(&d.request.labels),
+            span(i64::try_from(d.ttl_secs.unwrap_or(0)).unwrap_or(i64::MAX))
+        ),
         Some(g) => println!(
             "Approved. Grant {}: {who} may {} memories labelled {} for {}. It can retry now.",
             short(&g),

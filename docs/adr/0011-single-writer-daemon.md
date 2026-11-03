@@ -1,5 +1,5 @@
 # ADR 0011 — Single writer per Tabelion home: the daemon
-Date: 2026-11-03 · Status: proposed (SPEC-06b) · Touches: NEVER-BREAK §3 (ledger: one writer, op code 17 added), §6 (new trait beside `Store`; `Store` unchanged)
+Date: 2026-11-03 · Status: accepted (2026-11-03; the sibling `AtomicStore` trait confirmed at review) · Touches: NEVER-BREAK §3 (ledger: one writer, op code 17 added), §6 (new trait beside `Store`; `Store` unchanged)
 
 ## Context
 Each MCP client launches its own `tabelion door`. Since SPEC-04 every door has kept the ledger chain, grant usage counters and pending requests in its own memory and written them to the shared SQLCipher file. SPEC-06 reproduced the consequence: two doors open at once overwrite each other's ledger entries, losing records silently, and an interleaving breaks the chain so that no door opens again. SPEC-06 worked around stale projections with a per-call catch-up, but a ledger chain can't be merged after the fact. Owner actions taken from the CLI (approve, grant, forget) were also invisible to the ledger, because the door was its only writer and the CLI couldn't safely append.
@@ -32,7 +32,7 @@ Each MCP client launches its own `tabelion door`. Since SPEC-04 every door has k
 
 ## Consequences
 - Every door call crosses one local socket hop. Owner commands start the daemon if needed, which unlocks once (Keychain/env; for an interactive passphrase the CLI passes it to the daemon's stdin, never on disk or argv).
-- If the daemon dies, connected doors exit and the client shows the server as disconnected until restarted. Entries enqueued but not committed are lost (the write-after-respond window, unchanged). Committed batches are intact: SQLite rolls back a partial transaction.
+- If the daemon dies, the door proxy keeps the client's MCP session: in-flight calls fail with `daemon_restarted` and the next call reaches a new daemon (ADR-0012 §5). Entries enqueued but not committed are lost (the write-after-respond window, unchanged). Committed batches are intact: SQLite rolls back a partial transaction.
 - `door.json` changes (`agent add/rekey`) apply to new connections; open connections keep the identity they had.
 - Open-time repairs now run only in the writer. A reader may briefly see a state that the writer has not yet repaired (e.g. an interrupted forget), but never writes.
 

@@ -23,12 +23,26 @@ Every call, including refused ones, is written to the user's signed ledger.";
 pub struct DoorServer<S: Store + KeyStore> {
     door: Arc<Door<S>>,
     identity: Identity,
+    session: Option<uuid::Uuid>,
 }
 
 impl<S: Store + KeyStore> DoorServer<S> {
     /// Serve `door` to a client identified as `identity`.
     pub fn new(door: Arc<Door<S>>, identity: Identity) -> Self {
-        Self { door, identity }
+        Self {
+            door,
+            identity,
+            session: None,
+        }
+    }
+
+    /// Serve one daemon connection, identified by `session` (ADR-0012).
+    pub fn with_session(door: Arc<Door<S>>, identity: Identity, session: uuid::Uuid) -> Self {
+        Self {
+            door,
+            identity,
+            session: Some(session),
+        }
     }
 }
 
@@ -71,7 +85,12 @@ where
     ) -> Result<CallToolResponse, McpError> {
         let r = self
             .door
-            .call(&self.identity, &request.name, request.arguments)
+            .call_session(
+                &self.identity,
+                self.session,
+                &request.name,
+                request.arguments,
+            )
             .await;
         Ok(to_mcp_result(r).into())
     }

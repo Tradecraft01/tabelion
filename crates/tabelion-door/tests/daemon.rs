@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use serde_json::{json, Value};
+use tabelion_core::Grant;
 use tabelion_door::ipc::SOCKET;
 use tabelion_door::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -174,7 +175,8 @@ async fn roles_versions_and_owner_ops() {
             json!({"op": "decide", "request_id": rid, "decision": {"allow_once": {}}}),
         )
         .await;
-    assert_eq!(r["err"]["code"], "unsupported");
+    // This request came from an in-process call, not a door connection: nothing to bind to.
+    assert_eq!(r["err"]["code"], "invalid");
     let r = app
         .call(
             4,
@@ -244,5 +246,275 @@ async fn door_role_speaks_mcp_with_the_identity_from_door_json() {
             .filter(|e| e.op == tabelion_ledger::Op::AccessDenied)
             .count()
             >= 2
+    );
+}
+
+// ---- ADR-0012: "allow once" (session grants) and reconnect bookkeeping ----
+
+async fn mcp(home: &std::path::Path, key: &str, resumed: Value) -> Peer {
+    let (mut p, r) = Peer::connect(
+        home,
+        json!({"v": 1, "hello": {"role": "door", "agent": "bob", "key": key, "resumed": resumed}}),
+    )
+    .await;
+    assert!(r["welcome"].is_object(), "{r}");
+    p.send(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}))
+        .await;
+    p.recv().await.expect("init");
+    p.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+    p
+}
+
+async fn tool(p: &mut Peer, id: u64, name: &str, args: Value) -> Value {
+    p.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": name, "arguments": args}}))
+        .await;
+    loop {
+        let m = p.recv().await.expect("reply");
+        if m["id"] == id {
+            return m["result"]["structuredContent"].clone();
+        }
+    }
+}
+
+async fn session_grants(f: &Fixture) -> Vec<Grant> {
+    let v = f.door.vault().read().await;
+    v.state(&f.door.space())
+        .expect("s")
+        .grants
+        .values()
+        .filter(|g| g.scope == tabelion_core::GrantScope::Session)
+        .cloned()
+        .collect()
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as i64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_once_ends_when_the_connection_closes() {
+    let (f, home, task, key) = start(Duration::from_secs(60)).await;
+    f.clock.set(wall_ms());
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(
+        &mut door,
+        1,
+        "request_grant",
+        json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600}),
+    )
+    .await;
+    let rid = r["request_id"].clone();
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let d = app
+        .call(
+            1,
+            json!({"op": "decide", "request_id": rid, "decision": {"allow_once": {}}}),
+        )
+        .await;
+    assert_eq!(d["ok"]["scope"], "session", "{d}");
+    let g = session_grants(&f).await;
+    assert_eq!((g.len(), g[0].ttl_secs), (1, 600));
+    let r = tool(
+        &mut door,
+        2,
+        "search_context",
+        json!({"query": "penicillin"}),
+    )
+    .await;
+    assert_eq!(r["count"], 1, "{r}");
+
+    drop(door);
+    let mut revoked = false;
+    for _ in 0..200 {
+        if session_grants(&f).await[0].status == tabelion_core::projection::GrantStatus::Revoked {
+            revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(revoked, "disconnect ends the session grant");
+    let c = chain(&f).await;
+    assert!(c
+        .entries()
+        .iter()
+        .any(|e| e.op == tabelion_ledger::Op::GrantRevoked
+            && e.actor.kind == tabelion_ledger::ActorKind::System));
+    let mut again = mcp(&home, &key, json!([])).await;
+    let r = tool(
+        &mut again,
+        1,
+        "search_context",
+        json!({"query": "penicillin"}),
+    )
+    .await;
+    assert_eq!(
+        r["reason"], "no_grant",
+        "a new connection does not inherit it"
+    );
+    drop(again);
+    let mut owner = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}}))
+        .await
+        .0;
+    owner.call(9, json!({"op": "shutdown"})).await;
+    task.await.expect("join");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_once_ends_after_an_hour_even_while_connected() {
+    let (f, home, task, key) = start(Duration::from_secs(60)).await;
+    f.clock.set(wall_ms());
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(
+        &mut door,
+        1,
+        "request_grant",
+        json!({"labels": ["health"], "ops": {"read": true}, "ttl": 7200}),
+    )
+    .await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    app.call(
+        1,
+        json!({"op": "decide", "request_id": r["request_id"], "decision": {"allow_once": {}}}),
+    )
+    .await;
+    assert_eq!(
+        session_grants(&f).await[0].ttl_secs,
+        3600,
+        "capped at one hour"
+    );
+    let r = tool(
+        &mut door,
+        2,
+        "search_context",
+        json!({"query": "penicillin"}),
+    )
+    .await;
+    assert_eq!(r["count"], 1);
+    f.clock.advance(3_601_000);
+    let r = tool(
+        &mut door,
+        3,
+        "search_context",
+        json!({"query": "penicillin"}),
+    )
+    .await;
+    assert_eq!(
+        r["reason"], "no_grant",
+        "expired after 3600 s, connection still open"
+    );
+    drop(door);
+    let mut owner = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}}))
+        .await
+        .0;
+    owner.call(9, json!({"op": "shutdown"})).await;
+    task.await.expect("join");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_once_needs_the_requesting_connection_and_resumed_calls_are_recorded() {
+    let (f, home, task, key) = start(Duration::from_secs(60)).await;
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(
+        &mut door,
+        1,
+        "request_grant",
+        json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600}),
+    )
+    .await;
+    drop(door);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let d = app
+        .call(
+            1,
+            json!({"op": "decide", "request_id": r["request_id"], "decision": {"allow_once": {}}}),
+        )
+        .await;
+    assert_eq!(d["err"]["code"], "invalid", "{d}");
+    let p = app.call(2, json!({"op": "pending"})).await;
+    assert_eq!(
+        p["ok"]["requests"].as_array().expect("l").len(),
+        1,
+        "still pending"
+    );
+
+    // A proxy reconnecting after a daemon loss reports the calls it failed.
+    let door = mcp(&home, &key, json!(["search_context", "no_such_tool"])).await;
+    drop(door);
+    let c = chain(&f).await;
+    let restarted = |t: &str| {
+        libsodium_rs::crypto_hash::sha256::hash(
+            format!("tabelion.v1/refused/{t}/daemon_restarted").as_bytes(),
+        )
+    };
+    for t in ["search_context", "unknown"] {
+        assert!(
+            c.entries()
+                .iter()
+                .any(|e| e.op == tabelion_ledger::Op::AccessDenied
+                    && e.content_hash == restarted(t)
+                    && e.actor.id == *f.bob.agent_id().expect("bob").as_bytes()),
+            "{t}"
+        );
+    }
+    let mut owner = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}}))
+        .await
+        .0;
+    owner.call(9, json!({"op": "shutdown"})).await;
+    task.await.expect("join");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_start_revokes_session_grants_left_by_a_previous_run() {
+    let f = fixture().await;
+    let r = f
+        .door
+        .call_session(
+            &f.bob,
+            Some(uuid::Uuid::new_v4()),
+            "request_grant",
+            args(json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600})),
+        )
+        .await;
+    let rid: uuid::Uuid = r.body["request_id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .expect("id");
+    f.door
+        .owner_decide(rid, OwnerDecision::Once)
+        .await
+        .expect("once");
+    assert_eq!(
+        session_grants(&f).await[0].status,
+        tabelion_core::projection::GrantStatus::Active
+    );
+    let home = f.dir.path().to_path_buf();
+    DoorConfig::default()
+        .save(&home.join("door.json"))
+        .expect("cfg");
+    let door = Arc::clone(&f.door);
+    let notifier = AppNotifier::default();
+    let h = home.clone();
+    let task = tokio::spawn(async move {
+        run(
+            door,
+            &notifier,
+            DaemonOptions {
+                home: h,
+                idle: Duration::from_millis(200),
+            },
+        )
+        .await
+    });
+    task.await.expect("join").expect("run");
+    assert_eq!(
+        session_grants(&f).await[0].status,
+        tabelion_core::projection::GrantStatus::Revoked
     );
 }

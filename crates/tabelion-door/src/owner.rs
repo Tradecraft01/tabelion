@@ -6,8 +6,8 @@ use std::sync::Arc;
 use libsodium_rs::crypto_hash::sha256;
 use serde_json::json;
 use tabelion_core::{
-    AgentId, AtomicStore, GrantId, Label, Limits, MemoryId, MemoryStatus, MemoryType, NewGrant,
-    NewMemory, Ops, Provenance,
+    AgentId, AtomicStore, GrantId, GrantScope, Label, Limits, MemoryId, MemoryStatus, MemoryType,
+    NewGrant, NewMemory, Ops, Provenance,
 };
 use tabelion_ledger::{ActorId, ActorKind, Hash, Id, Op};
 
@@ -187,7 +187,14 @@ where
         let d = requests::decide(&mut v, &space, request_id, decision, now).await?;
         drop(v);
         let r = &d.request;
-        let ch = terms_hash(&r.labels, &r.ops, r.ttl_secs, &r.limits);
+        let ch = match d.scope {
+            GrantScope::Standing => terms_hash(&r.labels, &r.ops, r.ttl_secs, &r.limits),
+            GrantScope::Session => hash(
+                &serde_json::to_vec(&json!({"labels": r.labels, "ops": r.ops, "ttl": r.ttl_secs,
+                    "limits": r.limits, "scope": "session"}))
+                .unwrap_or_default(),
+            ),
+        };
         let rid = *request_id.as_bytes();
         match d.grant_id {
             Some(g) => {
@@ -197,5 +204,58 @@ where
             None => self.owner_record(owner, Op::GrantDenied, vec![rid], ch)?,
         }
         Ok(d)
+    }
+
+    /// Revoke a grant on the system's behalf (a session grant whose connection closed):
+    /// `GrantRevoked` event + ledger entry with actor `System`. Already revoked → no-op.
+    pub async fn system_revoke(self: &Arc<Self>, id: GrantId) -> Result<(), DoorError> {
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let active = v
+            .state(&space)
+            .and_then(|s| s.grants.get(&id))
+            .is_some_and(|g| g.status == tabelion_core::projection::GrantStatus::Active);
+        if !active {
+            return Ok(());
+        }
+        v.revoke_grant(&space, id).await?;
+        drop(v);
+        self.record_raw(Record {
+            ts: self.clock.now_millis(),
+            actor: ActorId {
+                kind: ActorKind::System,
+                id: [0; 16],
+            },
+            op: Op::GrantRevoked,
+            object_ids: vec![*id.as_bytes()],
+            content_hash: hash(format!("tabelion.v1/session-ended/{id}").as_bytes()),
+            charged: Vec::new(),
+        })?;
+        self.refresh_packs_in_background();
+        Ok(())
+    }
+
+    /// Revoke every active session grant (daemon start: no connection survives a restart).
+    /// Returns how many were revoked.
+    pub async fn revoke_session_grants(self: &Arc<Self>) -> Result<usize, DoorError> {
+        let ids: Vec<GrantId> = {
+            let v = self.vault().read().await;
+            v.state(&self.space())
+                .map(|s| {
+                    s.grants
+                        .values()
+                        .filter(|g| {
+                            g.scope == GrantScope::Session
+                                && g.status == tabelion_core::projection::GrantStatus::Active
+                        })
+                        .map(|g| g.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for id in &ids {
+            self.system_revoke(*id).await?;
+        }
+        Ok(ids.len())
     }
 }

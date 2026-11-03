@@ -156,6 +156,9 @@ pub struct Grant {
     pub issued_at: i64,
     /// When revoked.
     pub revoked_at: Option<i64>,
+    /// Standing or session (schema v4; snapshots before v4 load as standing).
+    #[serde(default)]
+    pub scope: crate::model::GrantScope,
 }
 
 impl Grant {
@@ -517,6 +520,7 @@ impl SpaceState {
                         status: GrantStatus::Active,
                         issued_at: ts,
                         revoked_at: None,
+                        scope: p.scope,
                     },
                 );
             }
@@ -819,6 +823,7 @@ mod tests {
             ttl_secs: 60,
             limits: Limits::default(),
             issued_by: owner,
+            scope: crate::model::GrantScope::Standing,
         };
         assert!(step(
             &mut st,
@@ -888,6 +893,7 @@ mod tests {
             ttl_secs: u64::MAX,
             limits: Limits::default(),
             issued_by: owner,
+            scope: crate::model::GrantScope::Standing,
         };
         step(&mut st, EventPayload::GrantIssued(g.clone())).expect("issue");
         assert_eq!(st.grants[&g.grant_id].expires_at, i64::MAX);

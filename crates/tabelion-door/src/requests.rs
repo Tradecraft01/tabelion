@@ -14,7 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 use tabelion_core::{
-    AtomicStore, Encrypted, GrantId, KeyStore, KvOp, Label, NewGrant, SpaceId, Store, Vault,
+    AtomicStore, Encrypted, GrantId, GrantScope, KeyStore, KvOp, Label, NewGrant, SpaceId, Store,
+    Vault, SESSION_MAX_TTL_SECS,
 };
 
 use crate::door::GrantRequest;
@@ -45,6 +46,9 @@ pub enum OwnerDecision {
         /// Non-empty subset of the requested labels, if any.
         labels: Option<Vec<Label>>,
     },
+    /// "Allow once": a session grant bound to the requesting connection (ADR-0012), for
+    /// `min(requested TTL, 3600 s)`. The caller checks that connection is still open.
+    Once,
     /// Refuse.
     Deny,
 }
@@ -64,6 +68,9 @@ pub struct DecidedRequest {
     /// Labels granted (may be narrower than requested).
     #[serde(default)]
     pub labels: Option<Vec<Label>>,
+    /// Scope of the grant issued (standing unless "allow once").
+    #[serde(default)]
+    pub scope: GrantScope,
     /// When decided (unix ms).
     pub decided_at: i64,
 }
@@ -204,6 +211,7 @@ where
                 grant_id: None,
                 ttl_secs: None,
                 labels: None,
+                scope: GrantScope::Standing,
                 decided_at: now,
             };
             let value = seal(vault, space, &dkey, &out)?;
@@ -211,7 +219,20 @@ where
             tracing::info!(approved = false, "grant request decided");
             Ok(out)
         }
-        OwnerDecision::Approve { ttl_secs, labels } => {
+        OwnerDecision::Once if request.session.is_none() => Err(DoorError::Config(
+            "this request did not come over a live connection; allow it for a time instead".into(),
+        )),
+        OwnerDecision::Once | OwnerDecision::Approve { .. } => {
+            let (ttl_secs, labels, scope) = match decision {
+                OwnerDecision::Approve { ttl_secs, labels } => {
+                    (ttl_secs, labels, GrantScope::Standing)
+                }
+                _ => (
+                    Some(request.ttl_secs.min(SESSION_MAX_TTL_SECS)),
+                    None,
+                    GrantScope::Session,
+                ),
+            };
             let ttl = match ttl_secs {
                 Some(t) if t == 0 || t > request.ttl_secs => {
                     return Err(DoorError::Config(format!(
@@ -241,6 +262,7 @@ where
                 grant_id: Some(gid),
                 ttl_secs: Some(ttl),
                 labels: Some(labels.clone()),
+                scope,
                 decided_at: now,
                 request,
             };
@@ -258,6 +280,7 @@ where
                         limits: out.request.limits,
                         issued_by: owner,
                     },
+                    scope,
                     move_ops(value),
                 )
                 .await?;

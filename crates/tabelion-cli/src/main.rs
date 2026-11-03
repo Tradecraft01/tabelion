@@ -12,6 +12,7 @@ mod clients;
 mod doctor;
 mod ledger_cmd;
 mod memories;
+mod proxy;
 mod ui;
 mod unlock;
 
@@ -53,7 +54,7 @@ What agents may see
   tabelion grants [--agent NAME] [--all]
   tabelion revoke <grant-id>
   tabelion requests [--all]              grant requests waiting for you
-  tabelion approve <request-id> [--ttl SECS]
+  tabelion approve <request-id> [--ttl SECS] [--labels a,b] [--once]
   tabelion deny <request-id>
 
 The record (ledger)
@@ -219,41 +220,17 @@ async fn serve(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// `tabelion door`: what an MCP client launches. A stdio↔socket proxy to the daemon, which it
-/// starts if needed (ADR-0011). Never reads a passphrase: stdin is the MCP channel.
+/// `tabelion door`: what an MCP client launches. A proxy to the daemon that keeps the client's
+/// session across daemon restarts ([`proxy`], ADR-0011/0012).
 async fn door(dir: &Path, a: &Args) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
     a.only(&["agent"], 1)?;
     config(dir)?;
-    let key = std::env::var("TABELION_AGENT_KEY").ok();
-    let (mut r, mut w) = client::connect_as(
+    proxy::run(
         dir,
-        None,
-        serde_json::json!({"role": "door", "agent": a.flag("agent"), "key": key}),
+        a.flag("agent").map(str::to_owned),
+        std::env::var("TABELION_AGENT_KEY").ok(),
     )
-    .await?;
-    let mut stdout = tokio::io::stdout();
-    let down = async {
-        let n = tokio::io::copy(&mut r, &mut stdout).await;
-        let _ = stdout.flush().await;
-        n
-    };
-    let up = async {
-        let n = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
-        let _ = w.shutdown().await;
-        n
-    };
-    tokio::pin!(down);
-    tokio::select! {
-        // The daemon closed first (it stopped or crashed): the client sees the server exit.
-        d = &mut down => { d?; }
-        u = up => {
-            u?;
-            // The client is done; let the daemon finish its replies.
-            (&mut down).await?;
-        }
-    }
-    Ok(())
+    .await
 }
 
 /// `tabelion stop`

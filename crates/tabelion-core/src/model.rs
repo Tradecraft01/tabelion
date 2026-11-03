@@ -150,6 +150,29 @@ pub struct Ops {
     pub act: bool,
 }
 
+/// How long a grant lasts beyond its TTL (event schema v4, ADR-0012).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantScope {
+    /// Until its TTL ends or it is revoked (every grant before v4).
+    #[default]
+    Standing,
+    /// "Allow once": bound to the requesting client's connection to the door; ends when that
+    /// connection closes (the daemon revokes it, and revokes leftovers at start) or after its
+    /// TTL (at most [`SESSION_MAX_TTL_SECS`]), whichever comes first.
+    Session,
+}
+
+impl GrantScope {
+    /// True for [`GrantScope::Standing`] (omitted on the wire, so standing grants encode as in v3).
+    pub fn is_standing(&self) -> bool {
+        *self == GrantScope::Standing
+    }
+}
+
+/// Longest TTL of a [`GrantScope::Session`] grant (one hour).
+pub const SESSION_MAX_TTL_SECS: u64 = 3600;
+
 /// Limits carried by a grant. `None` means "no limit of this kind"; enforcement is the door's
 /// job (SPEC-04).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

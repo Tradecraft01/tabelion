@@ -194,6 +194,16 @@ impl Client {
                          "params": {"name": tool, "arguments": args}}));
     }
 
+    /// Next message from the door (after pipelined sends).
+    pub fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(
+            self.out.read_line(&mut line).expect("read") > 0,
+            "door closed stdout"
+        );
+        serde_json::from_str(&line).expect("json-rpc line")
+    }
+
     /// Wait for the door process to exit (after the daemon went away); returns success.
     pub fn wait_exit(mut self) -> bool {
         drop(self.child.stdin.take());

@@ -104,7 +104,7 @@ It lists each request with its id, the labels and time asked for, and the reason
 tabelion approve 7c1e --ttl 600
 ```
 
-narrow it to some of the labels asked for with `--labels contact`, or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
+narrow it to some of the labels asked for with `--labels contact`, allow it only until Claude disconnects (at most an hour) with `--once`, or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
 
 Grants at a glance, and taking one back:
 

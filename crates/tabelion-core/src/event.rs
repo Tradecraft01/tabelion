@@ -16,7 +16,9 @@ use crate::envelope::Encrypted;
 use crate::error::{CoreError, Result};
 use crate::ids::{AgentId, GrantId, MemberId, MemoryId, SpaceId};
 use crate::keys::{KeyResolver, MemoryBody, SealingKey};
-use crate::model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind};
+use crate::model::{
+    GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
+};
 
 /// Schema version written by this build.
 ///
@@ -25,7 +27,9 @@ use crate::model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, Sp
 ///   `forget` can crypto-shred them. v1 events are upcast by [`upcast_v1_to_v2`] on replay.
 /// - v3 (SPEC-04 review, ADR-0010): adds the kind `ForgetProposed`. No existing payload
 ///   changes; [`upcast_v2_to_v3`] is the identity.
-pub const CURRENT_SCHEMA_VERSION: u16 = 3;
+/// - v4 (SPEC-06b review, ADR-0012): `GrantIssued` gains an optional `scope` (absent =
+///   standing); [`upcast_v3_to_v4`] is the identity.
+pub const CURRENT_SCHEMA_VERSION: u16 = 4;
 
 /// One immutable entry in a space's log. `seq` is monotonic per space, starting at 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +208,9 @@ pub struct GrantIssued {
     pub limits: Limits,
     /// Member who issued it (active owner or admin).
     pub issued_by: MemberId,
+    /// Standing (absent before v4) or session ("allow once").
+    #[serde(default, skip_serializing_if = "GrantScope::is_standing")]
+    pub scope: GrantScope,
 }
 
 /// Payload of `GrantRevoked`.
@@ -387,11 +394,12 @@ impl Default for Migrations {
 }
 
 impl Migrations {
-    /// The chain used by this build: v1 → v2 → v3.
+    /// The chain used by this build: v1 → v2 → v3 → v4.
     pub fn current() -> Self {
         Self::new(CURRENT_SCHEMA_VERSION)
             .with_step(1, upcast_v1_to_v2)
             .with_step(2, upcast_v2_to_v3)
+            .with_step(3, upcast_v3_to_v4)
     }
 
     /// Build a chain targeting `target`. Used by future schema bumps and fixture tests.
@@ -443,6 +451,11 @@ impl Migrations {
         }
         Ok(v)
     }
+}
+
+/// v3 → v4: identity. v4 only adds the optional `GrantIssued.scope` (absent = standing).
+pub fn upcast_v3_to_v4(_kind: EventKind, v: serde_json::Value) -> Result<serde_json::Value> {
+    Ok(v)
 }
 
 /// v2 → v3: identity. v3 only adds the kind `ForgetProposed`; no v2 payload changes.
