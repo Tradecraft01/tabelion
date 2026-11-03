@@ -27,5 +27,6 @@ Read `docs/NEVER-BREAK.md` and `docs/ARCHITECTURE.md` before any change. Specs l
 - Model-agnostic wording: "works with every model, owned by none".
 
 ## Process
+- A spec is not done until the GitHub Actions run on the merge commit is green; check with `gh run list` before writing the report. Lint and test with the pinned toolchain (`rust-toolchain.toml`), never only with whatever `cargo` is on the PATH.
 - At the end of each spec, write `docs/specs/SPEC-NN-REPORT.md`: what shipped, what deviated from spec and why, open questions. Keep it under one page.
 - If a spec is ambiguous, implement the most conservative reading (least data exposed, least surface) and flag it in the report.

@@ -158,13 +158,12 @@ fn score(sentence: &str) -> Option<f32> {
             .any(|w| w == "is" || w == "are")
     {
         0.6
-    } else if let Some(rest) = l.strip_prefix("i am ").or_else(|| l.strip_prefix("i'm ")) {
+    } else {
+        let rest = l.strip_prefix("i am ").or_else(|| l.strip_prefix("i'm "))?;
         if NOT_FACTS.iter().any(|p| rest.starts_with(p)) {
             return None;
         }
         0.5
-    } else {
-        return None;
     };
     let mut c: f32 = base;
     if HEDGES.iter().any(|h| l.contains(h)) {

@@ -1,0 +1,5 @@
+# Pinned so local builds and GitHub Actions use the same compiler and clippy (CI was red
+# from SPEC-02 because the runner's newer stable had stricter lints than the dev machine).
+[toolchain]
+channel = "1.99.0"
+components = ["clippy", "rustfmt"]
