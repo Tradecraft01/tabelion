@@ -205,3 +205,104 @@ async fn pending_requests_per_agent_are_capped() {
     let r = call(&f, &f.alice, "request_grant", req).await;
     assert_eq!(r.body["status"], "pending");
 }
+
+fn item(text: &str, labels: &[&str]) -> ImportItem {
+    ImportItem {
+        content: text.into(),
+        labels: labels.iter().map(|s| l(s)).collect(),
+        source: "import:chatgpt:conv-1".into(),
+        ts: 1_714_557_601_000,
+        confidence: 0.6,
+    }
+}
+
+#[tokio::test]
+async fn import_review_accept_relabel_reject() {
+    let f = fixture().await;
+    let (ids, dropped) = f
+        .door
+        .owner_import(vec![
+            item("I prefer oolong in the afternoon", &["food"]),
+            item("Prefers green tea in the morning", &["food"]), // already accepted
+            item("i prefer OOLONG in the afternoon!", &["food"]), // same as the first
+            item("I like spicy food", &["preferences"]),
+            item("My bank is Example Bank", &["finance"]),
+        ])
+        .await
+        .expect("import");
+    assert_eq!((ids.len(), dropped), (3, 2));
+    // Proposals are never served, even inside a granted label.
+    let r = call(&f, &f.alice, "search_context", json!({"query": "oolong"})).await;
+    assert!(ids_in(&r).is_empty(), "{r:?}");
+
+    // Accept as proposed.
+    let a = f.door.owner_accept(ids[0], None).await.expect("accept");
+    assert_eq!(a, ids[0]);
+    let r = call(&f, &f.alice, "search_context", json!({"query": "oolong"})).await;
+    assert_eq!(ids_in(&r), vec![a.to_string()]);
+    // Accept with other labels: an accepted copy replaces the proposal; provenance stays.
+    let b = f
+        .door
+        .owner_accept(ids[1], Some(vec![l("food")]))
+        .await
+        .expect("relabel");
+    assert_ne!(b, ids[1]);
+    {
+        let v = f.door.vault().read().await;
+        let st = v.state(&f.door.space()).expect("s");
+        assert_eq!(st.memories[&ids[1]].status, MemoryStatus::Forgotten);
+        let m = &st.memories[&b];
+        assert_eq!(
+            (m.status, m.labels.clone()),
+            (MemoryStatus::Accepted, vec![l("food")])
+        );
+        assert_eq!(m.provenance.source, "import:chatgpt:conv-1");
+        assert_eq!(
+            (
+                m.provenance.actor.as_str(),
+                m.provenance.derivation.as_str()
+            ),
+            ("owner-import", "extract_v1")
+        );
+        assert!((m.confidence - 0.6).abs() < 1e-6);
+    }
+    // Reject: forgotten, text gone.
+    f.door.owner_reject(ids[2]).await.expect("reject");
+    {
+        let v = f.door.vault().read().await;
+        assert_eq!(
+            v.state(&f.door.space()).expect("s").memories[&ids[2]].content,
+            None
+        );
+    }
+    assert!(
+        f.door.owner_reject(ids[2]).await.is_err(),
+        "not proposed any more"
+    );
+    assert!(
+        f.door.owner_accept(a, None).await.is_err(),
+        "already accepted"
+    );
+    // Bad candidates are refused as a whole.
+    let mut bad = item("x y z", &[]);
+    bad.source = "manual".into();
+    assert!(f.door.owner_import(vec![bad]).await.is_err());
+    let mut bad = item("fine text", &[]);
+    bad.confidence = 1.5;
+    assert!(f.door.owner_import(vec![bad]).await.is_err());
+
+    let ops: Vec<Op> = owner_entries(&f).await.iter().map(|e| e.op).collect();
+    assert_eq!(
+        ops,
+        [
+            Op::MemoryProposed,
+            Op::MemoryProposed,
+            Op::MemoryProposed,
+            Op::MemoryAccepted,
+            Op::MemoryForgotten,
+            Op::MemoryProposed,
+            Op::MemoryAccepted,
+            Op::MemoryForgotten
+        ]
+    );
+}

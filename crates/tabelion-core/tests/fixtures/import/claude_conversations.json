@@ -1,0 +1,68 @@
+[
+ {
+  "uuid": "d1b2c3d4-0000-4000-8000-000000000004",
+  "name": "Travel",
+  "created_at": "2024-06-01T09:00:00.000000Z",
+  "updated_at": "2024-06-01T09:10:00.000000Z",
+  "account": {
+   "uuid": "acct"
+  },
+  "chat_messages": [
+   {
+    "uuid": "m1",
+    "sender": "human",
+    "text": "My partner is called Jordan. I prefer window seats when I fly.",
+    "content": [
+     {
+      "type": "text",
+      "text": "My partner is called Jordan. I prefer window seats when I fly."
+     }
+    ],
+    "created_at": "2024-06-01T09:00:01.000000Z",
+    "attachments": [],
+    "files": []
+   },
+   {
+    "uuid": "m2",
+    "sender": "assistant",
+    "text": "Noted. I am Claude.",
+    "created_at": "2024-06-01T09:00:02.000000Z"
+   },
+   {
+    "uuid": "m3",
+    "sender": "human",
+    "text": "",
+    "content": [
+     {
+      "type": "text",
+      "text": "I live in Springfield."
+     },
+     {
+      "type": "tool_use",
+      "name": "x"
+     }
+    ],
+    "created_at": "2024-06-01T09:00:03.000000Z"
+   }
+  ]
+ },
+ {
+  "uuid": "e1b2c3d4-0000-4000-8000-000000000005",
+  "name": "Health",
+  "created_at": "2024-06-02T09:00:00Z",
+  "chat_messages": [
+   {
+    "uuid": "m4",
+    "sender": "human",
+    "text": "I am allergic to penicillin. My email is alex@example.com.",
+    "created_at": "2024-06-02T09:00:01Z"
+   },
+   {
+    "uuid": "m5",
+    "sender": "human",
+    "text": "I'm looking for a new job. What should I do?",
+    "created_at": "2024-06-02T09:00:02Z"
+   }
+  ]
+ }
+]

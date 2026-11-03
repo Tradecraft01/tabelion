@@ -258,4 +258,167 @@ where
         }
         Ok(ids.len())
     }
+
+    /// Propose imported candidates (SPEC-05): each becomes a `MemoryProposed` event and an
+    /// owner ledger entry; nothing is accepted. Candidates identical (after
+    /// [`tabelion_core::import::normalize`]) to a known memory, proposed or accepted, are
+    /// dropped. Returns the new ids and how many were dropped.
+    pub async fn owner_import(
+        self: &Arc<Self>,
+        items: Vec<ImportItem>,
+    ) -> Result<(Vec<MemoryId>, usize), DoorError> {
+        use tabelion_core::import::{extract, normalize};
+        for i in &items {
+            let ok = i.source.starts_with("import:")
+                && !i.content.trim().is_empty()
+                && i.content.chars().count() <= 2000
+                && i.confidence.is_finite()
+                && (0.0..=1.0).contains(&i.confidence);
+            if !ok {
+                return Err(DoorError::Config(
+                    "each candidate needs text (≤ 2000 chars), an import: source and a confidence in [0, 1]".into(),
+                ));
+            }
+        }
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let owner = v.owner();
+        let mut known: std::collections::HashSet<String> = v
+            .state(&space)
+            .map(|s| {
+                s.memories
+                    .values()
+                    .filter(|m| m.status != MemoryStatus::Forgotten)
+                    .filter_map(|m| m.content.as_deref().map(normalize))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (mut ids, mut dropped) = (Vec::new(), 0);
+        for i in items {
+            if !known.insert(normalize(&i.content)) {
+                dropped += 1;
+                continue;
+            }
+            let ch = hash(i.content.as_bytes());
+            let id = v
+                .propose_memory(
+                    &space,
+                    NewMemory {
+                        memory_type: MemoryType::Fact,
+                        content: i.content,
+                        labels: i.labels,
+                        provenance: Provenance {
+                            source: i.source,
+                            actor: extract::ACTOR.into(),
+                            ts: i.ts,
+                            derivation: extract::DERIVATION.into(),
+                        },
+                        confidence: i.confidence,
+                    },
+                )
+                .await?;
+            self.owner_record(owner, Op::MemoryProposed, vec![*id.as_bytes()], ch)?;
+            ids.push(id);
+        }
+        Ok((ids, dropped))
+    }
+
+    /// Accept a proposed memory. With `labels` different from the proposal's, the proposal is
+    /// forgotten and an accepted copy with those labels (same text, type, provenance and
+    /// confidence) takes its place: labels are sealed in the body and there is no relabel
+    /// event. Returns the accepted memory's id.
+    pub async fn owner_accept(
+        self: &Arc<Self>,
+        id: MemoryId,
+        labels: Option<Vec<Label>>,
+    ) -> Result<MemoryId, DoorError> {
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let owner = v.owner();
+        let m = v
+            .state(&space)
+            .and_then(|s| s.memories.get(&id))
+            .filter(|m| m.status == MemoryStatus::Proposed)
+            .cloned()
+            .ok_or_else(|| DoorError::Config(format!("no proposed memory {id}")))?;
+        let content = m.content.clone().unwrap_or_default();
+        let ch = hash(content.as_bytes());
+        let relabel = labels
+            .map(tabelion_core::model::normalize_labels)
+            .filter(|l| *l != m.labels);
+        let accepted = match relabel {
+            None => {
+                v.accept_memory(&space, id).await?;
+                id
+            }
+            Some(labels) => {
+                v.forget_memory(&space, id).await?;
+                self.owner_record(
+                    owner,
+                    Op::MemoryForgotten,
+                    vec![*id.as_bytes()],
+                    hash(id.to_string().as_bytes()),
+                )?;
+                let new = v
+                    .propose_memory(
+                        &space,
+                        NewMemory {
+                            memory_type: m.memory_type,
+                            content,
+                            labels,
+                            provenance: m.provenance.clone(),
+                            confidence: m.confidence,
+                        },
+                    )
+                    .await?;
+                self.owner_record(owner, Op::MemoryProposed, vec![*new.as_bytes()], ch)?;
+                v.accept_memory(&space, new).await?;
+                new
+            }
+        };
+        drop(v);
+        self.owner_record(owner, Op::MemoryAccepted, vec![*accepted.as_bytes()], ch)?;
+        self.refresh_packs_in_background();
+        Ok(accepted)
+    }
+
+    /// Reject a proposed memory: it is forgotten (crypto-shredded), so the text is gone; the
+    /// tombstone keeps its provenance. There is no separate reject event (ADR-0010).
+    pub async fn owner_reject(self: &Arc<Self>, id: MemoryId) -> Result<(), DoorError> {
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let proposed = v
+            .state(&space)
+            .and_then(|s| s.memories.get(&id))
+            .is_some_and(|m| m.status == MemoryStatus::Proposed);
+        if !proposed {
+            return Err(DoorError::Config(format!("no proposed memory {id}")));
+        }
+        let owner = v.owner();
+        v.forget_memory(&space, id).await?;
+        drop(v);
+        self.owner_record(
+            owner,
+            Op::MemoryForgotten,
+            vec![*id.as_bytes()],
+            hash(id.to_string().as_bytes()),
+        )
+    }
+}
+
+/// One imported candidate, as the owner's CLI sends it (SPEC-05).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportItem {
+    /// The sentence.
+    pub content: String,
+    /// Suggested labels.
+    #[serde(default)]
+    pub labels: Vec<Label>,
+    /// `import:<vendor>:<conversation id>`.
+    pub source: String,
+    /// Message time (unix ms).
+    pub ts: i64,
+    /// 0.3–0.8.
+    pub confidence: f32,
 }

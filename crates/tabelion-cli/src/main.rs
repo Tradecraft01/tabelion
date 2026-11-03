@@ -13,6 +13,7 @@ mod doctor;
 mod ledger_cmd;
 mod memories;
 mod proxy;
+mod review;
 mod ui;
 mod unlock;
 
@@ -42,6 +43,13 @@ Your memories
   tabelion show <id>
   tabelion remember \"text\" --labels a,b
   tabelion forget <id> [--yes]           destroy a memory (also approves an agent's forget request)
+
+Bring in what other assistants learned
+  tabelion import FILE [--from chatgpt|claude]   a ChatGPT or Claude export (.zip or conversations.json)
+  tabelion review [--label X] [--from SOURCE]    proposals waiting for you (imports and agents)
+  tabelion review accept <id> [--labels a,b]
+  tabelion review reject <id>
+  tabelion review accept-all --label X [--yes]
 
 AI clients (agents)
   tabelion agent add <name> [--install claude-desktop|cursor | --print]
@@ -278,6 +286,8 @@ async fn run(a: Args) -> Result<()> {
         (Some("ledger"), Some("verify")) => ledger_cmd::verify(&dir, &a).await,
         (Some("ledger"), Some("tail")) => ledger_cmd::tail(&dir, &a).await,
         (Some("ledger"), _) => Err(usage("use `tabelion ledger tail|export|verify`")),
+        (Some("import"), _) => review::import(&dir, &a).await,
+        (Some("review"), _) => review::review(&dir, &a).await,
         (Some("door"), _) => door(&dir, &a).await,
         (Some("serve"), _) => serve(&dir, &a).await,
         (Some("stop"), _) => stop(&dir, &a).await,

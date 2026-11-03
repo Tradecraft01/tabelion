@@ -1,0 +1,276 @@
+[
+ {
+  "title": "Breakfast ideas",
+  "create_time": 1714557600.0,
+  "update_time": 1714557700.0,
+  "id": "a1b2c3d4-0000-4000-8000-000000000001",
+  "conversation_id": "a1b2c3d4-0000-4000-8000-000000000001",
+  "current_node": "a5",
+  "moderation_results": [],
+  "mapping": {
+   "root": {
+    "id": "root",
+    "message": null,
+    "parent": null,
+    "children": []
+   },
+   "a1": {
+    "id": "a1",
+    "message": {
+     "id": "a1",
+     "author": {
+      "role": "system",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714557600.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "You are ChatGPT."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "root",
+    "children": []
+   },
+   "a2": {
+    "id": "a2",
+    "message": {
+     "id": "a2",
+     "author": {
+      "role": "user",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714557601.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Hi! I prefer green tea in the morning. Can you suggest a breakfast recipe?"
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "a1",
+    "children": []
+   },
+   "a3": {
+    "id": "a3",
+    "message": {
+     "id": "a3",
+     "author": {
+      "role": "assistant",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714557602.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Sure. I am happy to help: try oat porridge with matcha."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "a2",
+    "children": []
+   },
+   "a4x": {
+    "id": "a4x",
+    "message": {
+     "id": "a4x",
+     "author": {
+      "role": "user",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714557603.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "I prefer coffee actually."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "a3",
+    "children": []
+   },
+   "a4": {
+    "id": "a4",
+    "message": {
+     "id": "a4",
+     "author": {
+      "role": "user",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714557604.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "My dentist is Dr Example at the example clinic."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "a3",
+    "children": []
+   },
+   "a5": {
+    "id": "a5",
+    "message": {
+     "id": "a5",
+     "author": {
+      "role": "assistant",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714557605.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Noted. My suggestion is to book a check-up."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "a4",
+    "children": []
+   }
+  }
+ },
+ {
+  "title": "Trip",
+  "create_time": 1714644000.0,
+  "id": "b1b2c3d4-0000-4000-8000-000000000002",
+  "current_node": "b3",
+  "mapping": {
+   "b1": {
+    "id": "b1",
+    "message": {
+     "id": "b1",
+     "author": {
+      "role": "user",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714644001.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "I work at Example Corp as a designer. We live in Springfield. I'm trying to plan a trip."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": null,
+    "children": []
+   },
+   "b2": {
+    "id": "b2",
+    "message": {
+     "id": "b2",
+     "author": {
+      "role": "assistant",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714644002.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "I am an assistant. Where would you like to go?"
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "b1",
+    "children": []
+   },
+   "b3": {
+    "id": "b3",
+    "message": {
+     "id": "b3",
+     "author": {
+      "role": "user",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714644003.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "```\nI am inside a code block\n```\nAnywhere warm, please!"
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "b2",
+    "children": []
+   }
+  }
+ },
+ {
+  "title": "Dinner",
+  "create_time": 1714730400.0,
+  "id": "c1b2c3d4-0000-4000-8000-000000000003",
+  "mapping": {
+   "c1": {
+    "id": "c1",
+    "message": {
+     "id": "c1",
+     "author": {
+      "role": "user",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714730401.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "I am vegetarian. Is pasta ok?"
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": null,
+    "children": []
+   },
+   "c2": {
+    "id": "c2",
+    "message": {
+     "id": "c2",
+     "author": {
+      "role": "assistant",
+      "name": null,
+      "metadata": {}
+     },
+     "create_time": 1714730402.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Yes, pasta is fine."
+      ]
+     },
+     "status": "finished_successfully",
+     "metadata": {}
+    },
+    "parent": "c1",
+    "children": []
+   }
+  }
+ }
+]

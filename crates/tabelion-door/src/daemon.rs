@@ -506,6 +506,19 @@ where
             request_id,
             decision: DecisionMsg::AllowOnce {},
         } => return allow_once(shared, id, request_id).await,
+        OpCall::Import { items } => {
+            if items.len() > 1000 {
+                return err(id, "invalid", "at most 1000 candidates per call");
+            }
+            door.owner_import(items)
+                .await
+                .map(|(ids, dropped)| json!({"proposed": ids, "duplicates": dropped}))
+        }
+        OpCall::Accept { memory_id, labels } => door
+            .owner_accept(memory_id, labels)
+            .await
+            .map(|m| json!({"memory_id": m})),
+        OpCall::Reject { memory_id } => door.owner_reject(memory_id).await.map(|()| json!({})),
         OpCall::Pending => {
             let v = door.vault().read().await;
             requests::pending(&v, &door.space()).await.map(|p| {

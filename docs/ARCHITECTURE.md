@@ -93,7 +93,9 @@ Door obligations when it writes a chain (SPEC-04):
 - **Monotonic time.** `ts` is clamped to `>=` the previous entry's `ts`. When it had to be raised, the entry is marked `clock_adjusted = true`. The frozen entry has no spare field, so the mark is a reserved id appended last to `object_ids`: `CLOCK_ADJUSTED_ID = b"tabelion:clk-adj"` (16 bytes; ADR-0008 §9). It is signed like any other field. `LedgerEntry::clock_adjusted()` and the CSV export report it; the frozen JSONL shows it as an ordinary object id.
 
 ## 6. Import
-Parsers: ChatGPT export, Claude export (v1); Gemini, Copilot (v1.5). Pipeline: parse → candidate memories → LLM-suggested labels → human review → events.
+Parsers: ChatGPT export, Claude export (v1); Gemini, Copilot (v1.5). Pipeline: parse → candidate memories → suggested labels → human review → events.
+
+v1 (SPEC-05): `tabelion-core::import`, the only vendor-specific code in the core. A `.zip` or `conversations.json` is streamed one conversation at a time. Deterministic extraction `extract_v1` takes first-person statements from user messages (and the ChatGPT memory section) with confidence 0.3–0.8, and a `Labeler` (v1: a keyword map; an LLM labeler is a feature-gated stub) suggests labels. Parsing runs in the CLI. Candidates go to the daemon (owner op `import`), which drops exact duplicates of known memories and appends `MemoryProposed` (provenance `{source: import:<vendor>:<conversation id>, actor: owner-import, ts: message time, derivation: extract_v1}`, an owner ledger entry each). Proposals are never searchable or served. `tabelion review` lists them with near-duplicate flags (token Jaccard > 0.8 against accepted memories). Accept is `MemoryAccepted`; accept with other labels forgets the proposal and accepts a copy with the same provenance; reject is a forget (crypto-shred).
 
 ## 7. Sync (v1.5)
 Encrypted CRDT ops (Automerge) for small objects; content-addressed encrypted blobs for documents. Relay stores ciphertext only. EU providers, EU entity. Self-host via the same binary.

@@ -29,13 +29,21 @@ pub fn agent_name(cfg: &DoorConfig, id: &str) -> String {
         .map_or_else(|| format!("agent {}", short(&id)), |a| a.name.clone())
 }
 
-fn source(cfg: &DoorConfig, m: &Memory) -> String {
+/// Where a memory came from, short: `manual`, `door:cursor`, `import:chatgpt` (the import's
+/// conversation id is shown by `show`, not in tables).
+pub fn display_source(cfg: &DoorConfig, m: &Memory) -> String {
     let p = &m.provenance;
     if p.source == "door" {
         format!("door:{}", agent_name(cfg, &p.actor))
+    } else if let Some(rest) = p.source.strip_prefix("import:") {
+        format!("import:{}", clean(rest.split(':').next().unwrap_or(rest)))
     } else {
         clean(&p.source)
     }
+}
+
+fn source(cfg: &DoorConfig, m: &Memory) -> String {
+    display_source(cfg, m)
 }
 
 /// `tabelion list [--labels a,b] [--pending]`
@@ -150,7 +158,11 @@ pub async fn show(dir: &Path, a: &Args) -> Result<()> {
         "source",
         format!(
             "{} · derivation {} · {}",
-            source(&cfg, m),
+            if p.source.starts_with("import:") {
+                clean(&p.source)
+            } else {
+                source(&cfg, m)
+            },
             clean(&p.derivation),
             utc(p.ts)
         ),
