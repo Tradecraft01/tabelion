@@ -2,7 +2,7 @@
 
 **The door your AIs go through, and the record of what they did.**
 
-Tabelion is a user-owned context layer for AI. Everything your assistants and agents know about you (or your company) lives in one encrypted store under your keys; any model connects through a permissioned door (MCP) and gets only the scope you grant; every read, write and action is written to a signed, append-only ledger.
+Every assistant and agent you use (or your company uses) reaches what it may know about you through one permissioned door (MCP): it sees only the scope you grant, nothing by default. Every read, write and action through that door is written to a signed, append-only record. What sits behind the door stays on your device, encrypted under your keys.
 
 Works with every model. Owned by none of them.
 
@@ -26,7 +26,7 @@ Cursor works the same way (`--install cursor`); `--print` shows the entry instea
 ## Principles
 
 1. **Local-first.** Your data lives on your device. Sync is optional, zero-knowledge, EU-hosted.
-2. **Your keys.** Nobody — not us, not a vendor — can read a vault without the holder's key.
+2. **Your keys.** Nobody — not us, not a vendor — can read what is behind your door without your key.
 3. **Default deny.** No agent reads anything it was not explicitly granted.
 4. **Everything is recorded.** The ledger is append-only, hash-chained and signed. Not even the owner can rewrite history.
 5. **Model-agnostic.** Open, paid, local or cloud — the door speaks MCP to all of them and prefers none.
@@ -35,7 +35,7 @@ Cursor works the same way (`--install cursor`); `--print` shows the entry instea
 ## Layout
 
 ```
-crates/tabelion-core     vault: event log, encrypted store, keys, spaces
+crates/tabelion-core     event log, encrypted store (storage layer), keys, spaces
 crates/tabelion-door     MCP server, grants, scopes, limits, policy engine
 crates/tabelion-ledger   hash-chained signed ledger + verifier
 crates/tabelion-cli      `tabelion` CLI
