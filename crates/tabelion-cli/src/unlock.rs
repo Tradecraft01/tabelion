@@ -133,12 +133,19 @@ pub fn unlock(dir: &Path, interactive: bool) -> Result<MasterKey> {
     )
 }
 
-/// Open the vault (interactive unlock allowed).
+/// Open read-only (ADR-0011: the daemon is the only writer); interactive unlock allowed.
 pub async fn open_vault(dir: &Path) -> Result<Vault<SqliteStore>> {
-    open_vault_with(dir, true).await
+    open_reader_with(dir, true).await
 }
 
-/// Open the vault; `interactive = false` never reads stdin.
+/// Open read-only; `interactive = false` never reads stdin.
+pub async fn open_reader_with(dir: &Path, interactive: bool) -> Result<Vault<SqliteStore>> {
+    let mk = unlock(dir, interactive)?;
+    let store = SqliteStore::open_with_master(dir.join("vault.db"), &mk)?;
+    Ok(Vault::open_reader(store, &mk).await?)
+}
+
+/// Open as the writer (only `tabelion serve`); `interactive = false` never reads stdin.
 pub async fn open_vault_with(dir: &Path, interactive: bool) -> Result<Vault<SqliteStore>> {
     let mk = unlock(dir, interactive)?;
     let store = SqliteStore::open_with_master(dir.join("vault.db"), &mk)?;

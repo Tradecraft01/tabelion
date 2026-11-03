@@ -108,6 +108,31 @@ mod cases {
         );
     }
 
+    /// ADR-0011: events and KeyStore records commit together; a rejected append writes no
+    /// record either.
+    pub async fn append_with_kv_is_atomic<S: AtomicStore>(mut s: S) {
+        let sp = SpaceId::new();
+        let put = |k: &str| KvOp::Put {
+            ns: "requests".into(),
+            key: k.into(),
+            value: b"v".to_vec(),
+        };
+        assert_eq!(
+            s.append_with_kv(&sp, &evs(&sp, 1, 2), vec![put("a")])
+                .await
+                .expect("append"),
+            2
+        );
+        assert!(s.kv_get("requests", "a").await.expect("get").is_some());
+        // Seq conflict: neither the event nor the record is written.
+        assert!(s
+            .append_with_kv(&sp, &evs(&sp, 2, 2), vec![put("b")])
+            .await
+            .is_err());
+        assert_eq!(s.head(&sp).await.expect("head"), 2);
+        assert!(s.kv_get("requests", "b").await.expect("get").is_none());
+    }
+
     pub async fn snapshots<S: Store>(mut s: S) {
         let sp = SpaceId::new();
         let mk = |seq: u64| Snapshot {
@@ -253,6 +278,7 @@ macro_rules! store_suite {
             $(#[$attr])? #[tokio::test] async fn append_and_read() { let (s, _g) = $make; cases::append_and_read(s).await }
             $(#[$attr])? #[tokio::test] async fn seq_is_per_space() { let (s, _g) = $make; cases::seq_is_per_space(s).await }
             $(#[$attr])? #[tokio::test] async fn rejects_bad_appends() { let (s, _g) = $make; cases::rejects_bad_appends(s).await }
+            $(#[$attr])? #[tokio::test] async fn append_with_kv_is_atomic() { let (s, _g) = $make; cases::append_with_kv_is_atomic(s).await }
             $(#[$attr])? #[tokio::test] async fn snapshots() { let (s, _g) = $make; cases::snapshots(s).await }
             $(#[$attr])? #[tokio::test] async fn index_and_search() { let (s, _g) = $make; cases::index_and_search(s).await }
         }

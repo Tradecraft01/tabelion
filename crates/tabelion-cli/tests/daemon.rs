@@ -1,0 +1,352 @@
+//! SPEC-06b acceptance, with real processes: one daemon per home however many doors start,
+//! concurrent doors keep one valid chain, a killed daemon leaves a valid chain, doctor reports.
+
+mod common;
+
+use std::thread;
+
+use common::{Client, Env};
+use serde_json::json;
+
+fn key_of(e: &Env, agent: &str) -> String {
+    e.ok(&["agent", "add", agent, "--print"])
+        .lines()
+        .skip_while(|l| !l.starts_with("Agent key for"))
+        .nth(1)
+        .map(|l| l.trim().to_owned())
+        .expect("key")
+}
+
+fn ledger_entries(e: &Env) -> u64 {
+    let out = e.ok(&["ledger", "verify"]);
+    assert!(out.starts_with("OK:"), "{out}");
+    out.split_whitespace()
+        .nth(1)
+        .and_then(|n| n.parse().ok())
+        .expect("count")
+}
+
+fn daemon_pid(e: &Env) -> String {
+    std::fs::read_to_string(e.dir().join("daemon.lock"))
+        .expect("lock")
+        .trim()
+        .to_owned()
+}
+
+/// Daemons serving this home, by command line.
+fn daemons(e: &Env) -> usize {
+    let ps = std::process::Command::new("ps")
+        .args(["-ax", "-o", "command"])
+        .output()
+        .expect("ps");
+    let needle = format!("serve --dir {}", e.dir().display());
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .count()
+}
+
+fn setup() -> (Env, String, String) {
+    let e = Env::new();
+    e.init();
+    e.ok(&["remember", "Prefers green tea", "--labels", "food"]);
+    let (a, b) = (key_of(&e, "claude-desktop"), key_of(&e, "cursor"));
+    e.ok(&[
+        "grant",
+        "claude-desktop",
+        "--labels",
+        "food",
+        "--read",
+        "--act",
+    ]);
+    e.ok(&["grant", "cursor", "--labels", "food", "--read", "--act"]);
+    (e, a, b)
+}
+
+#[test]
+fn two_doors_1000_interleaved_calls_one_valid_chain() {
+    let (e, ka, kb) = setup();
+    let before = ledger_entries(&e);
+    let run = |agent: &'static str, key: String, cmd: std::process::Command| {
+        thread::spawn(move || {
+            let mut c = Client::spawn(cmd, Some((agent, &key)));
+            let mut lat = Vec::with_capacity(500);
+            for i in 0..500 {
+                let t = std::time::Instant::now();
+                let r = if i % 2 == 0 {
+                    c.call("search_context", json!({"query": "tea"}))
+                } else {
+                    c.call(
+                        "log_action",
+                        json!({"description": format!("{agent} step {i}")}),
+                    )
+                };
+                lat.push(t.elapsed());
+                assert_eq!(r["isError"], false, "{agent} call {i}: {r}");
+            }
+            c.close();
+            lat
+        })
+    };
+    let t1 = run("claude-desktop", ka, e.cmd());
+    let t2 = run("cursor", kb, e.cmd());
+    let mut lat = t1.join().expect("door 1");
+    lat.extend(t2.join().expect("door 2"));
+    lat.sort();
+    let p95 = lat[lat.len() * 95 / 100];
+    println!(
+        "door call through proxy + daemon, 2 concurrent doors: p95 {p95:?}, max {:?}",
+        lat[lat.len() - 1]
+    );
+    assert!(
+        p95 < std::time::Duration::from_millis(100),
+        "NEVER-BREAK §11: p95 {p95:?}"
+    );
+    assert_eq!(daemons(&e), 1, "both doors used one daemon");
+    assert_eq!(
+        ledger_entries(&e),
+        before + 1000,
+        "every call of both doors is in one verified chain"
+    );
+    let tail = e.ok(&["ledger", "tail", "-n", "1000"]);
+    for agent in ["claude-desktop", "cursor"] {
+        assert_eq!(
+            tail.lines().filter(|l| l.contains(agent)).count(),
+            500,
+            "{agent}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_door_starts_make_one_daemon() {
+    let (e, ka, _) = setup();
+    e.ok(&["stop"]);
+    let mut doors: Vec<Client> = (0..4)
+        .map(|_| Client::start(e.cmd(), Some(("claude-desktop", &ka))))
+        .collect();
+    for d in &mut doors {
+        d.initialize();
+        let r = d.call("search_context", json!({"query": "tea"}));
+        assert_eq!(r["structuredContent"]["count"], 1, "{r}");
+    }
+    assert_eq!(daemons(&e), 1, "the lock lets exactly one daemon win");
+    for d in doors {
+        d.close();
+    }
+    let doc = e.ok(&["doctor"]);
+    assert!(doc.contains("daemon running: pid"), "{doc}");
+    assert!(e.ok(&["stop"]).contains("stopped"));
+    let doc = e.ok(&["doctor"]);
+    assert!(doc.contains("daemon not running"), "{doc}");
+    assert!(e.ok(&["stop"]).contains("not running"));
+}
+
+#[test]
+fn killed_daemon_leaves_a_valid_chain_and_the_next_one_continues_it() {
+    let (e, ka, _) = setup();
+    let mut c = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    for _ in 0..20 {
+        c.call("search_context", json!({"query": "tea"}));
+    }
+    // A burst still being answered and written when the daemon dies.
+    for i in 0..300 {
+        c.call_no_wait("log_action", json!({"description": format!("burst {i}")}));
+    }
+    let pid = daemon_pid(&e);
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    // The door notices its daemon is gone and exits (the client sees the server stop).
+    c.wait_exit();
+    let doc = e.ok(&["doctor"]);
+    assert!(doc.contains("ledger verified"), "{doc}");
+    let after_crash = ledger_entries(&e);
+    assert!(after_crash > 20, "committed batches survive: {after_crash}");
+
+    // A new door starts a new daemon, which continues the same chain.
+    let mut c = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    for _ in 0..10 {
+        let r = c.call("search_context", json!({"query": "tea"}));
+        assert_eq!(r["isError"], false);
+    }
+    c.close();
+    assert_ne!(daemon_pid(&e), pid);
+    assert_eq!(ledger_entries(&e), after_crash + 10);
+}
+
+#[test]
+fn daemon_refuses_an_open_home_and_the_door_says_why() {
+    let (e, ka, _) = setup();
+    e.ok(&["stop"]);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(e.dir(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let err = e.fails(&["serve"], 1);
+    assert!(err.contains("chmod 700"), "{err}");
+    let o = e
+        .cmd()
+        .args(["door", "--agent", "claude-desktop"])
+        .env("TABELION_AGENT_KEY", &ka)
+        .output()
+        .expect("door");
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("did not start") && err.contains("chmod 700"),
+        "{err}"
+    );
+    std::fs::set_permissions(e.dir(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+}
+
+fn wait_dead(pid: &str) {
+    for _ in 0..400 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill -0")
+            .success();
+        if !alive {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("daemon {pid} did not die");
+}
+
+fn sha256_hex(s: &str) -> String {
+    use std::io::Write;
+    let mut c = std::process::Command::new("shasum")
+        .args(["-a", "256"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("shasum");
+    c.stdin
+        .take()
+        .expect("in")
+        .write_all(s.as_bytes())
+        .expect("w");
+    let o = c.wait_with_output().expect("out");
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .next()
+        .expect("hash")
+        .to_owned()
+}
+
+#[test]
+fn killed_daemon_between_two_calls_the_session_continues() {
+    let (e, ka, _) = setup();
+    let mut c = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    let r = c.call("search_context", json!({"query": "tea"}));
+    assert_eq!(r["structuredContent"]["count"], 1);
+    let pid = daemon_pid(&e);
+    std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .status()
+        .expect("kill");
+    wait_dead(&pid);
+    // Same client process, same MCP session, no restart: the next call succeeds.
+    let r = c.call("search_context", json!({"query": "tea"}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["count"], 1, "{r}");
+    assert_ne!(daemon_pid(&e), pid, "a new daemon answered");
+    let tools = c.request("tools/list", json!({}));
+    assert_eq!(tools["result"]["tools"].as_array().expect("tools").len(), 6);
+    c.close();
+    assert!(e.ok(&["ledger", "verify"]).starts_with("OK:"));
+}
+
+#[test]
+fn in_flight_calls_fail_with_daemon_restarted_and_are_recorded() {
+    let (e, ka, _) = setup();
+    let mut c = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    c.call("search_context", json!({"query": "tea"}));
+    let n = 400;
+    for i in 0..n {
+        c.call_no_wait("log_action", json!({"description": format!("burst {i}")}));
+    }
+    let pid = daemon_pid(&e);
+    std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .status()
+        .expect("kill");
+    // Every request is answered: by the old daemon, or by the proxy with daemon_restarted.
+    let mut failed = 0;
+    for _ in 0..n {
+        let m = c.recv();
+        let r = &m["result"];
+        if r["isError"] == true {
+            assert_eq!(r["structuredContent"]["reason"], "daemon_restarted", "{m}");
+            failed += 1;
+        }
+    }
+    // The next call goes to a new daemon.
+    let r = c.call("search_context", json!({"query": "tea"}));
+    assert_eq!(r["structuredContent"]["count"], 1, "{r}");
+    c.close();
+    println!("{failed} of {n} in-flight calls failed with daemon_restarted");
+    // The new daemon recorded one refusal per failed call.
+    let out = e.dir().join("l.jsonl");
+    assert!(e
+        .cmd()
+        .args(["ledger", "export", "--out"])
+        .arg(&out)
+        .status()
+        .expect("export")
+        .success());
+    let want = sha256_hex("tabelion.v1/refused/log_action/daemon_restarted");
+    let jsonl = std::fs::read_to_string(&out).expect("read");
+    let recorded = jsonl.lines().filter(|l| l.contains(&want)).count();
+    assert_eq!(recorded, failed, "one ledger entry per failed call");
+    assert!(e.ok(&["ledger", "verify"]).starts_with("OK:"));
+}
+
+#[test]
+fn approve_once_from_the_cli_ends_when_the_client_disconnects() {
+    let (e, ka, _) = setup();
+    e.ok(&["remember", "Dentist: Dr Ruiz", "--labels", "contact"]);
+    let mut c = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    let r = c.call(
+        "request_grant",
+        json!({"labels": ["contact"], "ops": {"read": true}, "ttl": 7200}),
+    );
+    assert_eq!(r["structuredContent"]["status"], "pending");
+    let rid = e
+        .ok(&["requests"])
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_whitespace().next())
+        .expect("id")
+        .to_owned();
+    e.fails(&["approve", &rid, "--once", "--ttl", "60"], 2);
+    let out = e.ok(&["approve", &rid, "--once"]);
+    assert!(
+        out.contains("Approved once") && out.contains("1h 0m"),
+        "{out}"
+    );
+    let r = c.call("search_context", json!({"query": "dentist"}));
+    assert_eq!(r["structuredContent"]["count"], 1, "{r}");
+    c.close();
+    // Disconnected: the grant is gone (revoked by the system).
+    let mut gone = false;
+    for _ in 0..200 {
+        if e.ok(&["grants", "--all"])
+            .lines()
+            .any(|l| l.contains("contact") && l.contains("revoked"))
+        {
+            gone = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(gone, "{}", e.ok(&["grants", "--all"]));
+    let tail = e.ok(&["ledger", "tail", "-n", "3"]);
+    assert!(
+        tail.contains("system") && tail.contains("grant_revoked"),
+        "{tail}"
+    );
+}

@@ -104,7 +104,7 @@ It lists each request with its id, the labels and time asked for, and the reason
 tabelion approve 7c1e --ttl 600
 ```
 
-or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
+narrow it to some of the labels asked for with `--labels contact`, allow it only until Claude disconnects (at most an hour) with `--once`, or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
 
 Grants at a glance, and taking one back:
 
@@ -125,7 +125,7 @@ tabelion list --pending
 
 ## 7. Read the record
 
-Every call above, served or refused, is a signed ledger entry.
+Every call above, served or refused, is a signed ledger entry, and so is each of your own decisions (remember, forget, grant, revoke, approve, deny).
 
 ```sh
 tabelion ledger tail
@@ -154,7 +154,7 @@ tabelion doctor
 
 Reopen Cursor; *Settings → MCP* shows `tabelion` with six tools.
 
-**For now, have only one of the two apps open at a time.** Two apps running at once both write the record, and in v0.1 one can overwrite the other's entries (fix tracked in SPEC-06-REPORT). `tabelion doctor` reports a damaged record.
+Both apps can be open at once: they share one background process (the Tabelion daemon), which keeps a single record. It starts by itself when needed and stops after five idle minutes; `tabelion doctor` shows whether it is running, `tabelion stop` stops it.
 
 ## Troubleshooting
 
@@ -162,5 +162,5 @@ Reopen Cursor; *Settings → MCP* shows `tabelion` with six tools.
 - **An app connected before this quickstart, or lost its entry.** `tabelion agent rekey claude-desktop --install claude-desktop` writes a fresh key into its settings. The old key stops working and the agent's grants stay.
 - **Disconnect an app.** `tabelion uninstall claude-desktop` removes only the Tabelion entry and restores the backup when nothing else changed.
 - **Claude Desktop logs** are in `~/Library/Logs/Claude/` (files starting with `mcp`).
-- **Start over.** `tabelion keychain remove && rm -rf ~/.tabelion`, then `tabelion uninstall claude-desktop` and `tabelion uninstall cursor`. This destroys everything.
+- **Start over.** `tabelion stop && tabelion keychain remove && rm -rf ~/.tabelion`, then `tabelion uninstall claude-desktop` and `tabelion uninstall cursor`. This destroys everything.
 - **Linux/CI.** There is no Keychain: put `TABELION_PASSPHRASE` in the door's environment. It works and prints a warning.

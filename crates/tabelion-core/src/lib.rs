@@ -31,9 +31,13 @@ pub use keys::{
     DbKey, DecryptOnlyKey, DeviceSigningKey, KeyFile, KeyProvider, KeyResolver, KeyRing, MasterKey,
     MemberKeyPair, MemoryBody, RecoveryCode, SealingKey, Setup, SpaceKey,
 };
-pub use model::{Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind};
+pub use model::{
+    GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
+    SESSION_MAX_TTL_SECS,
+};
 pub use projection::{ForgetProposal, Grant, Member, Memory, MemoryStatus, Space, SpaceState};
 pub use store::{
-    KeyCustody, KeyStore, KvOp, PostgresStore, Snapshot, SqliteStore, Store, StoreError,
+    AtomicStore, KeyCustody, KeyStore, KvOp, PostgresStore, Snapshot, SqliteStore, Store,
+    StoreError,
 };
 pub use vault::{NewGrant, NewMemory, Vault};

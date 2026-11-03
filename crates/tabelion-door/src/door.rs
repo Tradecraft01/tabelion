@@ -61,6 +61,9 @@ pub struct GrantRequest {
     pub reason: Option<String>,
     /// When (unix ms).
     pub at: i64,
+    /// Daemon connection the request came from ("allow once" binds to it; ADR-0012).
+    #[serde(default)]
+    pub session: Option<uuid::Uuid>,
 }
 
 /// Owner's decision on a grant request.
@@ -78,6 +81,10 @@ pub enum Decision {
 pub trait Approver: Send + Sync + 'static {
     /// Decide on `req`. Must not block for long; return `Pending` to defer.
     fn decide(&self, req: &GrantRequest) -> Decision;
+
+    /// Called once a deferred request from an identified agent is persisted, so it can be
+    /// decided (the daemon tells connected apps, SPEC-07). Default: nothing.
+    fn pending(&self, _req: &GrantRequest) {}
 }
 
 /// Default approver: every request waits for the owner.
@@ -257,7 +264,7 @@ pub struct Door<S: Store + KeyStore> {
     packs: crate::pack::PackCache,
     builder: Arc<dyn PackBuilder>,
     approver: Arc<dyn Approver>,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     tools: Vec<ToolSpec>,
     redactor: Mutex<(u64, Arc<Redactor>)>,
     pending: Mutex<Vec<GrantRequest>>,
@@ -378,7 +385,7 @@ where
         }
     }
 
-    fn refresh_packs_in_background(self: &Arc<Self>) {
+    pub(crate) fn refresh_packs_in_background(self: &Arc<Self>) {
         let door = Arc::clone(self);
         tokio::spawn(async move { door.precompute_packs().await });
     }
@@ -392,6 +399,18 @@ where
     pub async fn call(
         self: &Arc<Self>,
         who: &Identity,
+        tool: &str,
+        args: Option<JsonObject>,
+    ) -> ToolResponse {
+        self.call_session(who, None, tool, args).await
+    }
+
+    /// [`Door::call`] from a known client connection (the daemon's door connections): grant
+    /// requests remember it, so the owner can "allow once" for that connection (ADR-0012).
+    pub async fn call_session(
+        self: &Arc<Self>,
+        who: &Identity,
+        session: Option<uuid::Uuid>,
         tool: &str,
         args: Option<JsonObject>,
     ) -> ToolResponse {
@@ -409,17 +428,13 @@ where
         }
         let args = args.unwrap_or_default();
         let t = std::time::Instant::now();
-        if let Err(e) = self.catch_up().await {
-            tracing::error!(error = %e, "cannot catch up with the store");
-            return self.refuse(who, tool, "internal_error", Vec::new());
-        }
         let result = match tool {
             "search_context" => self.search_context(who, &args).await,
             "get_context_pack" => self.get_context_pack(who, &args).await,
             "remember" => self.remember(who, &args).await,
             "forget" => self.forget(who, &args).await,
             "log_action" => self.log_action(who, &args).await,
-            "request_grant" => self.request_grant(who, &args).await,
+            "request_grant" => self.request_grant(who, session, &args).await,
             _ => Err(DenyReason::UnknownTool.into()),
         };
         let response = match result {
@@ -436,18 +451,8 @@ where
         response
     }
 
-    /// Apply events another process appended (the owner's CLI while this door runs: grants,
-    /// approvals, forgets). One indexed head query when nothing changed.
-    async fn catch_up(self: &Arc<Self>) -> Result<(), tabelion_core::CoreError> {
-        if !self.vault.read().await.is_behind(&self.space).await? {
-            return Ok(());
-        }
-        let mut v = self.vault.write().await;
-        if v.refresh_space(&self.space).await? {
-            drop(v);
-            self.refresh_packs_in_background();
-        }
-        Ok(())
+    pub(crate) fn record_raw(&self, r: Record) -> Result<u64, DoorError> {
+        self.ledger.record(r)
     }
 
     fn record(&self, r: Record) -> Result<u64, Fail> {
@@ -475,6 +480,18 @@ where
             is_error: false,
             body,
         })
+    }
+
+    /// Record a refusal the door did not produce itself: the proxy answered an in-flight call
+    /// with `daemon_restarted` while no daemon was up (ADR-0012 §5). Unknown tool names are
+    /// recorded as `unknown`.
+    pub fn record_refusal(&self, who: &Identity, tool: &str, reason: &str) {
+        let tool = if self.tools.iter().any(|t| t.name == tool) {
+            tool
+        } else {
+            "unknown"
+        };
+        let _ = self.refuse(who, tool, reason, Vec::new());
     }
 
     /// Refusal: an `AccessDenied` ledger entry and a body with no data.
@@ -793,7 +810,12 @@ where
         })
     }
 
-    async fn request_grant(&self, who: &Identity, args: &JsonObject) -> Handled {
+    async fn request_grant(
+        &self,
+        who: &Identity,
+        session: Option<uuid::Uuid>,
+        args: &JsonObject,
+    ) -> Handled {
         let a: RequestGrantArgs = parse(args)?;
         let labels = labels_arg(&a.labels, 16)?;
         check(
@@ -827,6 +849,7 @@ where
             },
             reason: a.reason,
             at: now,
+            session: session.filter(|_| who.agent_id().is_some()),
         };
         let content_hash = hash_json(&json!({
             "labels": req.labels, "ops": req.ops, "ttl": req.ttl_secs, "limits": req.limits,
@@ -895,7 +918,7 @@ where
                     // Outlives this process so the owner's CLI / tray can decide it.
                     let v = self.vault.read().await;
                     match crate::requests::store_pending(&v, &self.space, &req).await {
-                        Ok(true) => {}
+                        Ok(true) => self.approver.pending(&req),
                         Ok(false) => return Err(DenyReason::RateLimited.into()),
                         Err(e) => {
                             tracing::error!(error = %e, "cannot persist grant request");

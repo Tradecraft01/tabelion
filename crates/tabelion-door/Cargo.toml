@@ -13,7 +13,7 @@ serde_json.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-io"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-std"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-std", "io-util", "net", "signal"] }
 regex = "1"
 libsodium-rs = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }

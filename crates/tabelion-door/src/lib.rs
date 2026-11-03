@@ -7,10 +7,13 @@
 
 pub mod clock;
 pub mod config;
+pub mod daemon;
 pub mod door;
 pub mod error;
+pub mod ipc;
 pub mod ledger;
 pub mod mcp;
+pub mod owner;
 pub mod pack;
 pub mod policy;
 pub mod redact;
@@ -19,11 +22,13 @@ pub mod schema;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{AgentEntry, DoorConfig, Identity};
+pub use daemon::{AppNotifier, DaemonOptions, Stopped};
 pub use door::{
     Approver, Decision, DeferToOwner, Door, DoorOptions, GrantRequest, JsonObject, ToolResponse,
 };
 pub use error::DoorError;
 pub use ledger::{load_chain, DoorLedger, LedgerHead, NS_LEDGER};
 pub use mcp::{serve_stdio, to_mcp_result, DoorServer};
+pub use owner::OwnerGrant;
 pub use policy::DenyReason;
 pub use requests::{DecidedRequest, OwnerDecision, NS_REQUESTS};

@@ -49,6 +49,7 @@ impl Env {
             .env("TABELION_HOME", self.dir())
             .env("TABELION_PASSPHRASE", PASS)
             .env("TABELION_NO_KEYCHAIN", "1")
+            .env("TABELION_IDLE_TIMEOUT", "3")
             .env("PATH", path)
             .env("SHELL", "/bin/zsh")
             .stdin(Stdio::null());
@@ -143,7 +144,14 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn spawn(mut c: Command, agent: Option<(&str, &str)>) -> Self {
+    pub fn spawn(c: Command, agent: Option<(&str, &str)>) -> Self {
+        let mut me = Self::start(c, agent);
+        me.initialize();
+        me
+    }
+
+    /// Launch `tabelion door` without speaking yet (to race several starts).
+    pub fn start(mut c: Command, agent: Option<(&str, &str)>) -> Self {
         c.arg("door");
         if let Some((name, key)) = agent {
             c.args(["--agent", name]).env("TABELION_AGENT_KEY", key);
@@ -155,12 +163,15 @@ impl Client {
             .spawn()
             .expect("spawn door");
         let out = BufReader::new(child.stdout.take().expect("stdout"));
-        let mut me = Self {
+        Self {
             child,
             out,
             next: 1,
-        };
-        let init = me.request(
+        }
+    }
+
+    pub fn initialize(&mut self) {
+        let init = self.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -172,8 +183,31 @@ impl Client {
             init["result"]["serverInfo"]["name"], "tabelion.v1",
             "{init}"
         );
-        me.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        me
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+
+    /// Send a tool call without waiting for the answer (pipelining).
+    pub fn call_no_wait(&mut self, tool: &str, args: Value) {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                         "params": {"name": tool, "arguments": args}}));
+    }
+
+    /// Next message from the door (after pipelined sends).
+    pub fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(
+            self.out.read_line(&mut line).expect("read") > 0,
+            "door closed stdout"
+        );
+        serde_json::from_str(&line).expect("json-rpc line")
+    }
+
+    /// Wait for the door process to exit (after the daemon went away); returns success.
+    pub fn wait_exit(mut self) -> bool {
+        drop(self.child.stdin.take());
+        self.child.wait().expect("wait").success()
     }
 
     fn send(&mut self, msg: Value) {

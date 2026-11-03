@@ -55,6 +55,7 @@ fn errors_are_one_actionable_line() {
         &["grant", "x", "--labels", "x", "--read", "--ttl", "soon"],
         2,
     );
+    e.fails(&["grant", "x", "--labels", "x", "--read", "--ttl", "-5"], 2);
     e.fails(&["show", "zz"], 2);
     e.fails(&["ledger"], 2);
 }
@@ -495,14 +496,18 @@ fn ledger_export_verify_tail() {
     let pkfile = std::fs::read_to_string(e.dir().join("export.jsonl.pubkey")).expect("pubkey file");
     assert_eq!(pkfile.trim(), pk);
     let jsonl = std::fs::read_to_string(&out).expect("jsonl");
-    assert_eq!(jsonl.lines().count(), 3, "genesis + 2 calls");
+    assert_eq!(
+        jsonl.lines().count(),
+        6,
+        "genesis + owner remember (2) + owner grant + 2 agent calls"
+    );
     assert!(!jsonl.contains("green tea"));
 
     let path = out.display().to_string();
-    assert!(e.ok(&["ledger", "verify", &path]).contains("OK: 3 entries"));
+    assert!(e.ok(&["ledger", "verify", &path]).contains("OK: 6 entries"));
     assert!(e
         .ok(&["ledger", "verify"])
-        .contains("OK: 3 entries in the stored ledger"));
+        .contains("OK: 6 entries in the stored ledger"));
     // CBOR export verifies too (key from the device when there is no .pubkey file).
     let cbor = e.dir().join("export.tlc");
     e.cmd()
@@ -513,7 +518,7 @@ fn ledger_export_verify_tail() {
     std::fs::remove_file(e.dir().join("export.tlc.pubkey")).expect("rm");
     assert!(e
         .ok(&["ledger", "verify", &cbor.display().to_string()])
-        .contains("OK: 3 entries"));
+        .contains("OK: 6 entries"));
 
     // Tamper with one byte of the second entry: exit 1, exact entry named.
     let tampered = jsonl.replacen("\"seq\":1,\"ts\":", "\"seq\":1,\"ts\":1", 1);
@@ -523,6 +528,13 @@ fn ledger_export_verify_tail() {
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stdout).contains("INVALID"));
 
+    let owner = e.ok(&["ledger", "tail"]);
+    assert!(
+        owner.contains("owner")
+            && owner.contains("memory_accepted")
+            && owner.contains("grant_issued"),
+        "owner actions are in the record: {owner}"
+    );
     let tail = e.ok(&["ledger", "tail", "-n", "2"]);
     let rows: Vec<&str> = tail.lines().collect();
     assert!(rows[0].starts_with("SEQ"));

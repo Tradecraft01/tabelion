@@ -13,6 +13,7 @@ fn tabelion(dir: &std::path::Path) -> Command {
     // Never touch the developer's real Keychain from tests; use the documented CI fallback.
     c.env("TABELION_PASSPHRASE", PASS)
         .env("TABELION_NO_KEYCHAIN", "1")
+        .env("TABELION_IDLE_TIMEOUT", "3")
         .arg("--dir")
         .arg(dir);
     c
@@ -24,12 +25,6 @@ fn run(dir: &std::path::Path, args: &[&str]) -> String {
         out.status.success(),
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
-    );
-    let unlocks = args[0] != "agent";
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).contains("warning: using TABELION_PASSPHRASE"),
-        unlocks,
-        "the env fallback warns exactly when it is used"
     );
     String::from_utf8(out.stdout).expect("utf8")
 }
@@ -117,7 +112,10 @@ fn claude_desktop_style_session_is_scoped_and_recorded() {
     let jsonl = String::from_utf8(out.stdout).expect("utf8");
     let report = tabelion_ledger::verify_jsonl(&jsonl, &[pk]);
     assert!(report.ok, "{report:?}");
-    assert_eq!(report.entries, 4, "genesis + 3 calls");
+    assert_eq!(
+        report.entries, 9,
+        "genesis + owner: 2 remembers (proposed+accepted each) and 1 grant + 3 agent calls"
+    );
     assert!(
         !jsonl.contains("green tea"),
         "the ledger holds ids and hashes only"

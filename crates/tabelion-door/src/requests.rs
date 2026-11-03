@@ -13,7 +13,10 @@
 //! `GrantIssued` event; a denial changes no domain state.
 
 use serde::{Deserialize, Serialize};
-use tabelion_core::{Encrypted, GrantId, KeyStore, KvOp, NewGrant, SpaceId, Store, Vault};
+use tabelion_core::{
+    AtomicStore, Encrypted, GrantId, GrantScope, KeyStore, KvOp, Label, NewGrant, SpaceId, Store,
+    Vault, SESSION_MAX_TTL_SECS,
+};
 
 use crate::door::GrantRequest;
 use crate::DoorError;
@@ -33,13 +36,19 @@ fn decided_key(id: &uuid::Uuid) -> String {
 }
 
 /// What the owner decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerDecision {
-    /// Issue the grant; `ttl_secs` may shorten (never lengthen) the requested TTL.
+    /// Issue the grant. `ttl_secs` may shorten (never lengthen) the requested TTL; `labels`
+    /// may narrow (never widen) the requested labels.
     Approve {
         /// Shorter TTL than requested, if any.
         ttl_secs: Option<u64>,
+        /// Non-empty subset of the requested labels, if any.
+        labels: Option<Vec<Label>>,
     },
+    /// "Allow once": a session grant bound to the requesting connection (ADR-0012), for
+    /// `min(requested TTL, 3600 s)`. The caller checks that connection is still open.
+    Once,
     /// Refuse.
     Deny,
 }
@@ -56,6 +65,12 @@ pub struct DecidedRequest {
     pub grant_id: Option<GrantId>,
     /// TTL granted (may be shorter than requested).
     pub ttl_secs: Option<u64>,
+    /// Labels granted (may be narrower than requested).
+    #[serde(default)]
+    pub labels: Option<Vec<Label>>,
+    /// Scope of the grant issued (standing unless "allow once").
+    #[serde(default)]
+    pub scope: GrantScope,
     /// When decided (unix ms).
     pub decided_at: i64,
 }
@@ -150,9 +165,10 @@ pub async fn decided<S: Store + KeyStore>(
     Ok(v)
 }
 
-/// Decide a pending request as the owner. Approval issues a `GrantIssued` event for the
-/// requesting agent; the request then moves from pending to decided (one transaction).
-/// Errors with [`DoorError::Config`] for an unknown request or a TTL longer than requested.
+/// Decide a pending request as the owner. Approval appends `GrantIssued` and moves the request
+/// from pending to decided in **one** transaction ([`AtomicStore`], ADR-0011 §7); denial moves
+/// it in one KeyStore batch. Errors with [`DoorError::Config`] for an unknown request, a TTL
+/// longer than requested or labels outside the request.
 pub async fn decide<S>(
     vault: &mut Vault<S>,
     space: &SpaceId,
@@ -161,7 +177,7 @@ pub async fn decide<S>(
     now: i64,
 ) -> Result<DecidedRequest, DoorError>
 where
-    S: Store + KeyStore + Clone,
+    S: AtomicStore + Clone,
 {
     let pkey = pending_key(&request_id);
     let raw = vault
@@ -173,9 +189,50 @@ where
     let agent_id = request
         .agent_id
         .ok_or_else(|| DoorError::Config("request has no agent".into()))?;
-    let (grant_id, ttl_secs) = match decision {
-        OwnerDecision::Deny => (None, None),
-        OwnerDecision::Approve { ttl_secs } => {
+    let dkey = decided_key(&request_id);
+    let move_ops = |value: Vec<u8>| {
+        vec![
+            KvOp::Delete {
+                ns: NS_REQUESTS.into(),
+                key: pkey.clone(),
+            },
+            KvOp::Put {
+                ns: NS_REQUESTS.into(),
+                key: dkey.clone(),
+                value,
+            },
+        ]
+    };
+    match decision {
+        OwnerDecision::Deny => {
+            let out = DecidedRequest {
+                approved: false,
+                request,
+                grant_id: None,
+                ttl_secs: None,
+                labels: None,
+                scope: GrantScope::Standing,
+                decided_at: now,
+            };
+            let value = seal(vault, space, &dkey, &out)?;
+            vault.store().clone().kv_batch(move_ops(value)).await?;
+            tracing::info!(approved = false, "grant request decided");
+            Ok(out)
+        }
+        OwnerDecision::Once if request.session.is_none() => Err(DoorError::Config(
+            "this request did not come over a live connection; allow it for a time instead".into(),
+        )),
+        OwnerDecision::Once | OwnerDecision::Approve { .. } => {
+            let (ttl_secs, labels, scope) = match decision {
+                OwnerDecision::Approve { ttl_secs, labels } => {
+                    (ttl_secs, labels, GrantScope::Standing)
+                }
+                _ => (
+                    Some(request.ttl_secs.min(SESSION_MAX_TTL_SECS)),
+                    None,
+                    GrantScope::Session,
+                ),
+            };
             let ttl = match ttl_secs {
                 Some(t) if t == 0 || t > request.ttl_secs => {
                     return Err(DoorError::Config(format!(
@@ -186,47 +243,49 @@ where
                 Some(t) => t,
                 None => request.ttl_secs,
             };
+            let labels = match labels {
+                Some(mut l) => {
+                    l.sort();
+                    l.dedup();
+                    if l.is_empty() || !l.iter().all(|x| request.labels.contains(x)) {
+                        return Err(DoorError::Config(
+                            "labels must be a non-empty subset of the requested labels".into(),
+                        ));
+                    }
+                    l
+                }
+                None => request.labels.clone(),
+            };
+            let gid = GrantId::new();
+            let out = DecidedRequest {
+                approved: true,
+                grant_id: Some(gid),
+                ttl_secs: Some(ttl),
+                labels: Some(labels.clone()),
+                scope,
+                decided_at: now,
+                request,
+            };
+            let value = seal(vault, space, &dkey, &out)?;
             let owner = vault.owner();
-            let gid = vault
-                .issue_grant(
+            vault
+                .issue_grant_with(
                     space,
+                    gid,
                     NewGrant {
                         agent_id,
-                        labels: request.labels.clone(),
-                        ops: request.ops,
+                        labels,
+                        ops: out.request.ops,
                         ttl_secs: ttl,
-                        limits: request.limits,
+                        limits: out.request.limits,
                         issued_by: owner,
                     },
+                    scope,
+                    move_ops(value),
                 )
                 .await?;
-            (Some(gid), Some(ttl))
+            tracing::info!(approved = true, "grant request decided");
+            Ok(out)
         }
-    };
-    let out = DecidedRequest {
-        approved: grant_id.is_some(),
-        request,
-        grant_id,
-        ttl_secs,
-        decided_at: now,
-    };
-    let dkey = decided_key(&request_id);
-    let value = seal(vault, space, &dkey, &out)?;
-    // `Vault` lends the store immutably; a clone shares the connection (as the ledger writer's).
-    let mut store = vault.store().clone();
-    store
-        .kv_batch(vec![
-            KvOp::Delete {
-                ns: NS_REQUESTS.into(),
-                key: pkey,
-            },
-            KvOp::Put {
-                ns: NS_REQUESTS.into(),
-                key: dkey,
-                value,
-            },
-        ])
-        .await?;
-    tracing::info!(approved = out.approved, "grant request decided");
-    Ok(out)
+    }
 }

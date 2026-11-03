@@ -159,6 +159,8 @@ ops! {
     KeyRotated = 15, "key_rotated";
     /// Door: an agent asked to forget a memory; pending owner review.
     ForgetProposed = 16, "forget_proposed";
+    /// The owner refused an agent's grant request (ADR-0011).
+    GrantDenied = 17, "grant_denied";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.

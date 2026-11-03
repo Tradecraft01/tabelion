@@ -40,6 +40,9 @@ pub struct DoorConfig {
     /// Known agents.
     #[serde(default)]
     pub agents: Vec<AgentEntry>,
+    /// Daemon idle timeout in seconds (ADR-0011; default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_idle_secs: Option<u64>,
 }
 
 /// Who is calling.

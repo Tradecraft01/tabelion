@@ -16,6 +16,7 @@
 - Personal €6/mo, Family €12/mo (shared spaces, roles)
 - External cryptography review
 - Key epochs: object keys wrapped under per-epoch keys that are destroyed when the epoch ends, so `forget` also holds against disk remnants and old backups (see SECURITY.md, known limitations)
+- Owner channel authentication: peer-credential check on the daemon socket (`getpeereid`/`SO_PEERCRED`) and a per-app token issued by the tray app, so an arbitrary process running as the user can no longer act as the owner (SECURITY.md, known limitations)
 - `share_history`: optionally give a new space member the retired key generations so they can read history. Default: new members see no history
 
 ## v0.3 — Teams (when individual traction is proven)
