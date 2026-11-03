@@ -472,3 +472,75 @@ async fn v2_fixture_replays_under_v4_and_takes_session_grants() {
     assert_eq!(st.grants[&session].scope, GrantScope::Session);
     assert_eq!(st.grants[&standing].scope, GrantScope::Standing);
 }
+
+// ---------------------------------------------------------------- v4 fixture (frozen)
+
+#[tokio::test]
+#[ignore = "generator: ran once at the v4 commit to freeze events_v4.json; never to update it"]
+async fn generate_v4_fixture() {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 4, "only a v4 build writes the v4 fixture");
+    let path = fixture_path("events_v4.json");
+    assert!(!path.exists(), "fixture is frozen; refusing to overwrite");
+    let master_key = [0x4d; 32];
+    let setup = Setup::with_master_key(MasterKey::from_bytes(master_key)).expect("setup");
+    let mut v = Vault::init(mem_store(&setup.master_key), &setup)
+        .await
+        .expect("init");
+    let sp = v.personal_space();
+    let owner = v.owner();
+    let a = v
+        .propose_memory(&sp, new_memory("Prefers green tea", &["food"]))
+        .await
+        .expect("p");
+    v.accept_memory(&sp, a).await.expect("a");
+    // An imported memory with the v4 source string `import:<vendor>:<conversation id>`.
+    let mut imported = new_memory("My dentist is Dr Example", &["health"]);
+    imported.provenance = Provenance {
+        source: "import:chatgpt:a1b2c3d4-0000-4000-8000-000000000001".into(),
+        actor: "owner-import".into(),
+        ts: 1_714_557_604_000,
+        derivation: "extract_v1".into(),
+    };
+    imported.confidence = 0.6;
+    let i = v.propose_memory(&sp, imported).await.expect("p");
+    v.accept_memory(&sp, i).await.expect("a");
+    let b = v
+        .propose_memory(&sp, new_memory("Old address", &["home"]))
+        .await
+        .expect("p");
+    v.accept_memory(&sp, b).await.expect("a");
+    v.forget_memory(&sp, b).await.expect("f");
+    let agent = AgentId::new();
+    v.propose_forget(&sp, a, agent).await.expect("forget proposed (v3 kind)");
+    let grant = |ttl| NewGrant {
+        agent_id: agent,
+        labels: vec![l("food")],
+        ops: Ops {
+            read: true,
+            ..Ops::default()
+        },
+        ttl_secs: ttl,
+        limits: Limits::default(),
+        issued_by: owner,
+    };
+    let standing = v.issue_grant(&sp, grant(86_400)).await.expect("standing");
+    v.issue_grant_with(&sp, GrantId::new(), grant(600), GrantScope::Session, vec![])
+        .await
+        .expect("session grant (v4 field)");
+    v.revoke_grant(&sp, standing).await.expect("revoke");
+    let events = v.store().read_from(&sp, 1).await.expect("read");
+    let mut key_records = Vec::new();
+    for ns in KEY_NAMESPACES {
+        for (name, value) in v.store().kv_list(ns, "").await.expect("list") {
+            key_records.push((ns.to_string(), name, value));
+        }
+    }
+    let f = FixtureV2 {
+        note: "SPEC-06b frozen fixture: schema_version=4 events (incl. a session grant and a v4 import source string) + key records. Test key only. Do not regenerate.".into(),
+        master_key,
+        space_id: sp,
+        events,
+        key_records,
+    };
+    std::fs::write(path, serde_json::to_string_pretty(&f).expect("ser") + "\n").expect("write");
+}
