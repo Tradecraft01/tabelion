@@ -1,12 +1,12 @@
 //! End to end over real stdio, the way Claude Desktop and Cursor launch the door: newline-
 //! delimited JSON-RPC to `tabelion door`, then the ledger is exported and verified.
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+mod common;
 
-use serde_json::{json, Value};
+use std::process::Command;
 
-const PASS: &str = "correct horse battery staple";
+use common::{Client as McpClient, PASS};
+use serde_json::json;
 
 fn tabelion(dir: &std::path::Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tabelion"));
@@ -34,79 +34,11 @@ fn run(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("utf8")
 }
 
-struct Client {
-    child: std::process::Child,
-    out: BufReader<std::process::ChildStdout>,
-    next: u64,
-}
+struct Client;
 
 impl Client {
-    fn spawn(dir: &std::path::Path, agent: Option<(&str, &str)>) -> Self {
-        let mut c = tabelion(dir);
-        c.arg("door");
-        if let Some((name, key)) = agent {
-            c.args(["--agent", name]).env("TABELION_AGENT_KEY", key);
-        }
-        let mut child = c
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn door");
-        let out = BufReader::new(child.stdout.take().expect("stdout"));
-        let mut me = Self {
-            child,
-            out,
-            next: 1,
-        };
-        let init = me.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "e2e", "version": "0"}
-            }),
-        );
-        assert_eq!(
-            init["result"]["serverInfo"]["name"], "tabelion.v1",
-            "{init}"
-        );
-        me.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        me
-    }
-
-    fn send(&mut self, msg: Value) {
-        let stdin = self.child.stdin.as_mut().expect("stdin");
-        writeln!(stdin, "{msg}").expect("write");
-        stdin.flush().expect("flush");
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next;
-        self.next += 1;
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.out.read_line(&mut line).expect("read") > 0,
-                "door closed stdout"
-            );
-            let msg: Value = serde_json::from_str(&line).expect("json-rpc line");
-            if msg["id"] == id {
-                return msg;
-            }
-        }
-    }
-
-    fn call(&mut self, tool: &str, args: Value) -> Value {
-        let r = self.request("tools/call", json!({"name": tool, "arguments": args}));
-        r["result"].clone()
-    }
-
-    fn close(mut self) {
-        drop(self.child.stdin.take());
-        let status = self.child.wait().expect("wait");
-        assert!(status.success(), "door exit {status}");
+    fn spawn(dir: &std::path::Path, agent: Option<(&str, &str)>) -> McpClient {
+        McpClient::spawn(tabelion(dir), agent)
     }
 }
 
@@ -115,13 +47,14 @@ fn claude_desktop_style_session_is_scoped_and_recorded() {
     let dir = tempfile::tempdir().expect("tmp");
     let d = dir.path();
     let init = run(d, &["init"]);
-    assert!(init.contains("Recovery code"));
+    assert!(init.contains("RECOVERY CODE"));
     let added = run(d, &["agent", "add", "claude-desktop"]);
     let key = added
         .lines()
-        .find_map(|l| l.strip_prefix("Key (shown once): "))
-        .expect("key line")
-        .to_owned();
+        .skip_while(|l| !l.starts_with("Agent key for"))
+        .nth(1)
+        .map(|l| l.trim().to_owned())
+        .expect("key line");
     assert!(added.contains("\"mcpServers\""));
     assert!(
         !added.contains("TABELION_PASSPHRASE") && !added.contains(PASS),

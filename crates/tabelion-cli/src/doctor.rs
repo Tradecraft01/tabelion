@@ -1,0 +1,251 @@
+//! `tabelion doctor` (SPEC-06 §5) and the PATH check shared with `init`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use tabelion_core::keys::{KeyProvider, MacKeychainProvider};
+use tabelion_door::{load_chain, Identity};
+
+use crate::args::{tilde, Args};
+use crate::clients::{self, Client};
+use crate::ui::{dim, green, red, yellow};
+use crate::unlock::{config, key_file, keychain_enabled, open_vault_with, space};
+
+/// Where the running binary stands relative to `$PATH`.
+pub enum OnPath {
+    /// `tabelion` on PATH is this binary.
+    Yes,
+    /// PATH finds a different `tabelion`.
+    Other(PathBuf),
+    /// Not found on PATH.
+    No,
+}
+
+fn canon(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Check `$PATH` for this binary.
+pub fn on_path() -> (OnPath, PathBuf) {
+    let me = std::env::current_exe()
+        .map(|p| canon(&p))
+        .unwrap_or_default();
+    let name = me
+        .file_name()
+        .map(|n| n.to_owned())
+        .unwrap_or_else(|| "tabelion".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for d in std::env::split_paths(&path) {
+        let cand = d.join(&name);
+        if cand.is_file() {
+            return if canon(&cand) == me {
+                (OnPath::Yes, me)
+            } else {
+                (OnPath::Other(cand), me)
+            };
+        }
+    }
+    (OnPath::No, me)
+}
+
+/// The one-line shell fix to put `dir` on PATH.
+pub fn path_fix(dir: &Path) -> String {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let rc = if shell.ends_with("zsh") {
+        "~/.zshrc"
+    } else if shell.ends_with("bash") {
+        if cfg!(target_os = "macos") {
+            "~/.bash_profile"
+        } else {
+            "~/.bashrc"
+        }
+    } else {
+        "your shell's startup file"
+    };
+    let d = tilde(dir).replacen('~', "$HOME", 1);
+    format!("echo 'export PATH=\"{d}:$PATH\"' >> {rc}   (then open a new terminal)")
+}
+
+/// Warn on stderr when the shell won't find `tabelion` by name.
+pub fn warn_path() {
+    let (state, me) = on_path();
+    let dir = me.parent().map(Path::to_path_buf).unwrap_or_default();
+    match state {
+        OnPath::Yes => {}
+        OnPath::No => eprintln!(
+            "{} your shell can't run `tabelion` by name ({} is not on PATH). Fix: {}",
+            yellow("note:"),
+            tilde(&dir),
+            path_fix(&dir)
+        ),
+        OnPath::Other(p) => eprintln!(
+            "{} `tabelion` on your PATH is {}, not this binary ({}).",
+            yellow("note:"),
+            tilde(&p),
+            tilde(&me)
+        ),
+    }
+}
+
+struct Report {
+    failed: bool,
+}
+
+impl Report {
+    fn ok(&self, what: &str) {
+        println!("{}  {what}", green("ok  "));
+    }
+    fn warn(&self, what: &str) {
+        println!("{}  {what}", yellow("warn"));
+    }
+    fn skip(&self, what: &str) {
+        println!("{}  {what}", dim("skip"));
+    }
+    fn fail(&mut self, what: &str) {
+        self.failed = true;
+        println!("{}  {what}", red("FAIL"));
+    }
+}
+
+/// `tabelion doctor`. Exit 1 if any check fails. Never prints keys or memory text.
+pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&[], 1)?;
+    let mut r = Report { failed: false };
+
+    let (state, me) = on_path();
+    match state {
+        OnPath::Yes => r.ok(&format!("tabelion is on PATH ({})", tilde(&me))),
+        OnPath::Other(p) => r.warn(&format!(
+            "PATH runs {}, but this is {}",
+            tilde(&p),
+            tilde(&me)
+        )),
+        OnPath::No => {
+            let d = me.parent().map(Path::to_path_buf).unwrap_or_default();
+            r.fail(&format!("tabelion is not on PATH. Fix: {}", path_fix(&d)))
+        }
+    }
+
+    let kf = match key_file(dir) {
+        Ok(kf) => {
+            r.ok(&format!("Tabelion home {}", tilde(dir)));
+            kf
+        }
+        Err(e) => {
+            r.fail(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+    };
+
+    if keychain_enabled() {
+        match MacKeychainProvider::new(kf.vault_id()).master_key() {
+            Ok(k) if k.verifier().ok() == Some(kf.verifier) => {
+                r.ok("unlock key is in the macOS Keychain")
+            }
+            Ok(_) => r.fail(
+                "the Keychain item belongs to another Tabelion home; run `tabelion keychain add`",
+            ),
+            Err(_) => r.fail("no unlock key in the macOS Keychain; run `tabelion keychain add`"),
+        }
+    } else if cfg!(target_os = "macos") {
+        r.skip("Keychain (TABELION_NO_KEYCHAIN is set)");
+    } else {
+        r.skip("Keychain (macOS only; the door uses TABELION_PASSPHRASE)");
+    }
+
+    let cfg = match config(dir) {
+        Ok(c) => c,
+        Err(e) => {
+            r.fail(&format!("door.json: {e:#}"));
+            std::process::exit(1);
+        }
+    };
+    match open_vault_with(dir, false).await {
+        Ok(v) => {
+            r.ok("unlocks and opens your data");
+            let pk = tabelion_ledger::Signer::public_key(v.signer());
+            match load_chain(v.store(), &space(&cfg, &v), &[pk]).await {
+                Ok(Some(c)) => r.ok(&format!(
+                    "ledger verified: {} entries, reaches its stored head",
+                    c.len()
+                )),
+                Ok(None) => r.ok("ledger: none yet (created when an agent first connects)"),
+                Err(e) => r.fail(&format!("ledger: {e}")),
+            }
+        }
+        Err(e) => r.fail(&format!("cannot open your data: {e:#}")),
+    }
+
+    let my_dir = canon(dir);
+    for c in Client::ALL {
+        let found = match clients::inspect(c) {
+            Ok(f) => f,
+            Err(e) => {
+                r.fail(&format!("{}: {e:#}", c.name()));
+                continue;
+            }
+        };
+        let Some(f) = found else {
+            r.skip(&format!(
+                "{}: not connected (tabelion agent add <name> --install {})",
+                c.name(),
+                if c == Client::Cursor {
+                    "cursor"
+                } else {
+                    "claude-desktop"
+                }
+            ));
+            continue;
+        };
+        let mut problems = Vec::new();
+        match f.command.as_deref().map(Path::new) {
+            None => problems.push("no command".to_owned()),
+            Some(cmd) if !cmd.is_file() => {
+                problems.push(format!("command {} does not exist", tilde(cmd)))
+            }
+            Some(cmd) if canon(cmd) != me => problems.push(format!(
+                "command is {}, not this binary {}",
+                tilde(cmd),
+                tilde(&me)
+            )),
+            Some(_) => {}
+        }
+        if !f.runs_door {
+            problems.push("args do not start with \"door\"".into());
+        }
+        match f.dir.as_deref() {
+            Some(d) if canon(Path::new(d)) == my_dir => {}
+            Some(d) => problems.push(format!("--dir is {d}, not {}", tilde(dir))),
+            None => problems.push("no --dir".into()),
+        }
+        let agent = f.agent.clone().unwrap_or_default();
+        match cfg.identify(f.agent.as_deref(), f.key.as_deref().map(|k| k.as_str())) {
+            Identity::Known { .. } => {}
+            Identity::Unknown if !cfg.agents.iter().any(|e| e.name == agent) => problems.push(
+                format!("agent {agent:?} is not registered (tabelion agents)"),
+            ),
+            Identity::Unknown => problems.push(format!(
+                "the key does not match agent {agent:?}; run `tabelion agent rekey {agent} --install {}`",
+                if c == Client::Cursor { "cursor" } else { "claude-desktop" }
+            )),
+        }
+        if f.has_passphrase {
+            problems.push("the entry contains TABELION_PASSPHRASE; remove it".into());
+        }
+        if problems.is_empty() {
+            r.ok(&format!(
+                "{}: runs this tabelion as agent {agent} ({})",
+                c.name(),
+                tilde(&f.path)
+            ));
+        } else {
+            r.fail(&format!("{}: {}", c.name(), problems.join("; ")));
+        }
+    }
+
+    if r.failed {
+        std::process::exit(1);
+    }
+    println!("All checks passed.");
+    Ok(())
+}

@@ -40,7 +40,8 @@ pub struct ToolResponse {
 }
 
 /// A pending or decided grant request.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantRequest {
     /// Request id (returned to the agent).
     pub request_id: uuid::Uuid,
@@ -408,6 +409,10 @@ where
         }
         let args = args.unwrap_or_default();
         let t = std::time::Instant::now();
+        if let Err(e) = self.catch_up().await {
+            tracing::error!(error = %e, "cannot catch up with the store");
+            return self.refuse(who, tool, "internal_error", Vec::new());
+        }
         let result = match tool {
             "search_context" => self.search_context(who, &args).await,
             "get_context_pack" => self.get_context_pack(who, &args).await,
@@ -429,6 +434,20 @@ where
             "door call"
         );
         response
+    }
+
+    /// Apply events another process appended (the owner's CLI while this door runs: grants,
+    /// approvals, forgets). One indexed head query when nothing changed.
+    async fn catch_up(self: &Arc<Self>) -> Result<(), tabelion_core::CoreError> {
+        if !self.vault.read().await.is_behind(&self.space).await? {
+            return Ok(());
+        }
+        let mut v = self.vault.write().await;
+        if v.refresh_space(&self.space).await? {
+            drop(v);
+            self.refresh_packs_in_background();
+        }
+        Ok(())
     }
 
     fn record(&self, r: Record) -> Result<u64, Fail> {
@@ -872,6 +891,18 @@ where
                 json!({"status": "denied", "request_id": request_id}),
             ),
             _ => {
+                if req.agent_id.is_some() {
+                    // Outlives this process so the owner's CLI / tray can decide it.
+                    let v = self.vault.read().await;
+                    match crate::requests::store_pending(&v, &self.space, &req).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(DenyReason::RateLimited.into()),
+                        Err(e) => {
+                            tracing::error!(error = %e, "cannot persist grant request");
+                            return Err(Fail::Internal);
+                        }
+                    }
+                }
                 self.pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())

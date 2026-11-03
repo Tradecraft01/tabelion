@@ -1,26 +1,42 @@
 # Quickstart (macOS, v0.1)
 
-A first manual test: set up Tabelion, connect Claude Desktop and Cursor, watch the door decide, read the record.
+Set up Tabelion, connect Claude Desktop, watch the door decide, and read the record. About 15 minutes.
+
+**Reading this file.** It is plain text with light formatting (Markdown). On GitHub it renders nicely. On your Mac, open it in any text editor: `open -a TextEdit docs/QUICKSTART.md`. If it opened in Xcode, that works too; it just looks plainer. Every grey box below is one or more commands: copy them into Terminal and press Return. Lines starting with `#` are comments; Terminal ignores them.
 
 ## 1. Install
 
-You need Rust (`rustup`) and the Xcode command-line tools.
+You need Rust and the Xcode command-line tools. If `cargo --version` says "command not found", install Rust from https://rustup.rs first.
 
 ```sh
 git clone https://github.com/Tradecraft01/tabelion && cd tabelion
-cargo install --path crates/tabelion-cli                               # `tabelion`
-cargo install --path crates/tabelion-ledger --bin tabelion-verify      # independent verifier
+cargo install --path crates/tabelion-cli
+cargo install --path crates/tabelion-ledger --bin tabelion-verify
+```
+
+Now check that your shell finds it:
+
+```sh
+tabelion --help
+```
+
+If that says `command not found: tabelion`, Cargo's folder is not on your PATH yet. Fix it once, then open a new Terminal window:
+
+```sh
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
 ```
 
 ## 2. Set up
 
-`init` reads your passphrase from the first line of stdin. This avoids echoing it:
-
 ```sh
-read -rs PW && printf '%s\n' "$PW" | tabelion init; unset PW
+tabelion init
 ```
 
-It creates `~/.tabelion/`, stores the master key in your login Keychain (service `tabelion`), and prints a **12-word recovery code once**. Write it down. From now on, commands unlock from the Keychain without asking. If macOS asks whether `tabelion` may use the Keychain item (for example after you rebuild the binary), choose **Always Allow**.
+It asks for a passphrase twice (nothing appears while you type; that is normal). Then it:
+
+- creates `~/.tabelion/`;
+- stores the unlock key in your login Keychain, so later commands don't ask for the passphrase. If macOS asks whether `tabelion` may use the Keychain item (for example after you rebuild the binary), choose **Always Allow**;
+- prints your **recovery code: 12 words, shown once**. Write them on paper and keep them offline. They reset a forgotten passphrase. No app and no AI ever needs them.
 
 Add a few things to test with:
 
@@ -28,79 +44,123 @@ Add a few things to test with:
 tabelion remember "Prefers green tea in the morning" --labels food
 tabelion remember "Dentist: dr.ruiz@clinic.es" --labels contact
 tabelion remember "Allergic to penicillin" --labels health
+tabelion list
 ```
 
-## 3. Register the clients
+`tabelion list` shows each memory's id (the first 8 characters are enough everywhere), its labels and the start of its text. `tabelion show 3f2a` shows one in full, with the first characters of its id from the list in place of `3f2a`.
 
-One agent per client. Each command prints a key **once** and a config entry:
+## 3. Connect Claude Desktop
+
+Open Claude Desktop once (so its settings folder exists), quit it, then:
 
 ```sh
-tabelion agent add claude-desktop
-tabelion agent add cursor
+tabelion agent add claude-desktop --install claude-desktop
 ```
 
-Grant each one what it may see (here: read `food` and `contact` for a day; nothing from `health`):
+This registers an **agent** (one per app) and writes the Tabelion entry into Claude Desktop's settings file for you. It keeps a copy of the previous file next to it (`claude_desktop_config.json.bak`) and prints what it changed. The entry holds an **agent key**: a long random string that tells Tabelion "this is Claude Desktop". It is not your recovery code and you never need to see or type it.
+
+Check everything is wired:
 
 ```sh
-tabelion grant claude-desktop --labels food,contact --read --ttl 86400
-tabelion grant cursor --labels food --read --write --ttl 86400
+tabelion doctor
 ```
 
-## 4. Configure Claude Desktop
+Every line should say `ok` (or `skip` for apps you haven't connected). Anything marked `FAIL` comes with the command that fixes it.
 
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json`, merging the printed entry:
+Reopen Claude Desktop. The `tabelion` tools appear in its tools menu.
 
-```json
-{
-  "mcpServers": {
-    "tabelion": {
-      "command": "/Users/you/.cargo/bin/tabelion",
-      "args": ["door", "--agent", "claude-desktop"],
-      "env": { "TABELION_AGENT_KEY": "<key printed for claude-desktop>" }
-    }
-  }
-}
+## 4. Two permission layers
+
+You will meet two separate questions, on purpose:
+
+1. **Claude Desktop asks** "Allow Claude to use `search_context` from tabelion?" That is the app's own safety check: may it *call* the tool at all? Answering yes does not show it anything.
+2. **Tabelion decides** what the call may *see*. By default the answer is nothing. You give access with a **grant**: which labels, which operations (read / write / act) and for how long. Every decision, yes or no, is recorded.
+
+So "Allow" in Claude Desktop opens the door's handle; your grants decide which rooms are behind it.
+
+## 5. Grant, ask, approve
+
+Give Claude Desktop one day of read access to `food`:
+
+```sh
+tabelion grant claude-desktop --labels food --read --ttl 86400
+tabelion agents
 ```
-
-Quit and reopen Claude Desktop; the `tabelion` tools appear in the tools menu. No passphrase belongs in this file.
-
-## 5. Configure Cursor
-
-Same entry in `~/.cursor/mcp.json`, with `"--agent", "cursor"` and the cursor key. Check *Settings → MCP* shows `tabelion` with six tools.
-
-## 6. Try it
 
 In Claude Desktop:
+
 - "Search my Tabelion context for tea." Expect the green-tea memory.
-- "What's my dentist's email?" Expect `[email]`: redaction is on unless the grant includes the label `pii`.
-- "Search my Tabelion context for penicillin with label health." Expect a refusal: `label_not_granted`.
+- "What's my dentist's email?" Expect a refusal: `contact` is not granted. Claude may then *ask* for access: a grant request.
 
-In Cursor:
-- "Remember via Tabelion that I like oolong, label food." Expect `status: proposed`. It waits for your review, so searches don't return it yet.
-- Ask Cursor to forget the green-tea memory. Expect `forget_proposed`: it didn't create that memory, so you decide. A memory Cursor itself created under its current grant is forgotten at once.
+See and decide requests from Terminal (the approval window arrives with the desktop app):
 
-Remove `TABELION_AGENT_KEY` from a config (or change it) and restart the client: every tool except `request_grant` is now refused with `unknown_agent`.
+```sh
+tabelion requests
+```
+
+It lists each request with its id, the labels and time asked for, and the reason the AI gave. Approve one by typing the first characters of its id, optionally for less time than asked (seconds):
+
+```sh
+tabelion approve 7c1e --ttl 600
+```
+
+or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
+
+Grants at a glance, and taking one back:
+
+```sh
+tabelion grants
+tabelion revoke 51d0
+```
+
+## 6. Review what agents propose
+
+When an AI with a write grant remembers something, or asks to forget something it didn't create, it waits for you:
+
+```sh
+tabelion list --pending
+```
+
+`new` marks a memory an agent proposed (accepting proposals arrives with the import/review commands). `forget?` marks a memory an agent asked to forget; approve with `tabelion forget 3f2a`. Forgetting destroys the memory's key; it cannot be undone, so the command asks first.
 
 ## 7. Read the record
 
 Every call above, served or refused, is a signed ledger entry.
 
 ```sh
-tabelion ledger export > ledger.jsonl        # prints "pubkey <hex>" on stderr
-tabelion-verify --pubkey <hex> ledger.jsonl  # "OK: N entries ..." and exit 0
+tabelion ledger tail
 ```
 
-Look at it (ids and hashes only, never your text):
+shows the latest entries: time, agent, operation, how many objects and labels were involved. Never your text.
+
+Export it and check it with the independent verifier:
 
 ```sh
-jq -c '{seq, ts, op, actor_kind, objects: (.object_ids | length)}' ledger.jsonl
+tabelion ledger export --out ~/Desktop/ledger.jsonl
+tabelion ledger verify ~/Desktop/ledger.jsonl
 ```
 
-Edit any byte of `ledger.jsonl` and run `tabelion-verify` again: it reports the exact entry and exits 1.
+The export writes the signing key next to the file (`ledger.jsonl.pubkey`), and `verify` uses it. Change any character of `ledger.jsonl` in a text editor and run `verify` again: it names the exact entry and fails. The stand-alone verifier gives the same answer: `tabelion-verify --pubkey "$(cat ~/Desktop/ledger.jsonl.pubkey)" ~/Desktop/ledger.jsonl`.
+
+## 8. Cursor (optional)
+
+Open Cursor once, quit it, then:
+
+```sh
+tabelion agent add cursor --install cursor
+tabelion grant cursor --labels food --read --write --ttl 86400
+tabelion doctor
+```
+
+Reopen Cursor; *Settings → MCP* shows `tabelion` with six tools.
+
+**For now, have only one of the two apps open at a time.** Two apps running at once both write the record, and in v0.1 one can overwrite the other's entries (fix tracked in SPEC-06-REPORT). `tabelion doctor` reports a damaged record.
 
 ## Troubleshooting
 
-- **The client shows no tools, or "cannot unlock".** Run `tabelion keychain add`; it asks for the passphrase on stdin. Claude Desktop logs are in `~/Library/Logs/Claude/mcp*.log`.
-- **The tools work but everything is refused.** Check the agent name in `args` matches `tabelion agent add`, the key is the one printed for that agent, and the grant hasn't expired (`--ttl` is in seconds).
-- **Start over.** Run `tabelion keychain remove && rm -rf ~/.tabelion`. This destroys everything.
+- **Something doesn't work.** Run `tabelion doctor`; it names the problem and the fix.
+- **An app connected before this quickstart, or lost its entry.** `tabelion agent rekey claude-desktop --install claude-desktop` writes a fresh key into its settings. The old key stops working and the agent's grants stay.
+- **Disconnect an app.** `tabelion uninstall claude-desktop` removes only the Tabelion entry and restores the backup when nothing else changed.
+- **Claude Desktop logs** are in `~/Library/Logs/Claude/` (files starting with `mcp`).
+- **Start over.** `tabelion keychain remove && rm -rf ~/.tabelion`, then `tabelion uninstall claude-desktop` and `tabelion uninstall cursor`. This destroys everything.
 - **Linux/CI.** There is no Keychain: put `TABELION_PASSPHRASE` in the door's environment. It works and prints a warning.

@@ -1252,6 +1252,7 @@ name = "tabelion-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "indexmap",
  "serde_json",
  "tabelion-core",
  "tabelion-door",
@@ -1259,6 +1260,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
