@@ -24,8 +24,8 @@ use crate::keys::{
     MemoryBody, ObjectKey, SealingKey, Setup, SpaceKey,
 };
 use crate::model::{
-    normalize_labels, GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role,
-    SpaceKind, SESSION_MAX_TTL_SECS,
+    normalize_labels, ForgetReason, GrantScope, Label, Licence, Limits, MemoryType, Ops,
+    Provenance, Role, SpaceKind, SESSION_MAX_TTL_SECS,
 };
 use crate::projection::{MemberStatus, Memory, MemoryStatus, SpaceState};
 use crate::store::{AtomicStore, KeyStore, KvOp, Snapshot, Store};
@@ -90,6 +90,21 @@ fn record_ad(space: &SpaceId, ns: &str, key: &str) -> Vec<u8> {
     ad
 }
 
+/// `HMAC-SHA-256(key, normalized text)`, hex (ADR-0013).
+fn reject_fingerprint(key: &[u8; 32], normalized: &str) -> Result<String> {
+    use libsodium_rs::crypto_auth::hmacsha256;
+    crate::keys::sodium_init()?;
+    let k =
+        hmacsha256::Key::from_bytes(key).map_err(|_| CoreError::Crypto(CryptoError::Encrypt))?;
+    let tag = hmacsha256::auth(normalized.as_bytes(), &k)
+        .map_err(|_| CoreError::Crypto(CryptoError::Encrypt))?;
+    Ok(crate::keys::kid_hex_bytes(&tag))
+}
+
+fn rejected_name(space: &SpaceId, kid: &Kid, fingerprint: &str) -> String {
+    format!("{space}/{}/{fingerprint}", crate::keys::kid_hex(kid))
+}
+
 /// Device identity record (sealed seeds; public keys in the clear).
 #[derive(Serialize, Deserialize)]
 struct IdentityRecord {
@@ -146,6 +161,8 @@ struct SpaceCrypto {
     object_wrap: KeyRing,
     /// Current generation: key and number.
     current: Option<(SpaceKey, u32)>,
+    /// Rejected-text HMAC keys of every generation held (ADR-0013).
+    reject: BTreeMap<Kid, Zeroizing<[u8; 32]>>,
 }
 
 impl SpaceCrypto {
@@ -156,12 +173,14 @@ impl SpaceCrypto {
             payload,
             object_wrap: KeyRing::new(),
             current: None,
+            reject: BTreeMap::new(),
         }
     }
 
     fn add(&mut self, key: &SpaceKey) -> Result<()> {
         self.payload.insert(key.payload_key()?);
         self.object_wrap.insert(key.object_wrap_key()?);
+        self.reject.insert(key.kid(), key.reject_hash_key()?);
         Ok(())
     }
 
@@ -503,11 +522,7 @@ impl<S: Store + KeyStore> Vault<S> {
 
         // Repair: shred object keys of forgotten memories (forget interrupted after its event).
         let mut shredded = false;
-        for m in state
-            .memories
-            .values()
-            .filter(|m| m.status == MemoryStatus::Forgotten)
-        {
+        for m in state.memories.values().filter(|m| m.status.is_gone()) {
             if wraps.contains_key(&m.id) {
                 shredded |= self
                     .store
@@ -575,9 +590,14 @@ impl<S: Store + KeyStore> Vault<S> {
 
     fn decode_snapshot(space: &SpaceId, snap: &Snapshot, ring: &KeyRing) -> Result<SpaceState> {
         let pt = snap.state.open(ring, &snapshot_ad(space, snap.seq))?;
-        let st: SpaceState = serde_json::from_slice(&pt).map_err(|_| CoreError::SnapshotCodec)?;
+        let mut st: SpaceState =
+            serde_json::from_slice(&pt).map_err(|_| CoreError::SnapshotCodec)?;
         if st.space_id != *space || st.head != snap.seq {
             return Err(CoreError::SnapshotCodec);
+        }
+        // Snapshots written before v5 hold the v4 `import:<vendor>:<ref>` source string.
+        for m in st.memories.values_mut() {
+            m.provenance.split_legacy_import();
         }
         Ok(st)
     }
@@ -862,10 +882,20 @@ impl<S: Store + KeyStore> Vault<S> {
     /// Forget a memory: tombstone event, then crypto-shred — destroy its object key,
     /// re-snapshot the space if a snapshot captured the content, and purge the store.
     pub async fn forget_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
+        self.forget_memory_with(space, memory_id, None).await
+    }
+
+    /// [`Vault::forget_memory`] recording why (schema v5), e.g. [`ForgetReason::Relabel`].
+    pub async fn forget_memory_with(
+        &mut self,
+        space: &SpaceId,
+        memory_id: MemoryId,
+        reason: Option<ForgetReason>,
+    ) -> Result<u64> {
         let seq = self
             .commit(
                 space,
-                EventPayload::MemoryForgotten(MemoryForgotten { memory_id }),
+                EventPayload::MemoryForgotten(MemoryForgotten { memory_id, reason }),
             )
             .await?;
         self.store
@@ -987,6 +1017,42 @@ impl<S: Store + KeyStore> Vault<S> {
         Ok(())
     }
 
+    /// True if `text` matches a rejected memory of `space` (normalized, under any key
+    /// generation this device holds).
+    pub async fn is_rejected(&self, space: &SpaceId, text: &str) -> Result<bool> {
+        let crypto = self.crypto.get(space).ok_or(CoreError::UnknownSpace)?;
+        let norm = crate::import::normalize(text);
+        for (kid, key) in &crypto.reject {
+            let name = rejected_name(space, kid, &reject_fingerprint(key, &norm)?);
+            if self.store.kv_get(NS_REJECTED, &name).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Forget every rejection fingerprint of `space` (re-imports may propose those texts
+    /// again). Returns how many were removed.
+    pub async fn clear_rejected(&mut self, space: &SpaceId) -> Result<usize> {
+        self.writable()?;
+        let names: Vec<String> = self
+            .store
+            .kv_list(NS_REJECTED, &space_prefix(space))
+            .await?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let ops = names
+            .iter()
+            .map(|k| KvOp::Delete {
+                ns: NS_REJECTED.into(),
+                key: k.clone(),
+            })
+            .collect();
+        self.store.kv_batch(ops).await?;
+        Ok(names.len())
+    }
+
     /// Seal an auxiliary record (door/CLI bookkeeping kept in the [`KeyStore`], e.g. pending
     /// grant requests) under `space`'s current payload key, bound to `(space, ns, key)`.
     /// KeyStore values stay ciphertext (ADR-0006).
@@ -1052,6 +1118,53 @@ impl<S: Store + KeyStore> Vault<S> {
 }
 
 impl<S: AtomicStore> Vault<S> {
+    /// Reject a proposed memory (schema v5, ADR-0013): a `MemoryRejected` event, the deletion
+    /// of its object key (crypto-shred) and a fingerprint of its normalized text —
+    /// `HMAC-SHA-256(reject-hash key, normalize(text))` — commit in one transaction, so a later
+    /// import can skip it ([`Vault::is_rejected`]) without the text being kept.
+    pub async fn reject_memory(&mut self, space: &SpaceId, memory_id: MemoryId) -> Result<u64> {
+        self.writable()?;
+        let m = self
+            .spaces
+            .get(space)
+            .ok_or(CoreError::UnknownSpace)?
+            .memories
+            .get(&memory_id)
+            .filter(|m| m.status == MemoryStatus::Proposed)
+            .ok_or(CoreError::Projection(
+                crate::error::ProjectionError::InvalidTransition("memory"),
+            ))?;
+        let text = crate::import::normalize(m.content.as_deref().unwrap_or_default());
+        let crypto = self.crypto.get(space).ok_or(CoreError::NoSpaceKey)?;
+        let kid = crypto.current_key()?.kid();
+        let key = crypto.reject.get(&kid).ok_or(CoreError::NoSpaceKey)?;
+        let fp = reject_fingerprint(key, &text)?;
+        let kv = vec![
+            KvOp::Delete {
+                ns: NS_OBJECT_KEYS.into(),
+                key: object_key_name(space, &memory_id),
+            },
+            KvOp::Put {
+                ns: NS_REJECTED.into(),
+                key: rejected_name(space, &kid, &fp),
+                value: Vec::new(),
+            },
+        ];
+        let seq = self
+            .commit_with_kv(
+                space,
+                EventPayload::MemoryRejected(MemoryRejected { memory_id }),
+                kv,
+            )
+            .await?;
+        if self.store.load_snapshot(space).await?.is_some() {
+            self.snapshot_space(space).await?;
+        }
+        self.store.purge().await?;
+        tracing::info!(space = %space, memory = %memory_id, "memory rejected and shredded");
+        Ok(seq)
+    }
+
     /// [`Vault::issue_grant`], with `kv` KeyStore operations committed in the **same**
     /// transaction as the `GrantIssued` event (ADR-0011: approving a request issues the grant
     /// and moves the request record together, or does neither).
@@ -1079,6 +1192,20 @@ impl<S: AtomicStore> Vault<S> {
             issued_by: g.issued_by,
             scope,
         });
+        let seq = self.commit_with_kv(space, payload, kv).await?;
+        tracing::debug!(space = %space, seq, "grant issued with records");
+        Ok(id)
+    }
+
+    /// Validate, seal, and append one event together with `kv` in one transaction; apply it
+    /// in memory only once committed.
+    async fn commit_with_kv(
+        &mut self,
+        space: &SpaceId,
+        payload: EventPayload,
+        kv: Vec<KvOp>,
+    ) -> Result<u64> {
+        self.writable()?;
         let state = self.spaces.get_mut(space).ok_or(CoreError::UnknownSpace)?;
         let key = self
             .crypto
@@ -1089,14 +1216,12 @@ impl<S: AtomicStore> Vault<S> {
         let seq = state.head + 1;
         let ts = now_millis();
         let event = Event::seal(space, seq, ts, &payload, key)?;
-        // Nothing is applied in memory unless the transaction committed.
         self.store
             .append_with_kv(space, std::slice::from_ref(&event), kv)
             .await?;
         let ops = state.apply_with_body(seq, ts, event.schema_version, &payload, None)?;
         self.store.apply_index(space, seq, &ops).await?;
-        tracing::debug!(space = %space, seq, "grant issued with records");
-        Ok(id)
+        Ok(seq)
     }
 }
 
@@ -1118,6 +1243,8 @@ mod shred_tests {
                 actor: "o".into(),
                 ts: 1,
                 derivation: "verbatim".into(),
+                origin_ref: None,
+                supersedes: None,
             },
             confidence: 1.0,
         }
@@ -1275,7 +1402,10 @@ mod shred_tests {
         // Simulate a crash after the tombstone event but before the key is destroyed.
         v.commit(
             &sp,
-            EventPayload::MemoryForgotten(MemoryForgotten { memory_id: id }),
+            EventPayload::MemoryForgotten(MemoryForgotten {
+                memory_id: id,
+                reason: None,
+            }),
         )
         .await
         .expect("tombstone");
@@ -1438,5 +1568,93 @@ mod atomic_tests {
             .expect("retry");
         assert_eq!(v.state(&sp).expect("s").head, head + 1);
         assert!(v.state(&sp).expect("s").grants.contains_key(&id));
+    }
+}
+
+#[cfg(test)]
+mod reject_tests {
+    //! ADR-0013: rejection = event + shred + keyed fingerprint, in one transaction.
+    use super::*;
+    use crate::store::SqliteStore;
+
+    fn memory(text: &str) -> NewMemory {
+        NewMemory {
+            memory_type: MemoryType::Fact,
+            content: text.into(),
+            labels: vec![Label::new("food").expect("l")],
+            provenance: Provenance::new("import:chatgpt", "owner-import", 1, "extract_v1"),
+            confidence: 0.6,
+        }
+    }
+
+    async fn vault() -> Vault<SqliteStore> {
+        let setup = Setup::with_master_key(MasterKey::from_bytes([9; 32])).expect("setup");
+        let store =
+            SqliteStore::open_in_memory(&setup.master_key.db_key().expect("db")).expect("store");
+        Vault::init(store, &setup).await.expect("init")
+    }
+
+    #[tokio::test]
+    async fn reject_stores_only_a_keyed_fingerprint_and_survives_rotation() {
+        let mut v = vault().await;
+        let sp = v.personal_space();
+        let id = v
+            .propose_memory(&sp, memory("I prefer GREEN tea!"))
+            .await
+            .expect("p");
+        v.reject_memory(&sp, id).await.expect("reject");
+        let m = &v.state(&sp).expect("s").memories[&id];
+        assert_eq!(
+            (m.status, m.content.clone()),
+            (MemoryStatus::Rejected, None)
+        );
+        assert!(
+            v.store
+                .kv_get(NS_OBJECT_KEYS, &object_key_name(&sp, &id))
+                .await
+                .expect("g")
+                .is_none(),
+            "object key shredded in the same transaction"
+        );
+        // The record name is exactly HMAC(reject key of the current generation, normalized).
+        let crypto = v.crypto.get(&sp).expect("c");
+        let kid = crypto.current_key().expect("k").kid();
+        let want = rejected_name(
+            &sp,
+            &kid,
+            &reject_fingerprint(&crypto.reject[&kid], "i prefer green tea").expect("fp"),
+        );
+        let names: Vec<String> = v
+            .store
+            .kv_list(NS_REJECTED, "")
+            .await
+            .expect("l")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(names, vec![want]);
+        assert!(v.is_rejected(&sp, "i prefer green tea.").await.expect("r"));
+        assert!(!v.is_rejected(&sp, "I prefer black tea").await.expect("r"));
+        // After a key rotation the old generation's fingerprint still matches.
+        v.rotate_space_key(&sp).await.expect("rotate");
+        assert!(v.is_rejected(&sp, "I prefer green tea").await.expect("r"));
+        // Only proposals can be rejected.
+        let ok = v
+            .propose_memory(&sp, memory("Accepted one"))
+            .await
+            .expect("p");
+        v.accept_memory(&sp, ok).await.expect("a");
+        assert!(v.reject_memory(&sp, ok).await.is_err());
+        assert_eq!(v.clear_rejected(&sp).await.expect("clear"), 1);
+        assert!(!v.is_rejected(&sp, "I prefer green tea").await.expect("r"));
+        // Reopened: still consistent (the event replays).
+        let store = v.into_store();
+        let v = Vault::open(store, &MasterKey::from_bytes([9; 32]))
+            .await
+            .expect("reopen");
+        assert_eq!(
+            v.state(&sp).expect("s").memories[&id].status,
+            MemoryStatus::Rejected
+        );
     }
 }

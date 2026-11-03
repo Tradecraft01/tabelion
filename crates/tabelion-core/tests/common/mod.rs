@@ -40,6 +40,8 @@ pub fn new_memory(content: &str, labels: &[&str]) -> NewMemory {
             actor: "owner".into(),
             ts: 1,
             derivation: "verbatim".into(),
+            origin_ref: None,
+            supersedes: None,
         },
         confidence: 0.9,
     }

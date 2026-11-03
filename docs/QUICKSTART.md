@@ -123,6 +123,26 @@ tabelion list --pending
 
 `new` marks a memory an agent proposed (accepting proposals arrives with the import/review commands). `forget?` marks a memory an agent asked to forget; approve with `tabelion forget 3f2a`. Forgetting destroys the memory's key; it cannot be undone, so the command asks first.
 
+## 6b. Bring in what ChatGPT or Claude learned
+
+Download your data export (ChatGPT: *Settings → Data controls → Export data*; Claude: *Settings → Privacy → Export data*). You get a `.zip` by email. Then:
+
+```sh
+tabelion import ~/Downloads/your-export.zip
+tabelion review
+```
+
+Tabelion reads the export on your Mac, picks out sentences where you said something about yourself ("I prefer…", "my dentist is…", "I work at…") and proposes them with suggested labels. Nothing reaches any agent until you accept it:
+
+```sh
+tabelion review accept 3f2a                 # as proposed
+tabelion review accept 8b10 --labels food   # with other labels
+tabelion review reject 51d0                 # its text is destroyed
+tabelion review accept-all --label work --yes
+```
+
+`dup?` in the list marks a proposal close to something you already accepted.
+
 ## 7. Read the record
 
 Every call above, served or refused, is a signed ledger entry, and so is each of your own decisions (remember, forget, grant, revoke, approve, deny).

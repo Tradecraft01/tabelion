@@ -1,0 +1,34 @@
+name: fuzz
+# SPEC-05 review: run each cargo-fuzz target for 60 s on nightly. Targets live in fuzz/
+# (outside the workspace); the stable in-repo fuzzer runs with `cargo test` in ci.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [chatgpt, claude]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed corpus from the synthetic fixtures
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cp crates/tabelion-core/tests/fixtures/import/*_conversations.json fuzz/corpus/${{ matrix.target }}/
+      - name: Fuzz ${{ matrix.target }} for 60 s
+        working-directory: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} -- -max_total_time=60
+      - name: Keep crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/

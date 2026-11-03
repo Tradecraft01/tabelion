@@ -6,6 +6,7 @@ members = [
   "crates/tabelion-door",
   "crates/tabelion-cli",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

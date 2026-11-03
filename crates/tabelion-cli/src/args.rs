@@ -20,6 +20,8 @@ const VALUE_FLAGS: &[&str] = &[
     "format",
     "n",
     "idle-timeout",
+    "label",
+    "from",
 ];
 /// Flags that don't.
 const BOOL_FLAGS: &[&str] = &[
@@ -254,7 +256,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_misplaced_and_malformed_flags() {
-        assert!(p(&["list", "--label", "x"]).is_err(), "typo is an error");
+        assert!(p(&["list", "--lables", "x"]).is_err(), "typo is an error");
         assert!(p(&["grant", "x", "--ttl"]).is_err(), "missing value");
         assert!(p(&["list", "--pending=yes"]).is_err());
         let a = p(&["list", "--read"]).expect("parse");

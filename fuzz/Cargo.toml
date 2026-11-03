@@ -1,0 +1,32 @@
+# cargo-fuzz targets for the SPEC-05 parsers (needs nightly + cargo-fuzz):
+#   cargo +nightly fuzz run chatgpt -- -runs=1000000
+#   cargo +nightly fuzz run claude  -- -runs=1000000
+# Kept out of the workspace. The stable in-repo fuzzer is crates/tabelion-core/tests/import_fuzz.rs.
+[package]
+name = "tabelion-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Its own workspace root (the parent workspace excludes fuzz/).
+[workspace]
+members = ["."]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tabelion-core = { path = "../crates/tabelion-core" }
+
+[[bin]]
+name = "chatgpt"
+path = "fuzz_targets/chatgpt.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "claude"
+path = "fuzz_targets/claude.rs"
+test = false
+doc = false

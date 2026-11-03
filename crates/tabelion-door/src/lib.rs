@@ -29,6 +29,6 @@ pub use door::{
 pub use error::DoorError;
 pub use ledger::{load_chain, DoorLedger, LedgerHead, NS_LEDGER};
 pub use mcp::{serve_stdio, to_mcp_result, DoorServer};
-pub use owner::OwnerGrant;
+pub use owner::{ImportItem, ImportOutcome, OwnerGrant};
 pub use policy::DenyReason;
 pub use requests::{DecidedRequest, OwnerDecision, NS_REQUESTS};

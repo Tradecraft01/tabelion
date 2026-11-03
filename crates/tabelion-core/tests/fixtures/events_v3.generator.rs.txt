@@ -1,0 +1,34 @@
+//! Retroactive v3 fixture generator, run at commit 9ac88de (schema v3).
+mod common;
+use common::*;
+use serde::Serialize;
+use tabelion_core::keys::layout::*;
+use tabelion_core::*;
+
+#[derive(Serialize)]
+struct FixtureV2 { note: String, master_key: [u8; 32], space_id: SpaceId, events: Vec<Event>, key_records: Vec<(String, String, Vec<u8>)> }
+
+#[tokio::test]
+async fn generate_v3_fixture() {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    let master_key = [0x3c; 32];
+    let setup = Setup::with_master_key(MasterKey::from_bytes(master_key)).expect("setup");
+    let mut v = Vault::init(mem_store(&setup.master_key), &setup).await.expect("init");
+    let sp = v.personal_space();
+    let a = v.propose_memory(&sp, new_memory("Prefers green tea", &["food"])).await.expect("p");
+    v.accept_memory(&sp, a).await.expect("a");
+    let b = v.propose_memory(&sp, new_memory("Old address", &["home"])).await.expect("p");
+    v.accept_memory(&sp, b).await.expect("a");
+    v.forget_memory(&sp, b).await.expect("f");
+    v.propose_memory(&sp, new_memory("Pending review", &["work"])).await.expect("p");
+    let agent = AgentId::new();
+    v.propose_forget(&sp, a, agent).await.expect("forget proposed (v3)");
+    v.issue_grant(&sp, NewGrant { agent_id: agent, labels: vec![l("food")], ops: Ops { read: true, ..Ops::default() }, ttl_secs: 86_400, limits: Limits::default(), issued_by: v.owner() }).await.expect("grant");
+    let events = v.store().read_from(&sp, 1).await.expect("read");
+    let mut key_records = Vec::new();
+    for ns in [NS_DEVICE, NS_SPACE_KEYS, NS_SPACE_WRAPS, NS_OBJECT_KEYS] {
+        for (name, value) in v.store().kv_list(ns, "").await.expect("list") { key_records.push((ns.to_string(), name, value)); }
+    }
+    let f = FixtureV2 { note: "Frozen v3 fixture: schema_version=3 events (incl. ForgetProposed) + key records, generated retroactively from commit 9ac88de (the last v3 build) during SPEC-05 review. Test key only. Do not regenerate.".into(), master_key, space_id: sp, events, key_records };
+    std::fs::write("events_v3.json", serde_json::to_string_pretty(&f).expect("ser") + "\n").expect("write");
+}

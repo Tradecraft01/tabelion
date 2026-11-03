@@ -76,6 +76,15 @@ pub enum MemoryStatus {
     Accepted,
     /// Forgotten (tombstoned; content and labels dropped from the projection).
     Forgotten,
+    /// Rejected at review (v5): tombstoned like a forget; it was never accepted.
+    Rejected,
+}
+
+impl MemoryStatus {
+    /// Forgotten or rejected: tombstoned, no content, can't change any more.
+    pub fn is_gone(self) -> bool {
+        matches!(self, MemoryStatus::Forgotten | MemoryStatus::Rejected)
+    }
 }
 
 /// A memory.
@@ -108,6 +117,9 @@ pub struct Memory {
     /// Pending agent request to forget this memory (owner review), if any.
     #[serde(default)]
     pub forget_proposed: Option<ForgetProposal>,
+    /// Why it was forgotten, when not a plain forget (v5).
+    #[serde(default)]
+    pub forget_reason: Option<crate::model::ForgetReason>,
 }
 
 /// A pending agent request to forget a memory.
@@ -339,10 +351,7 @@ impl SpaceState {
                     .memories
                     .get(&p.memory_id)
                     .ok_or(E::Unknown("memory"))?;
-                require(
-                    m.status != MemoryStatus::Forgotten,
-                    E::InvalidTransition("memory"),
-                )
+                require(!m.status.is_gone(), E::InvalidTransition("memory"))
             }
             P::GrantIssued(p) => {
                 require(
@@ -375,13 +384,23 @@ impl SpaceState {
                 )
             }
             P::PolicySet(p) => require(is_valid_name(&p.name), E::Invalid("policy name")),
+            P::MemoryRejected(p) => {
+                let m = self
+                    .memories
+                    .get(&p.memory_id)
+                    .ok_or(E::Unknown("memory"))?;
+                require(
+                    m.status == MemoryStatus::Proposed,
+                    E::InvalidTransition("memory"),
+                )
+            }
             P::ForgetProposed(p) => {
                 let m = self
                     .memories
                     .get(&p.memory_id)
                     .ok_or(E::Unknown("memory"))?;
                 require(
-                    m.status != MemoryStatus::Forgotten && m.forget_proposed.is_none(),
+                    !m.status.is_gone() && m.forget_proposed.is_none(),
                     E::InvalidTransition("memory"),
                 )
             }
@@ -474,6 +493,7 @@ impl SpaceState {
                         accepted_at: None,
                         forgotten_at: None,
                         forget_proposed: None,
+                        forget_reason: None,
                     },
                 );
             }
@@ -496,6 +516,15 @@ impl SpaceState {
                         ops.push(IndexOp::Remove { memory_id: m.id });
                     }
                     m.status = MemoryStatus::Forgotten;
+                    m.forgotten_at = Some(ts);
+                    m.forget_reason = p.reason;
+                    m.content = None;
+                    m.labels.clear();
+                }
+            }
+            EventPayload::MemoryRejected(p) => {
+                if let Some(m) = self.memories.get_mut(&p.memory_id) {
+                    m.status = MemoryStatus::Rejected;
                     m.forgotten_at = Some(ts);
                     m.content = None;
                     m.labels.clear();
@@ -644,6 +673,8 @@ mod tests {
                 actor: "me".into(),
                 ts: 1,
                 derivation: "verbatim".into(),
+                origin_ref: None,
+                supersedes: None,
             },
             confidence: 0.5,
         })
@@ -744,7 +775,10 @@ mod tests {
         .is_err());
         let ops = step(
             &mut st,
-            EventPayload::MemoryForgotten(MemoryForgotten { memory_id: id }),
+            EventPayload::MemoryForgotten(MemoryForgotten {
+                memory_id: id,
+                reason: None,
+            }),
         )
         .expect("forget");
         assert_eq!(ops, vec![IndexOp::Remove { memory_id: id }]);
@@ -754,7 +788,10 @@ mod tests {
         assert!(st.index_ops().is_empty());
         assert!(step(
             &mut st,
-            EventPayload::MemoryForgotten(MemoryForgotten { memory_id: id })
+            EventPayload::MemoryForgotten(MemoryForgotten {
+                memory_id: id,
+                reason: None
+            })
         )
         .is_err());
     }
@@ -766,7 +803,10 @@ mod tests {
         step(&mut st, propose(id)).expect("propose");
         assert!(step(
             &mut st,
-            EventPayload::MemoryForgotten(MemoryForgotten { memory_id: id })
+            EventPayload::MemoryForgotten(MemoryForgotten {
+                memory_id: id,
+                reason: None
+            })
         )
         .expect("f")
         .is_empty());

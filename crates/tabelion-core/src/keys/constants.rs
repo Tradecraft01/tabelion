@@ -24,6 +24,11 @@ pub const INFO_RECOVERY: &str = "tabelion/v1/recovery";
 /// master_key → passphrase/recovery verifier.
 pub const INFO_VERIFY: &str = "tabelion/v1/verify";
 
+/// space_key → HMAC key for rejected-text fingerprints (schema v5, ADR-0013). Added beside the
+/// frozen v1 set (not in [`ALL_INFO`], whose fixture is frozen); pinned by its own known-answer
+/// test in `tests/key_derivation_fixture.rs`.
+pub const INFO_REJECT_HASH: &str = "tabelion/v1/reject-hash";
+
 /// All HKDF info strings, by name (used by the fixture test).
 pub const ALL_INFO: [(&str, &str); 7] = [
     ("db", INFO_DB),

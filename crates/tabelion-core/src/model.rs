@@ -128,9 +128,54 @@ pub struct Provenance {
     pub ts: i64,
     /// How it was derived (e.g. `verbatim`, `summary`).
     pub derivation: String,
+    /// Where in the source it came from, e.g. the conversation id of an import (schema v5,
+    /// ADR-0013; before v5 it was appended to `source` as `import:<vendor>:<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_ref: Option<String>,
+    /// The memory this one replaces (accept with other labels; schema v5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<crate::ids::MemoryId>,
 }
 
 impl Provenance {
+    /// Provenance with no `origin_ref` / `supersedes`.
+    pub fn new(
+        source: impl Into<String>,
+        actor: impl Into<String>,
+        ts: i64,
+        derivation: impl Into<String>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            actor: actor.into(),
+            ts,
+            derivation: derivation.into(),
+            origin_ref: None,
+            supersedes: None,
+        }
+    }
+
+    /// v4 → v5: `import:<vendor>:<ref>` becomes `source: import:<vendor>`, `origin_ref: <ref>`.
+    /// Idempotent; anything else is unchanged. Returns whether it changed.
+    pub fn split_legacy_import(&mut self) -> bool {
+        if self.origin_ref.is_some() {
+            return false;
+        }
+        let Some(rest) = self.source.strip_prefix("import:") else {
+            return false;
+        };
+        let Some((vendor, origin)) = rest.split_once(':') else {
+            return false;
+        };
+        if vendor.is_empty() || origin.is_empty() {
+            return false;
+        }
+        let (vendor, origin) = (vendor.to_owned(), origin.to_owned());
+        self.source = format!("import:{vendor}");
+        self.origin_ref = Some(origin);
+        true
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ProjectionError> {
         if self.source.is_empty() || self.actor.is_empty() || self.derivation.is_empty() {
             return Err(ProjectionError::Invalid("provenance"));
@@ -148,6 +193,14 @@ pub struct Ops {
     pub write: bool,
     /// Declare actions.
     pub act: bool,
+}
+
+/// Why a memory was forgotten, when it is not a plain forget (schema v5, ADR-0013).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgetReason {
+    /// Replaced by an accepted copy with other labels (its `provenance.supersedes` names it).
+    Relabel,
 }
 
 /// How long a grant lasts beyond its TTL (event schema v4, ADR-0012).
@@ -232,6 +285,8 @@ mod tests {
             actor: "a".into(),
             ts: 0,
             derivation: "verbatim".into(),
+            origin_ref: None,
+            supersedes: None,
         };
         assert!(p.validate().is_ok());
         assert!(Provenance {

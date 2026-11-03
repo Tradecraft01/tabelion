@@ -4,7 +4,7 @@
 use libsodium_rs::crypto_box;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::constants::{INFO_OBJECT_WRAP, INFO_PAYLOAD};
+use super::constants::{INFO_OBJECT_WRAP, INFO_PAYLOAD, INFO_REJECT_HASH};
 use super::{kid_of, random32, sodium_init, Kid, SealingKey, KEY_LEN};
 use crate::error::CryptoError;
 use crate::ids::SpaceId;
@@ -40,6 +40,12 @@ impl SpaceKey {
     /// Object-key wrapping key: `HKDF(space_key, "tabelion/v1/object-wrap")`, kid = space kid.
     pub fn object_wrap_key(&self) -> Result<SealingKey, CryptoError> {
         SealingKey::derived(&self.key, INFO_OBJECT_WRAP, self.kid)
+    }
+
+    /// HMAC-SHA-256 key for rejected-text fingerprints: `HKDF(space_key,
+    /// "tabelion/v1/reject-hash")` (ADR-0013).
+    pub fn reject_hash_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+        super::hkdf32(&self.key, INFO_REJECT_HASH)
     }
 }
 

@@ -148,6 +148,26 @@ pub enum OpCall {
         /// Decision.
         decision: DecisionMsg,
     },
+    /// Propose imported candidates (SPEC-05), at most 1000 per call.
+    Import {
+        /// Candidates.
+        items: Vec<crate::owner::ImportItem>,
+    },
+    /// Accept a proposed memory, optionally with other labels.
+    Accept {
+        /// Memory.
+        memory_id: MemoryId,
+        /// Labels to accept it with.
+        #[serde(default)]
+        labels: Option<Vec<Label>>,
+    },
+    /// Reject a proposed memory (`MemoryRejected`; its text is fingerprinted for imports).
+    Reject {
+        /// Memory.
+        memory_id: MemoryId,
+    },
+    /// Forget every rejected-text fingerprint.
+    ClearRejected,
     /// Requests waiting for the owner.
     Pending,
     /// Make every ledger entry enqueued so far durable.

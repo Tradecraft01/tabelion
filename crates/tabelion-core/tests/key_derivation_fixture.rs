@@ -170,3 +170,29 @@ fn generate_key_derivation_fixture() {
     let json = serde_json::to_string_pretty(&compute()).expect("ser") + "\n";
     std::fs::write(path(), json).expect("write");
 }
+
+/// ADR-0013: the rejected-text fingerprint key and HMAC, pinned against an independent
+/// implementation (Python `hmac`/`hashlib` HKDF-SHA-256 and HMAC-SHA-256).
+#[test]
+fn reject_hash_derivation_known_answer() {
+    assert_eq!(
+        c::INFO_REJECT_HASH,
+        "tabelion/v1/reject-hash",
+        "NEVER-BREAK §2: frozen"
+    );
+    let k = keys::hkdf_sha256_32(&[0x42; 32], c::INFO_REJECT_HASH).expect("hkdf");
+    assert_eq!(
+        keys::kid_hex_bytes(&*k),
+        "5a038850313258581b4520c995196286c1e02daca303c50db496bb7294c79f2a"
+    );
+    use libsodium_rs::crypto_auth::hmacsha256;
+    let tag = hmacsha256::auth(
+        tabelion_core::import::normalize("I prefer GREEN tea!").as_bytes(),
+        &hmacsha256::Key::from_bytes(&*k).expect("key"),
+    )
+    .expect("hmac");
+    assert_eq!(
+        keys::kid_hex_bytes(&tag),
+        "be360eb7642aaf8424118a3ff1e5318a93547307ba3554bd3f22ff4bce6d9727"
+    );
+}

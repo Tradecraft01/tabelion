@@ -137,6 +137,14 @@ fn key_rotation_fixture_extends_v1_and_matches() {
     assert_eq!(Op::GrantDenied.code(), 17, "{GUARD}");
     assert_eq!(Op::GrantDenied.name(), "grant_denied", "{GUARD}");
     assert_eq!(Op::from_code(17), Op::GrantDenied, "{GUARD}");
+    assert_eq!(Op::MemoryRejected.code(), 18, "{GUARD}");
+    assert_eq!(Op::MemoryRejected.name(), "memory_rejected", "{GUARD}");
+    assert_eq!(Op::RejectionsCleared.code(), 19, "{GUARD}");
+    assert_eq!(
+        Op::RejectionsCleared.name(),
+        "rejections_cleared",
+        "{GUARD}"
+    );
     assert_eq!(hex::encode(&n.public_key()), ROTATED_PUBKEY_HEX, "{GUARD}");
     assert_eq!(hex::encode(&c.head()), ROTATED_HEAD_HEX, "{GUARD}");
 

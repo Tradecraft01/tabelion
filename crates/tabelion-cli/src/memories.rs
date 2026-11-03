@@ -29,13 +29,22 @@ pub fn agent_name(cfg: &DoorConfig, id: &str) -> String {
         .map_or_else(|| format!("agent {}", short(&id)), |a| a.name.clone())
 }
 
-fn source(cfg: &DoorConfig, m: &Memory) -> String {
+/// Where a memory came from, short: `manual`, `door:cursor`, `import:chatgpt` (the import's
+/// conversation id is shown by `show`, not in tables).
+pub fn display_source(cfg: &DoorConfig, m: &Memory) -> String {
     let p = &m.provenance;
     if p.source == "door" {
         format!("door:{}", agent_name(cfg, &p.actor))
+    } else if let Some(rest) = p.source.strip_prefix("import:") {
+        // v5: `import:<vendor>`; a v4 string carried `:<conversation id>` too.
+        format!("import:{}", clean(rest.split(':').next().unwrap_or(rest)))
     } else {
         clean(&p.source)
     }
+}
+
+fn source(cfg: &DoorConfig, m: &Memory) -> String {
+    display_source(cfg, m)
 }
 
 /// `tabelion list [--labels a,b] [--pending]`
@@ -133,6 +142,7 @@ pub async fn show(dir: &Path, a: &Args) -> Result<()> {
         (MemoryStatus::Accepted, true) => yellow("accepted, forget requested"),
         (MemoryStatus::Proposed, _) => yellow("proposed (waiting for review)"),
         (MemoryStatus::Forgotten, _) => dim("forgotten"),
+        (MemoryStatus::Rejected, _) => dim("rejected at review"),
     };
     let p = &m.provenance;
     let kv = |k: &str, v: String| println!("{:<11} {v}", dim(k));
@@ -155,6 +165,18 @@ pub async fn show(dir: &Path, a: &Args) -> Result<()> {
             utc(p.ts)
         ),
     );
+    if let Some(r) = &p.origin_ref {
+        kv("origin", clean(r));
+    }
+    if let Some(old) = &p.supersedes {
+        kv(
+            "replaces",
+            format!("{} (accepted with other labels)", short(old)),
+        );
+    }
+    if m.forget_reason == Some(tabelion_core::ForgetReason::Relabel) {
+        kv("note", "replaced by a copy with other labels".into());
+    }
     kv("confidence", format!("{:.2}", m.confidence));
     kv("added", utc(m.proposed_at));
     if let Some(t) = m.accepted_at {
@@ -233,10 +255,7 @@ pub async fn forget(dir: &Path, a: &Args) -> Result<()> {
         let st = v
             .state(&space(&cfg, &v))
             .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-        let live = st
-            .memories
-            .values()
-            .filter(|m| m.status != MemoryStatus::Forgotten);
+        let live = st.memories.values().filter(|m| !m.status.is_gone());
         let m = by_prefix(live, |m| m.id.to_string(), prefix, "memory")?;
         (m.id, excerpt(m.content.as_deref().unwrap_or(""), 60))
     };

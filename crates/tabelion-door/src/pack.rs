@@ -152,6 +152,7 @@ mod tests {
     fn mem(text: &str, labels: &[&str]) -> Memory {
         Memory {
             forget_proposed: None,
+            forget_reason: None,
             id: MemoryId::new(),
             space_id: SpaceId::new(),
             memory_type: MemoryType::Fact,
@@ -162,6 +163,8 @@ mod tests {
                 actor: "t".into(),
                 ts: 0,
                 derivation: "verbatim".into(),
+                origin_ref: None,
+                supersedes: None,
             },
             confidence: 1.0,
             status: MemoryStatus::Accepted,

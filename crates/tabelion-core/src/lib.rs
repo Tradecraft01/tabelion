@@ -15,6 +15,7 @@ pub mod error;
 pub mod event;
 pub mod export;
 pub mod ids;
+pub mod import;
 pub mod keys;
 pub mod model;
 pub mod projection;
@@ -32,7 +33,7 @@ pub use keys::{
     MemberKeyPair, MemoryBody, RecoveryCode, SealingKey, Setup, SpaceKey,
 };
 pub use model::{
-    GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
+    ForgetReason, GrantScope, Label, Licence, Limits, MemoryType, Ops, Provenance, Role, SpaceKind,
     SESSION_MAX_TTL_SECS,
 };
 pub use projection::{ForgetProposal, Grant, Member, Memory, MemoryStatus, Space, SpaceState};

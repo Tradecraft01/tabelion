@@ -7,8 +7,8 @@ use libsodium_rs::crypto_hash::sha256;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tabelion_core::{
-    AgentId, Grant, GrantId, KeyStore, Label, Limits, MemoryId, MemoryStatus, MemoryType, NewGrant,
-    NewMemory, Ops, Provenance, SpaceId, SpaceState, Store, Vault,
+    AgentId, Grant, GrantId, KeyStore, Label, Limits, MemoryId, MemoryType, NewGrant, NewMemory,
+    Ops, Provenance, SpaceId, SpaceState, Store, Vault,
 };
 use tabelion_ledger::{ActorId, ActorKind, Hash, Id, Op};
 use tokio::sync::RwLock;
@@ -666,6 +666,8 @@ where
                         actor: agent.to_string(),
                         ts: now,
                         derivation: a.provenance.derivation,
+                        origin_ref: None,
+                        supersedes: None,
                     },
                     confidence: a.confidence,
                 },
@@ -713,11 +715,7 @@ where
         let (charged, direct, pending) = {
             let state = v.state(&self.space).ok_or(Fail::Internal)?;
             let grants = applicable(state, agent, OpKind::Write, now, &self.limiter)?;
-            let Some(m) = state
-                .memories
-                .get(&id)
-                .filter(|m| m.status != MemoryStatus::Forgotten)
-            else {
+            let Some(m) = state.memories.get(&id).filter(|m| !m.status.is_gone()) else {
                 return Err(Fail::Refused(DenyReason::NotInScope, vec![*id.as_bytes()]));
             };
             let used: Vec<&Grant> = grants
