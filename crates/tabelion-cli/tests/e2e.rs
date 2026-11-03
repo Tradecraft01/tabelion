@@ -50,11 +50,22 @@ fn claude_desktop_style_session_is_scoped_and_recorded() {
         .nth(1)
         .map(|l| l.trim().to_owned())
         .expect("key line");
-    assert!(added.contains("\"mcpServers\""));
-    assert!(
-        !added.contains("TABELION_PASSPHRASE") && !added.contains(PASS),
-        "no passphrase in client config"
+    // The printed client-config entry carries the agent key and nothing secret. (On Linux the
+    // output also has a hint *about* TABELION_PASSPHRASE, outside the entry.)
+    let start = added.find("{\n").expect("json entry");
+    let entry: serde_json::Value = serde_json::Deserializer::from_str(&added[start..])
+        .into_iter()
+        .next()
+        .expect("one json value")
+        .expect("valid json");
+    let env = &entry["mcpServers"]["tabelion"]["env"];
+    assert_eq!(
+        env.as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+        Some(vec!["TABELION_AGENT_KEY".to_owned()]),
+        "no passphrase in client config: {entry}"
     );
+    assert!(!added.contains(PASS), "the passphrase is never printed");
     run(d, &["remember", "Prefers green tea", "--labels", "food"]);
     run(
         d,
