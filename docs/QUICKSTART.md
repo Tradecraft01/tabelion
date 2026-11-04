@@ -92,7 +92,18 @@ In Claude Desktop:
 - "Search my Tabelion context for tea." Expect the green-tea memory.
 - "What's my dentist's email?" Expect a refusal: `contact` is not granted. Claude may then *ask* for access: a grant request.
 
-See and decide requests from Terminal (the approval window arrives with the desktop app):
+**With the Tabelion app** (menu bar, the door icon): the approval prompt opens by itself. It shows who asks, why (in the agent's words), what it could do, the labels and for how long. Tap a label to leave it out, then **Allow for 10 min**, **Allow once** (until Claude disconnects, at most an hour) or **Deny**. Closing the prompt leaves the request waiting; the menu-bar badge counts what's waiting.
+
+Build and open the app (until signed builds ship):
+
+```sh
+cargo install tauri-cli --version '^2'
+cd apps/desktop && cargo tauri build --bundles app && open ../../target/release/bundle/macos/Tabelion.app
+```
+
+Unsigned builds make macOS ask again for Keychain access after each rebuild; choose *Always Allow*.
+
+**From Terminal** (works with or without the app):
 
 ```sh
 tabelion requests
@@ -105,6 +116,8 @@ tabelion approve 7c1e --ttl 600
 ```
 
 narrow it to some of the labels asked for with `--labels contact`, allow it only until Claude disconnects (at most an hour) with `--once`, or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
+
+**Lock.** The app's menu has *Lock* (and it locks itself after an hour away, or when the Mac sleeps; Settings). While locked, every agent call is refused and recorded; nothing is served. From Terminal: `tabelion lock`, `tabelion unlock`.
 
 Grants at a glance, and taking one back:
 
