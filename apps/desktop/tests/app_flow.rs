@@ -235,6 +235,7 @@ async fn day_two_request_prompt_allow_search_record() {
         panic!("expected a request")
     };
     let shown_after = asked.elapsed();
+    eprintln!("request → app event: {shown_after:?}");
     assert!(
         shown_after < Duration::from_secs(1),
         "prompt after {shown_after:?}"

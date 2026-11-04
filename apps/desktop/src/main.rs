@@ -1,1 +1,810 @@
-fn main() {}
+//! Tabelion's menu-bar app (SPEC-07): the Tauri shell around `tabelion_desktop`.
+//!
+//! A status-bar icon (no Dock icon) with a badge for waiting requests; the approval prompt
+//! window, which opens on its own when an agent asks; a main window with Requests, Record,
+//! Context, Agents and Settings. Every command here is a thin call into the library, which is
+//! tested headless against a real daemon. No chat, no dashboards.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
+// Release builds on Windows would otherwise open a console; harmless elsewhere.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tabelion_desktop::home::{self, Settings};
+use tabelion_desktop::link::{ensure_daemon, owner_call, Link, LinkEvent};
+use tabelion_desktop::session::{Session, Via};
+use tabelion_desktop::{idle, login, now_ms, views, Error};
+use tabelion_door::daemon::LOCKED;
+use tabelion_door::ipc::RequestMsg;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
+
+/// Everything the shell keeps.
+struct Core {
+    home: PathBuf,
+    /// `None` until Tabelion is set up (`tabelion init`).
+    session: tokio::sync::Mutex<Option<Session>>,
+    setup_error: Mutex<Option<String>>,
+    link: OnceLock<Link>,
+    pending: Mutex<Vec<RequestMsg>>,
+    daemon_up: AtomicBool,
+    daemon_locked: AtomicBool,
+    settings: Mutex<Settings>,
+    last_activity: Mutex<Instant>,
+    menu_requests: OnceLock<MenuItem<Wry>>,
+    menu_lock: OnceLock<MenuItem<Wry>>,
+}
+
+type Res<T> = Result<T, String>;
+
+fn m<T>(x: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    x.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn msg(e: Error) -> String {
+    e.to_string()
+}
+
+impl Core {
+    fn touch(&self) {
+        *m(&self.last_activity) = Instant::now();
+    }
+
+    fn link(&self) -> Result<&Link, Error> {
+        self.link
+            .get()
+            .ok_or_else(|| Error::Daemon("still starting".into()))
+    }
+
+    async fn unlocked(&self) -> bool {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(Session::is_open)
+    }
+}
+
+/// Tray title (badge), tooltip and menu labels from the current state.
+fn refresh_tray(app: &AppHandle) {
+    let core = app.state::<Core>();
+    let n = m(&core.pending).len();
+    let locked = core.daemon_locked.load(Ordering::SeqCst);
+    if let Some(tray) = app.tray_by_id("tabelion") {
+        let _ = tray.set_title((n > 0).then(|| n.to_string()));
+        let tip = if locked {
+            "Tabelion — locked".to_owned()
+        } else if n > 0 {
+            format!("Tabelion — {n} waiting for you")
+        } else {
+            "Tabelion".to_owned()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    if let Some(i) = core.menu_requests.get() {
+        let _ = i.set_text(if n > 0 {
+            format!("Requests ({n})")
+        } else {
+            "Requests".into()
+        });
+    }
+    if let Some(i) = core.menu_lock.get() {
+        let _ = i.set_text(if locked { "Unlock…" } else { "Lock" });
+    }
+}
+
+fn emit_state(app: &AppHandle) {
+    refresh_tray(app);
+    let _ = app.emit("state", ());
+}
+
+fn show_prompt(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("prompt") {
+        let _ = w.emit("requests", ());
+        if !w.is_visible().unwrap_or(false) {
+            let _ = w.center();
+        }
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn hide_prompt_if_done(app: &AppHandle) {
+    let core = app.state::<Core>();
+    if m(&core.pending).is_empty() {
+        if let Some(w) = app.get_webview_window("prompt") {
+            let _ = w.hide();
+        }
+    }
+}
+
+fn open_main(app: &AppHandle, section: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.emit("navigate", section);
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Lock everything: the daemon refuses every agent call (recorded), the app forgets its key.
+/// Fails closed: with no daemon running, the marker makes the next daemon start locked.
+async fn lock_all(app: &AppHandle) -> Result<(), Error> {
+    let core = app.state::<Core>();
+    if let Some(s) = core.session.lock().await.as_mut() {
+        s.close();
+    }
+    let r = match core.link() {
+        Ok(l) if l.is_up() => l.call(json!({"op": "lock"})).await.map(|_| ()),
+        _ => owner_call(&core.home, json!({"op": "lock"}))
+            .await
+            .map(|_| ()),
+    };
+    if r.is_err() {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(core.home.join(LOCKED))?;
+    }
+    core.daemon_locked.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("prompt") {
+        let _ = w.hide();
+    }
+    tracing::info!("locked");
+    emit_state(app);
+    Ok(())
+}
+
+async fn on_link_event(app: &AppHandle, ev: LinkEvent) {
+    let core = app.state::<Core>();
+    match ev {
+        LinkEvent::Up { locked, pending } => {
+            core.daemon_up.store(true, Ordering::SeqCst);
+            core.daemon_locked.store(locked, Ordering::SeqCst);
+            let any = !pending.is_empty();
+            *m(&core.pending) = pending;
+            emit_state(app);
+            if any && !locked {
+                show_prompt(app);
+            }
+        }
+        LinkEvent::Down => {
+            core.daemon_up.store(false, Ordering::SeqCst);
+            emit_state(app);
+        }
+        LinkEvent::Request(r) => {
+            {
+                let mut p = m(&core.pending);
+                if !p.iter().any(|x| x.request_id == r.request_id) {
+                    p.push(r);
+                }
+            }
+            emit_state(app);
+            show_prompt(app);
+        }
+        LinkEvent::Decided { request_id, .. } => {
+            m(&core.pending).retain(|x| x.request_id != request_id);
+            emit_state(app);
+            if let Some(w) = app.get_webview_window("prompt") {
+                let _ = w.emit("requests", ());
+            }
+            hide_prompt_if_done(app);
+        }
+        LinkEvent::Lock(locked) => {
+            core.daemon_locked.store(locked, Ordering::SeqCst);
+            if locked {
+                if let Some(s) = core.session.lock().await.as_mut() {
+                    s.close();
+                }
+                if let Some(w) = app.get_webview_window("prompt") {
+                    let _ = w.hide();
+                }
+            }
+            emit_state(app);
+        }
+    }
+}
+
+/// Auto-lock: after the idle time (keyboard/mouse; or time since the app was last used where
+/// the OS doesn't say), and on sleep.
+async fn watch_idle(app: AppHandle) {
+    let mut sleep = idle::SleepWatch::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut n: u64 = 0;
+    loop {
+        tick.tick().await;
+        n += 1;
+        let core = app.state::<Core>();
+        let slept = sleep.tick();
+        if core.daemon_locked.load(Ordering::SeqCst) || !core.unlocked().await {
+            continue;
+        }
+        let s = m(&core.settings).clone();
+        if slept && s.lock_on_sleep {
+            tracing::info!("slept: locking");
+            let _ = lock_all(&app).await;
+            continue;
+        }
+        if s.auto_lock_minutes == 0 || !n.is_multiple_of(6) {
+            continue;
+        }
+        let idle =
+            idle::user_idle_secs().unwrap_or_else(|| m(&core.last_activity).elapsed().as_secs());
+        if idle >= u64::from(s.auto_lock_minutes) * 60 {
+            tracing::info!(idle_secs = idle, "idle: locking");
+            let _ = lock_all(&app).await;
+        }
+    }
+}
+
+/// Unlock the app (Keychain, environment or passphrase), start the daemon if needed and
+/// unlock it.
+async fn unlock_all(app: &AppHandle, passphrase: Option<String>) -> Result<(), Error> {
+    let core = app.state::<Core>();
+    let mut guard = core.session.lock().await;
+    let s = guard
+        .as_mut()
+        .ok_or_else(|| Error::Setup(m(&core.setup_error).clone().unwrap_or_default()))?;
+    match passphrase.as_deref() {
+        Some(p) => s.with_passphrase(p)?,
+        None => {
+            if !(s.try_keychain()? || s.try_environment()?) {
+                return Err(Error::Unlock(
+                    "Enter your passphrase to unlock Tabelion.".into(),
+                ));
+            }
+        }
+    }
+    // The daemon unlocks itself from the Keychain or the environment; otherwise hand it the
+    // passphrase the owner just typed (on its stdin, never argv or disk).
+    let cli = home::find_cli().ok_or_else(|| {
+        Error::Setup("The `tabelion` command isn't installed; see QUICKSTART.".into())
+    })?;
+    let hand = (s.via() == Some(Via::Passphrase))
+        .then_some(passphrase.as_deref())
+        .flatten();
+    drop(guard);
+    ensure_daemon(&core.home, &cli, hand).await?;
+    owner_call(&core.home, json!({"op": "unlock"})).await?;
+    core.daemon_locked.store(false, Ordering::SeqCst);
+    core.touch();
+    tracing::info!("unlocked");
+    emit_state(app);
+    Ok(())
+}
+
+// ---- commands ----
+
+#[tauri::command]
+async fn app_state(core: State<'_, Core>) -> Res<Value> {
+    let g = core.session.lock().await;
+    Ok(json!({
+        "setup": g.is_some(),
+        "setup_error": *m(&core.setup_error),
+        "unlocked": g.as_ref().is_some_and(Session::is_open),
+        "via": g.as_ref().and_then(Session::via),
+        "has_passphrase": g.as_ref().is_some_and(Session::has_passphrase),
+        "locked": core.daemon_locked.load(Ordering::SeqCst),
+        "daemon_up": core.daemon_up.load(Ordering::SeqCst),
+        "pending": m(&core.pending).len(),
+    }))
+}
+
+#[tauri::command]
+async fn unlock(app: AppHandle, passphrase: Option<String>) -> Res<()> {
+    unlock_all(&app, passphrase.filter(|p| !p.is_empty()))
+        .await
+        .map_err(msg)
+}
+
+#[tauri::command]
+async fn lock(app: AppHandle) -> Res<()> {
+    lock_all(&app).await.map_err(msg)
+}
+
+#[tauri::command]
+async fn pending(core: State<'_, Core>) -> Res<Vec<RequestMsg>> {
+    Ok(m(&core.pending).clone())
+}
+
+/// Answer a request. Allowing needs the app unlocked; denying never does.
+#[tauri::command]
+async fn decide(app: AppHandle, request_id: String, decision: Value) -> Res<Value> {
+    let core = app.state::<Core>();
+    core.touch();
+    let rid: uuid::Uuid = request_id
+        .parse()
+        .map_err(|_| "bad request id".to_owned())?;
+    if decision != json!("deny") && !core.unlocked().await {
+        return Err("Unlock Tabelion to allow this.".into());
+    }
+    let r = core
+        .link()
+        .map_err(msg)?
+        .call(json!({"op": "decide", "request_id": rid, "decision": decision}))
+        .await
+        .map_err(msg)?;
+    m(&core.pending).retain(|x| x.request_id != rid);
+    emit_state(&app);
+    hide_prompt_if_done(&app);
+    Ok(r)
+}
+
+#[tauri::command]
+async fn hide_prompt(app: AppHandle) -> Res<()> {
+    if let Some(w) = app.get_webview_window("prompt") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn show_main(app: AppHandle, section: String) -> Res<()> {
+    open_main(&app, &section);
+    Ok(())
+}
+
+#[tauri::command]
+async fn show_requests(app: AppHandle) -> Res<()> {
+    show_prompt(&app);
+    Ok(())
+}
+
+async fn reader(core: &Core) -> Result<tabelion_core::Vault<tabelion_core::SqliteStore>, Error> {
+    core.touch();
+    let g = core.session.lock().await;
+    g.as_ref().ok_or(Error::Locked)?.reader().await
+}
+
+#[tauri::command]
+async fn decided(core: State<'_, Core>) -> Res<Vec<views::DecidedView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::decided(&v, &cfg, 50).await.map_err(msg)
+}
+
+async fn chain(
+    core: &Core,
+) -> Result<
+    (
+        Vec<tabelion_ledger::LedgerEntry>,
+        tabelion_ledger::PublicKey,
+    ),
+    Error,
+> {
+    // Make every entry so far durable first, as the CLI's ledger reads do.
+    let _ = owner_call(&core.home, json!({"op": "flush"})).await;
+    let v = reader(core).await?;
+    let cfg = home::door_config(&core.home)?;
+    let pk = tabelion_ledger::Signer::public_key(v.signer());
+    let c = tabelion_door::load_chain(v.store(), &views::space(&cfg, &v), &[pk]).await?;
+    Ok((c.map(|c| c.entries().to_vec()).unwrap_or_default(), pk))
+}
+
+#[tauri::command]
+async fn record(core: State<'_, Core>, offset_min: i32) -> Res<views::RecordView> {
+    let (entries, _) = chain(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    Ok(views::record(&entries, &cfg, now_ms(), offset_min))
+}
+
+#[tauri::command]
+async fn record_entries(
+    core: State<'_, Core>,
+    actor_key: String,
+    day: String,
+    offset_min: i32,
+) -> Res<Vec<views::EntryView>> {
+    let (entries, _) = chain(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    Ok(views::entries(&entries, &cfg, &actor_key, &day, offset_min))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[tauri::command]
+async fn ledger_verify(core: State<'_, Core>) -> Res<Value> {
+    let (entries, pk) = chain(&core).await.map_err(msg)?;
+    let r = tabelion_ledger::verify(&entries, &[pk]);
+    Ok(json!({
+        "ok": r.ok,
+        "entries": entries.len(),
+        "first_bad_seq": r.first_bad_seq,
+        "reason": r.reason,
+        "head": r.head.map(|h| hex(&h)),
+        "public_key": hex(&pk),
+    }))
+}
+
+async fn pick(app: &AppHandle, save: Option<&str>, folder: bool) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let d = app.dialog().file();
+    if folder {
+        d.pick_folder(move |p| {
+            let _ = tx.send(p);
+        });
+    } else if let Some(name) = save {
+        d.set_file_name(name).save_file(move |p| {
+            let _ = tx.send(p);
+        });
+    } else {
+        d.pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    }
+    rx.await.ok().flatten().and_then(|p| p.into_path().ok())
+}
+
+#[tauri::command]
+async fn ledger_export(app: AppHandle) -> Res<Option<String>> {
+    let core = app.state::<Core>();
+    let (entries, pk) = chain(&core).await.map_err(msg)?;
+    let Some(path) = pick(&app, Some("tabelion-record.jsonl"), false).await else {
+        return Ok(None);
+    };
+    std::fs::write(&path, tabelion_ledger::to_jsonl(&entries)).map_err(|e| e.to_string())?;
+    let mut pubkey = path.clone().into_os_string();
+    pubkey.push(".pubkey");
+    std::fs::write(&pubkey, hex(&pk) + "\n").map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
+async fn context(core: State<'_, Core>, label: Option<String>) -> Res<views::ContextView> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::context(&v, &cfg, label.as_deref(), now_ms()).map_err(msg)
+}
+
+#[tauri::command]
+async fn memory(core: State<'_, Core>, id: String) -> Res<Option<views::MemoryView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::memory(&v, &cfg, &id, now_ms()).map_err(msg)
+}
+
+/// Owner writes go to the daemon; the app must be unlocked to make them.
+async fn owner(core: &Core, op: Value) -> Res<Value> {
+    if !core.unlocked().await {
+        return Err(Error::Locked.to_string());
+    }
+    core.touch();
+    owner_call(&core.home, op).await.map_err(msg)
+}
+
+#[tauri::command]
+async fn forget(core: State<'_, Core>, id: String) -> Res<Value> {
+    owner(&core, json!({"op": "forget", "memory_id": id})).await
+}
+
+#[tauri::command]
+async fn relabel(core: State<'_, Core>, id: String, labels: Vec<String>) -> Res<Value> {
+    owner(
+        &core,
+        json!({"op": "relabel", "memory_id": id, "labels": labels}),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn accept(core: State<'_, Core>, id: String, labels: Option<Vec<String>>) -> Res<Value> {
+    owner(
+        &core,
+        json!({"op": "accept", "memory_id": id, "labels": labels}),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn reject(core: State<'_, Core>, id: String) -> Res<Value> {
+    owner(&core, json!({"op": "reject", "memory_id": id})).await
+}
+
+#[tauri::command]
+async fn revoke(core: State<'_, Core>, grant_id: String) -> Res<Value> {
+    owner(&core, json!({"op": "revoke", "grant_id": grant_id})).await
+}
+
+#[tauri::command]
+async fn set_redaction(core: State<'_, Core>, flagged: Vec<String>) -> Res<Value> {
+    let flagged: Vec<String> = flagged
+        .into_iter()
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .collect();
+    owner(&core, json!({"op": "set_redaction", "flagged": flagged})).await
+}
+
+#[tauri::command]
+async fn agents(core: State<'_, Core>) -> Res<Vec<views::AgentView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::agents(&v, &cfg, now_ms()).await.map_err(msg)
+}
+
+/// Run the CLI for what it already does well (import, install into a client). Output is the
+/// CLI's own (no colour off a TTY); keys are never printed when installing.
+async fn cli(core: &Core, args: &[&str]) -> Res<String> {
+    if !core.unlocked().await {
+        return Err(Error::Locked.to_string());
+    }
+    core.touch();
+    let bin = home::find_cli().ok_or("The `tabelion` command isn't installed.")?;
+    let out = tokio::process::Command::new(bin)
+        .args(args)
+        .arg("--dir")
+        .arg(&core.home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .trim_start_matches("error: ")
+            .to_owned())
+    }
+}
+
+fn client_arg(client: &str) -> Res<&'static str> {
+    match client {
+        "claude-desktop" => Ok("claude-desktop"),
+        "cursor" => Ok("cursor"),
+        _ => Err("unknown client".into()),
+    }
+}
+
+#[tauri::command]
+async fn install(core: State<'_, Core>, agent: String, client: String, new: bool) -> Res<String> {
+    let c = client_arg(&client)?;
+    let verb = if new { "add" } else { "rekey" };
+    cli(&core, &["agent", verb, &agent, "--install", c]).await
+}
+
+#[tauri::command]
+async fn import(app: AppHandle) -> Res<Option<String>> {
+    let core = app.state::<Core>();
+    let Some(path) = pick(&app, None, false).await else {
+        return Ok(None);
+    };
+    let p = path.display().to_string();
+    cli(&core, &["import", &p]).await.map(Some)
+}
+
+#[tauri::command]
+async fn export_markdown(app: AppHandle) -> Res<Option<Value>> {
+    let core = app.state::<Core>();
+    let v = reader(&core).await.map_err(msg)?;
+    let Some(dir) = pick(&app, None, true).await else {
+        return Ok(None);
+    };
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    let n = v
+        .export_markdown(&views::space(&cfg, &v), &dir)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(json!({"count": n, "dir": dir.display().to_string()})))
+}
+
+#[tauri::command]
+async fn check_recovery(core: State<'_, Core>, words: String) -> Res<bool> {
+    let g = core.session.lock().await;
+    let s = g.as_ref().ok_or("Tabelion isn't set up")?;
+    let words = zeroize::Zeroizing::new(words);
+    s.check_recovery(&words).map_err(msg)
+}
+
+#[tauri::command]
+async fn settings(core: State<'_, Core>) -> Res<Value> {
+    let redaction = match reader(&core).await {
+        Ok(v) => home::door_config(&core.home)
+            .and_then(|cfg| views::redaction(&v, &cfg))
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let user_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let mut s = m(&core.settings).clone();
+    s.launch_at_login = login::is_set(&user_home);
+    Ok(json!({"settings": s, "redaction": redaction, "home": core.home.display().to_string()}))
+}
+
+#[tauri::command]
+async fn save_settings(core: State<'_, Core>, settings: Settings) -> Res<()> {
+    core.touch();
+    let user_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    login::set(&user_home, &exe, settings.launch_at_login).map_err(msg)?;
+    settings.save(&core.home).map_err(msg)?;
+    *m(&core.settings) = settings;
+    Ok(())
+}
+
+// ---- shell ----
+
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    let h = app.handle();
+    let requests = MenuItem::with_id(h, "requests", "Requests", true, None::<&str>)?;
+    let lock = MenuItem::with_id(h, "lock", "Lock", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        h,
+        &[
+            &requests,
+            &PredefinedMenuItem::separator(h)?,
+            &MenuItem::with_id(h, "agents", "Agents", true, None::<&str>)?,
+            &MenuItem::with_id(h, "record", "Record", true, None::<&str>)?,
+            &MenuItem::with_id(h, "context", "Context", true, None::<&str>)?,
+            &MenuItem::with_id(h, "settings", "Settings…", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(h)?,
+            &lock,
+            &MenuItem::with_id(h, "quit", "Quit Tabelion", true, None::<&str>)?,
+        ],
+    )?;
+    let core = app.state::<Core>();
+    let _ = core.menu_requests.set(requests);
+    let _ = core.menu_lock.set(lock);
+    TrayIconBuilder::with_id("tabelion")
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray@2x.png"
+        ))?)
+        .icon_as_template(true)
+        .tooltip("Tabelion")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, e| {
+            let app = app.clone();
+            match e.id.as_ref() {
+                "requests" => {
+                    let has = !m(&app.state::<Core>().pending).is_empty();
+                    if has {
+                        show_prompt(&app);
+                    } else {
+                        open_main(&app, "requests");
+                    }
+                }
+                "lock" => {
+                    tauri::async_runtime::spawn(async move {
+                        let core = app.state::<Core>();
+                        if core.daemon_locked.load(Ordering::SeqCst) || !core.unlocked().await {
+                            // Keychain first; the window asks for the passphrase if needed.
+                            if unlock_all(&app, None).await.is_err() {
+                                open_main(&app, "unlock");
+                            }
+                        } else {
+                            let _ = lock_all(&app).await;
+                        }
+                    });
+                }
+                "quit" => app.exit(0),
+                section => open_main(&app, section),
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let home = match home::default_home() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("tabelion-desktop: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (session, setup_error) = match Session::new(&home) {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let core = Core {
+        settings: Mutex::new(Settings::load(&home)),
+        home,
+        session: tokio::sync::Mutex::new(session),
+        setup_error: Mutex::new(setup_error),
+        link: OnceLock::new(),
+        pending: Mutex::new(Vec::new()),
+        daemon_up: AtomicBool::new(false),
+        daemon_locked: AtomicBool::new(false),
+        last_activity: Mutex::new(Instant::now()),
+        menu_requests: OnceLock::new(),
+        menu_lock: OnceLock::new(),
+    };
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(core)
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            tray(app)?;
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let core = h.state::<Core>();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = core.link.set(Link::start(core.home.clone(), tx));
+                // On launch: unlock from the Keychain if we can; otherwise show the unlock
+                // screen. Never auto-approve anything.
+                let ready = core.session.lock().await.is_some();
+                if ready && !core.home.join(LOCKED).exists() {
+                    if let Err(e) = unlock_all(&h, None).await {
+                        tracing::info!(error = %e, "not unlocked at launch");
+                        open_main(&h, "unlock");
+                    }
+                } else {
+                    open_main(&h, "unlock");
+                }
+                tauri::async_runtime::spawn(watch_idle(h.clone()));
+                while let Some(ev) = rx.recv().await {
+                    on_link_event(&h, ev).await;
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            // Closing a window hides it; the app lives in the menu bar. A closed prompt leaves
+            // the request pending.
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_state,
+            unlock,
+            lock,
+            pending,
+            decide,
+            hide_prompt,
+            show_requests,
+            show_main,
+            decided,
+            record,
+            record_entries,
+            ledger_verify,
+            ledger_export,
+            context,
+            memory,
+            forget,
+            relabel,
+            accept,
+            reject,
+            revoke,
+            set_redaction,
+            agents,
+            install,
+            import,
+            export_markdown,
+            check_recovery,
+            settings,
+            save_settings,
+        ])
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|_, e| {
+            if let RunEvent::ExitRequested { api, code, .. } = e {
+                // Hidden windows never end the app; only Quit does.
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        }),
+        Err(e) => {
+            eprintln!("tabelion-desktop: {e}");
+            std::process::exit(1);
+        }
+    }
+}
