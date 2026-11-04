@@ -39,7 +39,7 @@ Status: approved with changes (review below); ADR-0014 accepted; merged `--no-ff
 5. Signing and notarization landed after review (2026-11-04), from the owner's Developer ID; first run result below in *Signed build*.
 
 ## Signed build (2026-11-04)
-First run of `package-macos.sh` on the owner's Mac: the CLI and the app are signed and pass `codesign --verify --deep --strict`; notarization submitted, result pending.
+First run of `package-macos.sh` on the owner's Mac: the CLI (`org.tabelion.cli`) and the app (`org.tabelion.desktop`) are signed with hardened runtime and a secure timestamp and pass `codesign --verify --deep --strict`. Apple accepted both notarizations (app ~1 h on a first submission, .dmg minutes), both are stapled, and `spctl --assess --type execute` on the .app says **accepted, source=Notarized Developer ID**; the .dmg passes `--type open` the same way. (`spctl` on the bare CLI says "not an app": expected for a command-line binary; its signature verifies.)
 
 ## Before this branch, on main (79f2882, CI green)
 `init` creates the home 0700 and `keyfile.json` 0600. The daemon repairs an open home it owns (and logs it); it refuses only when another user owns something in it. `doctor` reports the same decision.
