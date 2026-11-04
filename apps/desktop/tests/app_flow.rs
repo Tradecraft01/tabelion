@@ -92,6 +92,7 @@ async fn start_daemon(dir: &Path, v: Vault<SqliteStore>) {
             DaemonOptions {
                 home,
                 idle: Duration::from_secs(600),
+                auto_lock: None,
             },
         )
         .await

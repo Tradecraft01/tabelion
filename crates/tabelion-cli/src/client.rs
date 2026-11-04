@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use tabelion_door::ipc::{ServerHello, PROTOCOL, SOCKET};
+use tabelion_door::ipc::{ServerHello, PROTOCOL};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
@@ -20,7 +20,9 @@ const START_WAIT: Duration = Duration::from_secs(10);
 
 /// Connect if a daemon is listening.
 pub async fn connect(dir: &Path) -> Option<UnixStream> {
-    UnixStream::connect(dir.join(SOCKET)).await.ok()
+    UnixStream::connect(tabelion_door::ipc::connect_path(dir))
+        .await
+        .ok()
 }
 
 fn last_log_line(dir: &Path) -> Option<String> {

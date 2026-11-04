@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use tabelion_core::keys::{KeyProvider, MacKeychainProvider};
+use tabelion_core::keys::{ItemAccess, MacKeychainProvider};
 use tabelion_door::{load_chain, Identity};
 
 use crate::args::{tilde, Args};
@@ -134,20 +134,26 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
         }
         Err(e) => {
             r.fail(&format!("{e:#}"));
-            std::process::exit(1);
+            crate::exit(1);
         }
     };
     home_permissions(&mut r, dir);
 
+    // Never reads the key here (that would be a second Keychain prompt on an unsigned build):
+    // the item's presence and trust come without one; the key is read once, below, to open.
     if keychain_enabled() {
-        match MacKeychainProvider::new(kf.vault_id()).master_key() {
-            Ok(k) if k.verifier().ok() == Some(kf.verifier) => {
-                r.ok("unlock key is in the macOS Keychain")
+        match MacKeychainProvider::new(kf.vault_id()).access() {
+            Ok(ItemAccess::Trusted) => {
+                r.ok("unlock key is in the macOS Keychain; this build may read it")
             }
-            Ok(_) => r.fail(
-                "the Keychain item belongs to another Tabelion home; run `tabelion keychain add`",
+            Ok(ItemAccess::WouldPrompt) => r.warn(
+                "unlock key is in the macOS Keychain, but this build isn't trusted yet \
+                 (an unsigned rebuild): macOS asks once; choose Always Allow",
             ),
-            Err(_) => r.fail("no unlock key in the macOS Keychain; run `tabelion keychain add`"),
+            Ok(ItemAccess::Missing) => {
+                r.fail("no unlock key in the macOS Keychain; run `tabelion keychain add`")
+            }
+            Err(e) => r.fail(&format!("Keychain: {e}")),
         }
     } else if cfg!(target_os = "macos") {
         r.skip("Keychain (TABELION_NO_KEYCHAIN is set)");
@@ -159,7 +165,7 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
         Ok(c) => c,
         Err(e) => {
             r.fail(&format!("door.json: {e:#}"));
-            std::process::exit(1);
+            crate::exit(1);
         }
     };
     if let Err(e) = crate::client::flush_if_running(dir).await {
@@ -251,7 +257,7 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
     }
 
     if r.failed {
-        std::process::exit(1);
+        crate::exit(1);
     }
     println!("All checks passed.");
     Ok(())
@@ -276,7 +282,7 @@ fn home_permissions(r: &mut Report, dir: &Path) {
 
 /// Running daemon (pid, uptime, connections) or not; flags a stale socket.
 async fn daemon_status(r: &mut Report, dir: &Path) {
-    let sock = dir.join(tabelion_door::ipc::SOCKET);
+    let sock = tabelion_door::ipc::connect_path(dir);
     match crate::client::Owner::if_running(dir).await {
         Ok(Some(mut o)) => match o.call(serde_json::json!({"op": "status"})).await {
             Ok(st) => {

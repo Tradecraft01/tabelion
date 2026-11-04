@@ -51,11 +51,13 @@ pub struct Settings {
 }
 
 impl Default for Settings {
+    /// The auto-lock defaults are the daemon's ([`tabelion_door::presence::AutoLock`]).
     fn default() -> Self {
+        let a = tabelion_door::presence::AutoLock::default();
         Self {
-            auto_lock_minutes: 60,
-            lock_on_sleep: true,
-            lock_on_screen_lock: true,
+            auto_lock_minutes: a.auto_lock_minutes,
+            lock_on_sleep: a.lock_on_sleep,
+            lock_on_screen_lock: a.lock_on_screen_lock,
             launch_at_login: false,
         }
     }

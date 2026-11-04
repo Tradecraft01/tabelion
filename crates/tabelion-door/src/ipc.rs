@@ -13,6 +13,46 @@ pub const PROTOCOL: u32 = 1;
 
 /// Socket file name inside the Tabelion home.
 pub const SOCKET: &str = "door.sock";
+/// Longest socket path the OS accepts (`sun_path` is 104 bytes on macOS, 108 on Linux, both
+/// including the terminating NUL).
+pub const MAX_SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// Where the daemon of `home` binds. Normally `<home>/door.sock`. When that path is too long
+/// for a Unix socket (a deeply nested home), a short per-home path instead:
+/// `$TMPDIR/tabelion-<16 hex of SHA-256(home)>/door.sock` (`/tmp` without `$TMPDIR`), and the
+/// daemon leaves a `door.sock` symlink to it in the home. Clients don't recompute this (their
+/// environment may differ, e.g. no `$TMPDIR`): they use [`connect_path`].
+pub fn socket_path(home: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let direct = home.join(SOCKET);
+    if direct.as_os_str().len() <= MAX_SOCKET_PATH {
+        return direct;
+    }
+    let digest = libsodium_rs::crypto_hash::sha256::hash(home.as_os_str().as_bytes());
+    let tag: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|t| {
+            t.join(format!("tabelion-{tag}"))
+                .join(SOCKET)
+                .as_os_str()
+                .len()
+                <= MAX_SOCKET_PATH
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    tmp.join(format!("tabelion-{tag}")).join(SOCKET)
+}
+
+/// Where clients connect: the target of the home's `door.sock` symlink when the daemon made
+/// one (long home path, [`socket_path`]), else `<home>/door.sock`.
+pub fn connect_path(home: &std::path::Path) -> std::path::PathBuf {
+    let link = home.join(SOCKET);
+    match std::fs::symlink_metadata(&link) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&link).unwrap_or(link),
+        _ => link,
+    }
+}
+
 /// Lock file name inside the Tabelion home (held by the running daemon; holds its pid).
 pub const LOCK: &str = "daemon.lock";
 
@@ -297,6 +337,19 @@ pub enum DecisionMsg {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn long_homes_get_a_short_stable_socket_path() {
+        let short = std::path::Path::new("/Users/me/.tabelion");
+        assert_eq!(socket_path(short), short.join(SOCKET));
+        let long =
+            std::path::PathBuf::from(format!("/Users/me/{}/.tabelion", "nested/".repeat(20)));
+        let p = socket_path(&long);
+        assert!(p.as_os_str().len() <= MAX_SOCKET_PATH, "{p:?}");
+        assert_eq!(p, socket_path(&long), "stable");
+        assert_ne!(p, socket_path(&long.join("other")), "per home");
+        assert!(p.ends_with(SOCKET));
+    }
 
     #[test]
     fn wire_format_is_stable() {

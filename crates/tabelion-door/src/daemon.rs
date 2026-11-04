@@ -69,12 +69,16 @@ impl Approver for AppNotifier {
 }
 
 /// Daemon settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DaemonOptions {
     /// Tabelion home (socket and `door.json` live here).
     pub home: PathBuf,
     /// Exit after this long with no connections.
     pub idle: Duration,
+    /// Lock on its own while no app is connected: away for the auto-lock time, sleep, screen
+    /// lock, with the app's settings (`app.json`) and defaults (SPEC-07 review). `tabelion
+    /// serve` passes [`crate::presence::SystemPresence`]; `None` turns it off.
+    pub auto_lock: Option<Arc<dyn crate::presence::Presence>>,
 }
 
 struct Shared<S: AtomicStore + Clone + Send + Sync + 'static> {
@@ -85,6 +89,10 @@ struct Shared<S: AtomicStore + Clone + Send + Sync + 'static> {
     /// Decisions and lock changes, for connected apps.
     app_events: broadcast::Sender<Event>,
     active: AtomicUsize,
+    /// Connected apps; while one is, the app decides when to lock.
+    apps: AtomicUsize,
+    /// Last owner or app call (presence fallback where the OS doesn't report input idle time).
+    last_owner: std::sync::Mutex<Instant>,
     changed: Notify,
     shutdown: watch::Sender<bool>,
     started: Instant,
@@ -112,6 +120,30 @@ pub enum Stopped {
     Signal,
 }
 
+/// The directory of a short socket path: created 0700. An existing one must be a real
+/// directory, owner-only, owned by the home's owner (the caller verified that is us): in a
+/// shared `/tmp`, another user could have made it to catch the socket.
+fn short_socket_dir(home: &std::path::Path, sock: &std::path::Path) -> Result<(), DoorError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let dir = sock
+        .parent()
+        .ok_or_else(|| DoorError::Config("socket: no directory".into()))?;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io(e)),
+    }
+    let md = std::fs::symlink_metadata(dir).map_err(io)?;
+    let owner = std::fs::metadata(home).map_err(io)?.uid();
+    if !md.is_dir() || md.uid() != owner || md.mode() & 0o077 != 0 {
+        return Err(DoorError::Config(format!(
+            "socket: {} must be a directory owned by you with mode 0700",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn io(e: std::io::Error) -> DoorError {
     DoorError::Config(format!("socket: {e}"))
 }
@@ -126,14 +158,28 @@ pub async fn run<S>(
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
 {
-    let sock = opts.home.join(SOCKET);
+    let sock = crate::ipc::socket_path(&opts.home);
+    let link = opts.home.join(SOCKET);
+    if sock != link {
+        short_socket_dir(&opts.home, &sock)?;
+    }
     // Any socket file here is stale: we hold the lock.
-    match std::fs::remove_file(&sock) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(e)),
+    for stale in [&sock, &link] {
+        match std::fs::remove_file(stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+        }
     }
     let listener = UnixListener::bind(&sock).map_err(io)?;
+    if sock != link {
+        // The home's path is too long for a socket: a symlink shows where it is.
+        std::os::unix::fs::symlink(&sock, &link).map_err(io)?;
+        tracing::info!(
+            len = link.as_os_str().len(),
+            "home path too long for a socket; using a short path"
+        );
+    }
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
@@ -155,6 +201,8 @@ where
         events: notifier.tx.clone(),
         app_events: broadcast::channel(64).0,
         active: AtomicUsize::new(0),
+        apps: AtomicUsize::new(0),
+        last_owner: std::sync::Mutex::new(Instant::now()),
         changed: Notify::new(),
         shutdown,
         started: Instant::now(),
@@ -163,6 +211,12 @@ where
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).map_err(io)?;
     let mut int = signal(SignalKind::interrupt()).map_err(io)?;
+    if shared.opts.auto_lock.is_some() {
+        // Before the first connection: a daemon a door starts while the owner is away locks
+        // before serving anything.
+        auto_lock_check(&shared, &mut crate::presence::SleepWatch::default(), true).await;
+        tokio::spawn(watch_presence(Arc::clone(&shared)));
+    }
     tracing::info!(idle_secs = shared.opts.idle.as_secs(), "daemon listening");
     let stopped = loop {
         let idle = async {
@@ -202,6 +256,9 @@ where
     };
     drop(listener);
     let _ = std::fs::remove_file(&sock);
+    if sock != link {
+        let _ = std::fs::remove_file(&link);
+    }
     door.flush().await?;
     tracing::info!(?stopped, "daemon stopped; ledger flushed");
     Ok(stopped)
@@ -330,6 +387,14 @@ where
         }
         Role::App => {
             write_line(&mut w, &welcome).await?;
+            shared.apps.fetch_add(1, Ordering::SeqCst);
+            struct AppGuard<'a>(&'a AtomicUsize);
+            impl Drop for AppGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _app = AppGuard(&shared.apps);
             let mut events = shared.events.subscribe();
             let mut app_events = shared.app_events.subscribe();
             loop {
@@ -480,6 +545,7 @@ where
             "the app role may only list, decide, lock, unlock and ask status",
         );
     }
+    *lock(&shared.last_owner) = Instant::now();
     let decided_request = match &call.op {
         OpCall::Approve { request_id, .. }
         | OpCall::Deny { request_id }
@@ -500,7 +566,11 @@ where
 /// Lock or unlock: the marker file first when locking fails closed (the door locks even if
 /// the marker can't be written), and is removed before unlocking. A change is an owner ledger
 /// entry (`Locked`/`Unlocked`); locking an already locked door records nothing.
-async fn set_lock<S>(shared: &Arc<Shared<S>>, locked: bool) -> Result<Value, DoorError>
+async fn set_lock<S>(
+    shared: &Arc<Shared<S>>,
+    locked: bool,
+    by_system: bool,
+) -> Result<Value, DoorError>
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
 {
@@ -525,11 +595,70 @@ where
         shared.door.set_locked(false);
     }
     if changed {
-        shared.door.owner_record_lock(locked).await?;
+        shared.door.record_lock(locked, by_system).await?;
     }
     tracing::info!(locked, changed, "lock set");
     let _ = shared.app_events.send(Event::Lock { locked });
     Ok(json!({"locked": locked}))
+}
+
+/// Lock if no app is connected and the owner is away (idle time), slept, or locked the screen.
+/// `at_start`: the first check, before anything is served (sleep can't be seen then).
+async fn auto_lock_check<S>(
+    shared: &Arc<Shared<S>>,
+    sleep: &mut crate::presence::SleepWatch,
+    at_start: bool,
+) where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    use crate::presence;
+    let slept = sleep.tick() && !at_start;
+    let Some(p) = shared.opts.auto_lock.as_ref() else {
+        return;
+    };
+    if shared.door.is_locked() || shared.apps.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let s = presence::AutoLock::load(&shared.opts.home);
+    let away = s.auto_lock_minutes > 0 && {
+        let idle = p
+            .idle_secs()
+            .unwrap_or_else(|| lock(&shared.last_owner).elapsed().as_secs());
+        idle >= u64::from(s.auto_lock_minutes) * 60
+    };
+    let why = if slept && s.lock_on_sleep {
+        "sleep"
+    } else if s.lock_on_screen_lock && p.screen_locked() == Some(true) {
+        "screen_lock"
+    } else if away {
+        "idle"
+    } else {
+        return;
+    };
+    match set_lock(shared, true, true).await {
+        Ok(_) => tracing::info!(why, "auto-locked (no app connected)"),
+        Err(e) => tracing::error!(error = %e, "auto-lock failed"),
+    }
+}
+
+async fn watch_presence<S>(shared: Arc<Shared<S>>)
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let mut sleep = crate::presence::SleepWatch::default();
+    let mut shutdown = shared.shutdown.subscribe();
+    let tick = shared
+        .opts
+        .auto_lock
+        .as_ref()
+        .map_or(Duration::from_secs(10), |p| p.tick());
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tick) => {}
+            _ = shutdown.changed() => return,
+        }
+        auto_lock_check(&shared, &mut sleep, false).await;
+    }
 }
 
 async fn handle_op<S>(shared: &Arc<Shared<S>>, id: u64, op: OpCall) -> Reply
@@ -629,8 +758,8 @@ where
                 .await
                 .map(|n| json!({"flagged": n}))
         }
-        OpCall::Lock => set_lock(shared, true).await,
-        OpCall::Unlock => set_lock(shared, false).await,
+        OpCall::Lock => set_lock(shared, true, false).await,
+        OpCall::Unlock => set_lock(shared, false, false).await,
         OpCall::Pending => {
             let v = door.vault().read().await;
             requests::pending(&v, &door.space()).await.map(|p| {

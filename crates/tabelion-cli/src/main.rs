@@ -81,7 +81,7 @@ Plumbing
   tabelion stop                          stop the daemon
   tabelion lock                          refuse every agent call (recorded) until unlocked
   tabelion unlock                        serve agents again (asks Keychain or passphrase)
-  tabelion keychain add|remove           store / remove the unlock key in the macOS Keychain
+  tabelion keychain add|status|remove    store, check (never prompts) or remove the Keychain unlock key
 
 Ids: the first 4+ characters shown by list/grants/requests are enough.
 Options: --dir PATH (default $TABELION_HOME or ~/.tabelion) · -h, --help";
@@ -160,6 +160,26 @@ fn keychain(dir: &Path, a: &Args) -> Result<()> {
                 kf.vault_id()
             );
         }
+        Some("status") => {
+            // Never prompts: presence from attributes, trust from a read with prompts disabled.
+            let me = std::env::current_exe().unwrap_or_default();
+            match provider.access()? {
+                tabelion_core::keys::ItemAccess::Trusted => println!(
+                    "Unlock key: in the Keychain (account {}).\nThis binary ({}) is trusted: it unlocks without asking.",
+                    kf.vault_id(),
+                    tilde(&me)
+                ),
+                tabelion_core::keys::ItemAccess::WouldPrompt => println!(
+                    "Unlock key: in the Keychain (account {}).\nThis binary ({}) is not trusted yet: macOS will ask once; choose Always Allow.\n\
+                     Unsigned development builds lose that trust on every rebuild; signed releases keep it.",
+                    kf.vault_id(),
+                    tilde(&me)
+                ),
+                tabelion_core::keys::ItemAccess::Missing => println!(
+                    "No unlock key in the Keychain for this Tabelion home. Run `tabelion keychain add`."
+                ),
+            }
+        }
         Some("remove") => {
             let existed = provider.remove()?;
             println!(
@@ -171,11 +191,9 @@ fn keychain(dir: &Path, a: &Args) -> Result<()> {
                 }
             );
         }
-        _ => {
-            return Err(usage(
-                "use `tabelion keychain add` or `tabelion keychain remove`",
-            ))
-        }
+        _ => return Err(usage(
+            "use `tabelion keychain add`, `tabelion keychain status` or `tabelion keychain remove`",
+        )),
     }
     Ok(())
 }
@@ -253,6 +271,14 @@ async fn serve(dir: &Path, a: &Args) -> Result<()> {
         tabelion_door::DaemonOptions {
             home: dir.to_path_buf(),
             idle: std::time::Duration::from_secs(idle.max(1)),
+            // With no app connected the daemon locks on its own (SPEC-07 review);
+            // TABELION_NO_AUTO_LOCK turns that off (tests, headless CI runners).
+            auto_lock: std::env::var_os("TABELION_NO_AUTO_LOCK")
+                .is_none()
+                .then(|| {
+                    Arc::new(tabelion_door::presence::SystemPresence)
+                        as Arc<dyn tabelion_door::presence::Presence>
+                }),
         },
     )
     .await?;
@@ -366,9 +392,16 @@ async fn main() {
         let line = format!("{e:#}").replace('\n', " ");
         if usage_error {
             eprintln!("{} {line}. Run `tabelion --help`.", ui::red_err("error:"));
-            std::process::exit(2);
+            exit(2);
         }
         eprintln!("{} {line}", ui::red_err("error:"));
-        std::process::exit(1);
+        exit(1);
     }
+    unlock::forget_keys();
+}
+
+/// Exit, zeroizing any key this process cached first.
+pub fn exit(code: i32) -> ! {
+    unlock::forget_keys();
+    std::process::exit(code)
 }

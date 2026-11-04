@@ -17,6 +17,7 @@
 - External cryptography review
 - Key epochs: object keys wrapped under per-epoch keys that are destroyed when the epoch ends, so `forget` also holds against disk remnants and old backups (see SECURITY.md, known limitations)
 - Owner channel authentication: peer-credential check on the daemon socket (`getpeereid`/`SO_PEERCRED`) and a per-app token issued by the tray app, so an arbitrary process running as the user can no longer act as the owner (SECURITY.md, known limitations)
+- First-run onboarding in the desktop app (setup without the terminal; v0.1 keeps `tabelion init`)
 - Edit a memory's text (SPEC-07 review): edit = a new memory with `provenance.supersedes` = the old one, which is forgotten. Needs a `ForgetReason` beyond `relabel` (event schema bump, ADR). v0.1 edits labels only
 - `share_history`: optionally give a new space member the retired key generations so they can read history. Default: new members see no history
 

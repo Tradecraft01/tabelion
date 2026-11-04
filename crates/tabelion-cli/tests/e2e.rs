@@ -13,6 +13,7 @@ fn tabelion(dir: &std::path::Path) -> Command {
     // Never touch the developer's real Keychain from tests; use the documented CI fallback.
     c.env("TABELION_PASSPHRASE", PASS)
         .env("TABELION_NO_KEYCHAIN", "1")
+        .env("TABELION_NO_AUTO_LOCK", "1")
         .env("TABELION_IDLE_TIMEOUT", "3")
         .arg("--dir")
         .arg(dir);

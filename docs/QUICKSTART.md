@@ -101,7 +101,7 @@ cargo install tauri-cli --version '^2'
 cd apps/desktop && cargo tauri build --bundles app && open ../../target/release/bundle/macos/Tabelion.app
 ```
 
-Unsigned builds make macOS ask again for Keychain access after each rebuild; choose *Always Allow*.
+Unsigned builds make macOS ask again for Keychain access after each rebuild; choose *Always Allow* (see Troubleshooting).
 
 **From Terminal** (works with or without the app):
 
@@ -192,6 +192,7 @@ Both apps can be open at once: they share one background process (the Tabelion d
 ## Troubleshooting
 
 - **Something doesn't work.** Run `tabelion doctor`; it names the problem and the fix.
+- **macOS keeps asking for Keychain access.** Development builds (`cargo install`, `cargo build`, `cargo tauri build`) are unsigned. macOS trusts the exact binary you allowed, so after each rebuild it asks **once** per program (the `tabelion` command, its background daemon, the app). Choose **Always Allow** and it stops asking until the next rebuild. Each run reads the Keychain at most once, so one command never asks twice. `tabelion keychain status` says whether the current binary is trusted, without asking. Shipped builds are signed (Phase 3) and keep their trust across updates.
 - **An app connected before this quickstart, or lost its entry.** `tabelion agent rekey claude-desktop --install claude-desktop` writes a fresh key into its settings. The old key stops working and the agent's grants stay.
 - **Disconnect an app.** `tabelion uninstall claude-desktop` removes only the Tabelion entry and restores the backup when nothing else changed.
 - **Claude Desktop logs** are in `~/Library/Logs/Claude/` (files starting with `mcp`).

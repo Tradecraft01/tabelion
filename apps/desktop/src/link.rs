@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tabelion_door::ipc::{Event, RequestMsg, ServerHello, PROTOCOL, SOCKET};
+use tabelion_door::ipc::{connect_path, Event, RequestMsg, ServerHello, PROTOCOL};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -197,7 +197,7 @@ async fn run(
     up: Arc<AtomicBool>,
 ) {
     loop {
-        let Ok(stream) = UnixStream::connect(home.join(SOCKET)).await else {
+        let Ok(stream) = UnixStream::connect(connect_path(&home)).await else {
             tokio::time::sleep(POLL).await;
             continue;
         };
@@ -304,7 +304,7 @@ fn to_link_event(v: Value) -> Option<LinkEvent> {
 /// One owner operation on a fresh connection (the daemon must be running; see
 /// [`ensure_daemon`]).
 pub async fn owner_call(home: &Path, op: Value) -> Result<Value, Error> {
-    let stream = UnixStream::connect(home.join(SOCKET))
+    let stream = UnixStream::connect(connect_path(home))
         .await
         .map_err(|_| Error::Daemon("Tabelion's daemon isn't running".into()))?;
     let (mut r, mut w) = hello(stream, json!({"role": "owner"})).await?;
@@ -323,7 +323,7 @@ pub async fn owner_call(home: &Path, op: Value) -> Result<Value, Error> {
 /// Make sure a daemon serves `home`: connect, or start `cli serve` detached (its stderr goes to
 /// `daemon.log`), handing it `passphrase` on stdin when the daemon can't unlock itself.
 pub async fn ensure_daemon(home: &Path, cli: &Path, passphrase: Option<&str>) -> Result<(), Error> {
-    if UnixStream::connect(home.join(SOCKET)).await.is_ok() {
+    if UnixStream::connect(connect_path(home)).await.is_ok() {
         return Ok(());
     }
     use std::os::unix::fs::OpenOptionsExt;
@@ -351,7 +351,7 @@ pub async fn ensure_daemon(home: &Path, cli: &Path, passphrase: Option<&str>) ->
     }
     let start = std::time::Instant::now();
     while start.elapsed() < START_WAIT {
-        if UnixStream::connect(home.join(SOCKET)).await.is_ok() {
+        if UnixStream::connect(connect_path(home)).await.is_ok() {
             // Reap it later without blocking: it is detached and long-lived.
             std::thread::spawn(move || {
                 let _ = child.wait();

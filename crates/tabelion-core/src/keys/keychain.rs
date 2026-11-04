@@ -15,8 +15,28 @@ use crate::error::CryptoError;
 /// Keychain service name for every Tabelion item.
 pub const KEYCHAIN_SERVICE: &str = "tabelion";
 
+/// Can this process read the item without the OS asking the user?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemAccess {
+    /// No such item.
+    Missing,
+    /// The item exists and this binary may read it without a prompt.
+    Trusted,
+    /// The item exists but reading it would prompt (e.g. an unsigned rebuild, whose code
+    /// signature no longer matches the item's access list).
+    WouldPrompt,
+}
+
 /// A store of small secrets addressed by (service, account).
 pub trait SecretBackend: Send + Sync {
+    /// Whether the item exists and can be read without prompting. Never prompts. The default
+    /// (backends with no access control) reads the item.
+    fn access(&self, service: &str, account: &str) -> Result<ItemAccess, CryptoError> {
+        Ok(match self.get(service, account)? {
+            Some(_) => ItemAccess::Trusted,
+            None => ItemAccess::Missing,
+        })
+    }
     /// The secret, or `None` if there is no such item.
     fn get(&self, service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CryptoError>;
     /// Create or replace the item.
@@ -34,11 +54,15 @@ mod system {
     use security_framework::passwords;
     use zeroize::Zeroizing;
 
-    use super::{SecretBackend, SystemKeychain};
+    use super::{ItemAccess, SecretBackend, SystemKeychain};
     use crate::error::CryptoError;
 
     /// `errSecItemNotFound`.
     const NOT_FOUND: i32 = -25300;
+    /// `errSecInteractionNotAllowed`: reading would have shown a prompt.
+    const INTERACTION_NOT_ALLOWED: i32 = -25308;
+    /// `errSecAuthFailed`, returned by some macOS versions instead of the above.
+    const AUTH_FAILED: i32 = -25293;
 
     fn unavailable(e: security_framework::base::Error) -> CryptoError {
         tracing::warn!(code = e.code(), "keychain call failed");
@@ -46,6 +70,40 @@ mod system {
     }
 
     impl SecretBackend for SystemKeychain {
+        fn access(&self, service: &str, account: &str) -> Result<ItemAccess, CryptoError> {
+            use security_framework::item::{ItemClass, ItemSearchOptions};
+            // Attributes only: never prompts, says whether the item exists.
+            let found = ItemSearchOptions::new()
+                .class(ItemClass::generic_password())
+                .service(service)
+                .account(account)
+                .load_attributes(true)
+                .search();
+            match found {
+                Ok(r) if !r.is_empty() => {}
+                Ok(_) => return Ok(ItemAccess::Missing),
+                Err(e) if e.code() == NOT_FOUND => return Ok(ItemAccess::Missing),
+                Err(e) => return Err(unavailable(e)),
+            }
+            // Then read it with prompts disabled (restored when the guard drops): an access list
+            // that doesn't trust this binary fails instead of asking. The secret is dropped
+            // (zeroized) at once.
+            let _no_ui =
+                security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+                    .map_err(unavailable)?;
+            match passwords::get_generic_password(service, account) {
+                Ok(v) => {
+                    drop(Zeroizing::new(v));
+                    Ok(ItemAccess::Trusted)
+                }
+                Err(e) if e.code() == INTERACTION_NOT_ALLOWED || e.code() == AUTH_FAILED => {
+                    Ok(ItemAccess::WouldPrompt)
+                }
+                Err(e) if e.code() == NOT_FOUND => Ok(ItemAccess::Missing),
+                Err(e) => Err(unavailable(e)),
+            }
+        }
+
         fn get(
             &self,
             service: &str,
@@ -112,6 +170,11 @@ impl<B: SecretBackend> MacKeychainProvider<B> {
     pub fn store(&self, key: &MasterKey) -> Result<(), CryptoError> {
         self.backend
             .set(KEYCHAIN_SERVICE, &self.account, key.bytes())
+    }
+
+    /// Whether the key is stored and readable by this binary without a prompt. Never prompts.
+    pub fn access(&self) -> Result<ItemAccess, CryptoError> {
+        self.backend.access(KEYCHAIN_SERVICE, &self.account)
     }
 
     /// Remove the stored key; returns whether one existed.
@@ -189,8 +252,10 @@ mod tests {
             p.backend.get(KEYCHAIN_SERVICE, &id).expect("get").is_some(),
             "service tabelion, account = vault id"
         );
+        assert_eq!(p.access().expect("access"), ItemAccess::Trusted);
         assert!(p.remove().expect("rm"));
         assert!(!p.remove().expect("rm again"));
+        assert_eq!(p.access().expect("access"), ItemAccess::Missing);
     }
 
     #[test]
@@ -212,6 +277,7 @@ mod tests {
         let key = MasterKey::generate().expect("key");
         p.store(&key).expect("store");
         assert_eq!(p.master_key().expect("get").bytes(), key.bytes());
+        assert_eq!(p.access().expect("access"), ItemAccess::Trusted);
         assert!(p.remove().expect("remove"));
         assert!(p.master_key().is_err());
     }

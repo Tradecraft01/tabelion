@@ -457,21 +457,36 @@ where
         Ok(new)
     }
 
-    /// Record that the owner locked or unlocked Tabelion (ADR-0014; ledger ops 20/21, actor
-    /// owner). The lock itself is runtime state, not an event.
-    pub async fn owner_record_lock(self: &Arc<Self>, locked: bool) -> Result<(), DoorError> {
-        let owner = self.vault().read().await.owner();
+    /// Record a lock or unlock (ADR-0014; ledger ops 20/21): by the owner, or by the system
+    /// when the daemon auto-locked with no app connected. The lock itself is runtime state, not
+    /// an event.
+    pub async fn record_lock(
+        self: &Arc<Self>,
+        locked: bool,
+        by_system: bool,
+    ) -> Result<(), DoorError> {
         let (op, what) = if locked {
             (Op::Locked, "locked")
         } else {
             (Op::Unlocked, "unlocked")
         };
-        self.owner_record(
-            owner,
-            op,
-            Vec::new(),
-            hash(format!("tabelion.v1/{what}").as_bytes()),
-        )
+        let content_hash = hash(format!("tabelion.v1/{what}").as_bytes());
+        if by_system {
+            self.record_raw(Record {
+                ts: self.clock.now_millis(),
+                actor: ActorId {
+                    kind: ActorKind::System,
+                    id: [0; 16],
+                },
+                op,
+                object_ids: Vec::new(),
+                content_hash,
+                charged: Vec::new(),
+            })?;
+            return Ok(());
+        }
+        let owner = self.vault().read().await.owner();
+        self.owner_record(owner, op, Vec::new(), content_hash)
     }
 
     /// Replace the redaction policy's flagged strings (`PolicySet "redaction"`; ledger

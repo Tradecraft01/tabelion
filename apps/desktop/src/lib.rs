@@ -8,7 +8,8 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod home;
-pub mod idle;
+/// Presence (idle, sleep, screen lock) and the auto-lock settings, shared with the daemon.
+pub use tabelion_door::presence as idle;
 pub mod link;
 pub mod login;
 pub mod session;

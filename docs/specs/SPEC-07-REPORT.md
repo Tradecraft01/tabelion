@@ -41,7 +41,7 @@ Status: approved with changes (review below); ADR-0014 accepted; merged `--no-ff
 ## Before this branch, on main (79f2882, CI green)
 `init` creates the home 0700 and `keyfile.json` 0600. The daemon repairs an open home it owns (and logs it); it refuses only when another user owns something in it. `doctor` reports the same decision.
 
-## Open questions
-1. With the app closed nothing auto-locks. Should the daemon enforce it?
-2. First-run setup is still `tabelion init`.
-3. Long home paths exceed the 104-byte socket limit (friction log).
+## Open questions (answered at review, 2026-11-04)
+1. Auto-lock with the app closed: **yes**, the daemon enforces it with the same settings and defaults. Done on main: the presence code moved to `tabelion_door::presence`; the daemon checks at start and every 10 s while no app is connected; its locks are `System` entries.
+2. First run: **`tabelion init` stays for v0.1**; app onboarding is v0.2.
+3. Long home paths: **a short socket under `$TMPDIR` with a symlink in the home**. Done on main; clients follow the symlink.

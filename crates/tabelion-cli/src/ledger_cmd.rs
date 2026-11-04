@@ -90,7 +90,7 @@ fn print_report(r: &Report, source: &str) -> Result<()> {
                 .map_or_else(|| "?".into(), |s| s.to_string()),
             r.reason.as_deref().unwrap_or("unknown")
         );
-        std::process::exit(1);
+        crate::exit(1);
     }
 }
 

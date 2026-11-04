@@ -374,3 +374,76 @@ fn approve_once_from_the_cli_ends_when_the_client_disconnects() {
         "{tail}"
     );
 }
+
+/// SPEC-07 review: a home whose path is too long for a Unix socket works; the daemon listens on
+/// a short per-home path and leaves a `door.sock` symlink in the home.
+#[test]
+fn a_home_on_a_long_path_gets_a_short_socket_and_a_symlink() {
+    let e = Env::new();
+    let long = e
+        .home()
+        .join("a-rather-long-folder-name-".repeat(5))
+        .join(".tabelion");
+    assert!(long.join("door.sock").as_os_str().len() > 104);
+    let run = |args: &[&str]| {
+        let o = e
+            .cmd()
+            .env("TABELION_HOME", &long)
+            .args(args)
+            .output()
+            .expect("run");
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    std::fs::create_dir_all(long.parent().expect("parent")).expect("parent");
+    run(&["init"]);
+    run(&["remember", "Prefers green tea", "--labels", "food"]);
+    let key = run(&["agent", "add", "cursor", "--print"])
+        .lines()
+        .skip_while(|l| !l.starts_with("Agent key for"))
+        .nth(1)
+        .map(|l| l.trim().to_owned())
+        .expect("key");
+    run(&["grant", "cursor", "--labels", "food", "--read"]);
+    let mut cmd = e.cmd();
+    cmd.env("TABELION_HOME", &long);
+    let mut c = Client::spawn(cmd, Some(("cursor", &key)));
+    assert_eq!(
+        c.call("search_context", json!({"query": "tea"}))["isError"],
+        false
+    );
+    let link = long.join("door.sock");
+    let target = std::fs::read_link(&link).expect("door.sock is a symlink");
+    assert!(target.as_os_str().len() <= 104, "{target:?}");
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::fs::metadata(target.parent().expect("dir")).expect("dir md");
+        assert_eq!(
+            dir.permissions().mode() & 0o777,
+            0o700,
+            "owner-only socket directory"
+        );
+        assert_eq!(dir.uid(), std::fs::metadata(&long).expect("home").uid());
+    }
+    // A second door process (other environment, no daemon start) finds the same daemon.
+    let mut cmd = e.cmd();
+    cmd.env("TABELION_HOME", &long)
+        .env("TMPDIR", "/nonexistent");
+    let mut c2 = Client::spawn(cmd, Some(("cursor", &key)));
+    assert_eq!(
+        c2.call("search_context", json!({"query": "tea"}))["isError"],
+        false
+    );
+    c2.close();
+    c.close();
+    assert!(run(&["doctor"]).contains("daemon running"));
+    run(&["stop"]);
+    assert!(
+        !link.exists() && !target.exists(),
+        "socket and link removed on stop"
+    );
+}

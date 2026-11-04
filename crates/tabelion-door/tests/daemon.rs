@@ -85,9 +85,17 @@ async fn start(
     let door = Arc::clone(&f.door);
     let h = home.clone();
     let task = tokio::spawn(async move {
-        run(door, &notifier, DaemonOptions { home: h, idle })
-            .await
-            .expect("daemon")
+        run(
+            door,
+            &notifier,
+            DaemonOptions {
+                home: h,
+                idle,
+                auto_lock: None,
+            },
+        )
+        .await
+        .expect("daemon")
     });
     for _ in 0..100 {
         if home.join(SOCKET).exists() {
@@ -508,6 +516,7 @@ async fn daemon_start_revokes_session_grants_left_by_a_previous_run() {
             DaemonOptions {
                 home: h,
                 idle: Duration::from_millis(200),
+                auto_lock: None,
             },
         )
         .await
@@ -653,6 +662,7 @@ async fn a_daemon_started_on_a_locked_home_starts_locked() {
             DaemonOptions {
                 home: h,
                 idle: Duration::from_secs(60),
+                auto_lock: None,
             },
         )
         .await
@@ -834,4 +844,117 @@ async fn allow_once_with_narrowed_labels() {
         .expect("json"),
     );
     assert_eq!(e.content_hash, want);
+}
+
+// ---- SPEC-07 review: the daemon auto-locks while no app is connected ----
+
+struct FakePresence {
+    idle: std::sync::atomic::AtomicU64,
+    screen: std::sync::atomic::AtomicBool,
+}
+
+impl tabelion_door::presence::Presence for FakePresence {
+    fn idle_secs(&self) -> Option<u64> {
+        Some(self.idle.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn screen_locked(&self) -> Option<bool> {
+        Some(self.screen.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn tick(&self) -> Duration {
+        Duration::from_millis(30)
+    }
+}
+
+async fn start_with_presence(p: Arc<FakePresence>) -> (Fixture, std::path::PathBuf) {
+    let notifier = Arc::new(AppNotifier::default());
+    let f = fixture().await;
+    let home = f.dir.path().to_path_buf();
+    DoorConfig::default()
+        .save(&home.join("door.json"))
+        .expect("save");
+    let door = Arc::clone(&f.door);
+    let h = home.clone();
+    tokio::spawn(async move {
+        run(
+            door,
+            &notifier,
+            DaemonOptions {
+                home: h,
+                idle: Duration::from_secs(60),
+                auto_lock: Some(p as Arc<dyn tabelion_door::presence::Presence>),
+            },
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if home.join(SOCKET).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (f, home)
+}
+
+async fn until_locked(f: &Fixture) -> bool {
+    for _ in 0..100 {
+        if f.door.is_locked() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_started_while_the_owner_is_away_locks_before_serving() {
+    let p = Arc::new(FakePresence {
+        idle: (2 * 3600).into(),
+        screen: false.into(),
+    });
+    let (f, home) = start_with_presence(p).await;
+    assert!(f.door.is_locked(), "locked before the socket was up");
+    assert!(home.join(tabelion_door::daemon::LOCKED).exists());
+    let c = chain(&f).await;
+    let e = c.entries().last().expect("entry");
+    assert_eq!(
+        (e.op, e.actor.kind),
+        (
+            tabelion_ledger::Op::Locked,
+            tabelion_ledger::ActorKind::System
+        ),
+        "the daemon's own lock is the system's, not the owner's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_locks_on_screen_lock_only_while_no_app_is_connected() {
+    let p = Arc::new(FakePresence {
+        idle: 0.into(),
+        screen: false.into(),
+    });
+    let (f, home) = start_with_presence(Arc::clone(&p)).await;
+    assert!(!f.door.is_locked());
+    // An app is connected: it decides; the daemon does nothing.
+    let (app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    p.screen.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !f.door.is_locked(),
+        "app connected: the daemon leaves it to the app"
+    );
+    // App closed: the daemon locks on the screen lock.
+    drop(app);
+    assert!(until_locked(&f).await, "locked after the app closed");
+    // Idle settings come from app.json: 0 = never; screen lock off.
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    owner.call(1, json!({"op": "unlock"})).await;
+    std::fs::write(
+        home.join("app.json"),
+        r#"{"auto_lock_minutes": 0, "lock_on_screen_lock": false}"#,
+    )
+    .expect("settings");
+    p.idle.store(10 * 3600, std::sync::atomic::Ordering::SeqCst);
+    drop(owner);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!f.door.is_locked(), "settings turn auto-lock off");
 }

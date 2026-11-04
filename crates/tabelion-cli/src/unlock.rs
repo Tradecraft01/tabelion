@@ -100,19 +100,45 @@ pub fn with_passphrase(kf: &KeyFile, p: &str) -> Result<MasterKey> {
     unlock_with_passphrase(p.as_bytes(), kf).map_err(|e| anyhow::anyhow!("unlock: {e}"))
 }
 
-/// The master key from the Keychain, if one is stored for this vault.
+/// The Keychain's answer, read at most once per process: an unsigned rebuild makes macOS
+/// prompt on every read, so a command that unlocks twice (read + owner call) would ask twice.
+/// Outer `None` = not read yet; inner = the key, or no usable item. Zeroized by
+/// [`forget_keys`] (and on drop of every copy handed out).
+static KEYCHAIN: std::sync::Mutex<Option<Option<MasterKey>>> = std::sync::Mutex::new(None);
+
+/// The master key from the Keychain, if one is stored for this vault. Opens the Keychain item
+/// at most once per process.
 pub fn from_keychain(kf: &KeyFile) -> Result<Option<MasterKey>> {
     if !keychain_enabled() {
         return Ok(None);
     }
-    match MacKeychainProvider::new(kf.vault_id()).master_key() {
-        Ok(k) if k.verifier()? == kf.verifier => Ok(Some(k)),
-        Ok(_) => bail!("the Keychain item does not match this Tabelion home"),
-        Err(e) => {
-            tracing::info!(error = %e, "no usable keychain item");
-            Ok(None)
+    cached(kf, || {
+        match MacKeychainProvider::new(kf.vault_id()).master_key() {
+            Ok(k) => Some(k),
+            Err(e) => {
+                tracing::info!(error = %e, "no usable keychain item");
+                None
+            }
         }
+    })
+}
+
+/// The cache behind [`from_keychain`]: `read` runs at most once per process.
+fn cached(kf: &KeyFile, read: impl FnOnce() -> Option<MasterKey>) -> Result<Option<MasterKey>> {
+    let mut cache = KEYCHAIN.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.is_none() {
+        *cache = Some(read());
     }
+    match cache.as_ref().and_then(Option::as_ref) {
+        Some(k) if k.verifier()? == kf.verifier => Ok(Some(k.clone())),
+        Some(_) => bail!("the Keychain item does not match this Tabelion home"),
+        None => Ok(None),
+    }
+}
+
+/// Drop (zeroize) the cached Keychain key. Called before the process exits.
+pub fn forget_keys() {
+    *KEYCHAIN.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 /// Keychain → env fallback → (interactive only) stdin.
@@ -168,4 +194,35 @@ pub fn save_config(dir: &Path, cfg: &DoorConfig) -> Result<()> {
 /// The space the door serves.
 pub fn space(cfg: &DoorConfig, v: &Vault<SqliteStore>) -> SpaceId {
     cfg.space.unwrap_or_else(|| v.personal_space())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keychain_is_read_once_per_process_and_forgotten() {
+        let setup = tabelion_core::Setup::with_master_key(MasterKey::generate().expect("k"))
+            .expect("setup");
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(setup.master_key.clone())
+        };
+        for _ in 0..4 {
+            let k = cached(&setup.key_file, read).expect("cached").expect("key");
+            assert_eq!(k.verifier().expect("v"), setup.key_file.verifier);
+        }
+        assert_eq!(reads.get(), 1, "one Keychain read for four unlocks");
+        forget_keys();
+        assert!(
+            KEYCHAIN.lock().expect("lock").is_none(),
+            "zeroized and gone"
+        );
+        // Another home's key is refused, not handed out.
+        let other = tabelion_core::Setup::with_master_key(MasterKey::generate().expect("k"))
+            .expect("setup");
+        assert!(cached(&other.key_file, || Some(setup.master_key.clone())).is_err());
+        forget_keys();
+    }
 }

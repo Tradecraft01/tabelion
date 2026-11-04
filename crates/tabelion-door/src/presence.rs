@@ -1,16 +1,79 @@
-//! When to lock on its own: the user has been away (no keyboard or mouse input) for the
-//! auto-lock time, the computer slept, or the screen was locked.
+//! Is the owner here? Auto-lock (ADR-0014; SPEC-07 review) locks when the owner has been away
+//! (no keyboard or mouse input) for the auto-lock time, the computer slept, or the screen was
+//! locked. The desktop app decides while it runs; the daemon decides when no app is connected.
+//! Both read the same settings (`<home>/app.json`, [`AutoLock`]) with the same defaults.
 //!
 //! - Idle time: macOS reports it as `HIDIdleTime` (ns) of `IOHIDSystem`, read with `ioreg`
 //!   (no private API, no extra permission). Elsewhere it is unknown, and the app falls back
 //!   to the time since the owner last used the app.
 //! - Sleep: the monotonic clock stops while the machine sleeps and the wall clock doesn't, so a
 //!   wall-clock jump much larger than the monotonic one between two ticks means it slept.
+//!   (Missed if no process is running across the sleep.)
 //! - Screen lock: macOS adds `CGSSessionScreenIsLocked = Yes` to the console user's session
 //!   in the I/O Registry while the screen is locked (read with `ioreg`); Linux logind reports
 //!   `LockedHint` (`loginctl`). Unknown elsewhere.
 
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+/// The auto-lock settings, as the app stores them in `<home>/app.json` (other keys ignored).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoLock {
+    /// Lock after this many minutes without keyboard or mouse input; 0 = never.
+    pub auto_lock_minutes: u32,
+    /// Lock when the computer sleeps.
+    pub lock_on_sleep: bool,
+    /// Lock when the screen locks.
+    pub lock_on_screen_lock: bool,
+}
+
+impl Default for AutoLock {
+    fn default() -> Self {
+        Self {
+            auto_lock_minutes: 60,
+            lock_on_sleep: true,
+            lock_on_screen_lock: true,
+        }
+    }
+}
+
+impl AutoLock {
+    /// The settings of `home`, or the defaults when there is no (readable) `app.json`.
+    pub fn load(home: &Path) -> Self {
+        std::fs::read_to_string(home.join("app.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// What the daemon asks to decide whether the owner is away (a trait so tests can fake it).
+pub trait Presence: Send + Sync {
+    /// Seconds since the last keyboard/mouse input, if known.
+    fn idle_secs(&self) -> Option<u64>;
+    /// Is the screen locked, if known.
+    fn screen_locked(&self) -> Option<bool>;
+    /// How often to ask while no app is connected.
+    fn tick(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+}
+
+/// The operating system's answers ([`user_idle_secs`], [`screen_locked`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemPresence;
+
+impl Presence for SystemPresence {
+    fn idle_secs(&self) -> Option<u64> {
+        user_idle_secs()
+    }
+    fn screen_locked(&self) -> Option<bool> {
+        screen_locked()
+    }
+}
 
 /// Seconds since the last keyboard/mouse input, if the platform tells us.
 pub fn user_idle_secs() -> Option<u64> {
@@ -106,6 +169,22 @@ impl SleepWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_from_app_json_with_defaults() {
+        let d = tempfile::tempdir().expect("tmp");
+        assert_eq!(AutoLock::load(d.path()), AutoLock::default());
+        std::fs::write(
+            d.path().join("app.json"),
+            r#"{"auto_lock_minutes": 5, "launch_at_login": true}"#,
+        )
+        .expect("w");
+        let a = AutoLock::load(d.path());
+        assert_eq!(
+            (a.auto_lock_minutes, a.lock_on_sleep, a.lock_on_screen_lock),
+            (5, true, true)
+        );
+    }
 
     #[test]
     fn parses_ioreg_output() {

@@ -28,7 +28,9 @@ pub mod recovery;
 pub mod signing;
 pub mod space;
 
-pub use keychain::{MacKeychainProvider, SecretBackend, SystemKeychain, KEYCHAIN_SERVICE};
+pub use keychain::{
+    ItemAccess, MacKeychainProvider, SecretBackend, SystemKeychain, KEYCHAIN_SERVICE,
+};
 pub use master::{
     change_passphrase, passphrase_kek, recover, reset_passphrase, unlock_with_passphrase,
     KdfParams, KeyFile, KeyProvider, MasterKey, Setup, SoftwareKeyProvider, KEY_FILE_V1,

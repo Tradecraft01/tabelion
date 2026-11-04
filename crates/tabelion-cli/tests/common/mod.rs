@@ -49,6 +49,7 @@ impl Env {
             .env("TABELION_HOME", self.dir())
             .env("TABELION_PASSPHRASE", PASS)
             .env("TABELION_NO_KEYCHAIN", "1")
+            .env("TABELION_NO_AUTO_LOCK", "1")
             .env("TABELION_IDLE_TIMEOUT", "3")
             .env("PATH", path)
             .env("SHELL", "/bin/zsh")

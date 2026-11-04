@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod owner;
 pub mod pack;
 pub mod policy;
+pub mod presence;
 pub mod redact;
 pub mod requests;
 pub mod schema;

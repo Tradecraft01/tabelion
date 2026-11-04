@@ -3,7 +3,7 @@
 The contract between the daemon (`tabelion serve`, the single writer, ADR-0011) and its local clients: door proxies, the owner's CLI and the desktop app. Its sources of truth are `crates/tabelion-door/src/ipc.rs` (types; wire format pinned by `ipc::tests::wire_format_is_stable`) and `daemon.rs`. **Additive changes only.** A breaking change is a new version served alongside v1 (NEVER-BREAK §5). The agent-facing MCP tools are a separate contract: `tools.v1.json`, conformance in `crates/tabelion-door/tests/conformance/`.
 
 ## Transport
-Unix socket `<home>/door.sock` (mode 0600, home 0700). Newline-delimited JSON, at most 1 MiB per line. The client sends `hello` within 5 s.
+Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer than a socket path may be (103 bytes on macOS, 107 on Linux), the daemon binds `$TMPDIR/tabelion-<16 hex of SHA-256(home)>/door.sock` instead (`/tmp` without `$TMPDIR`; the directory is 0700 and must be the home owner's) and makes `<home>/door.sock` a symlink to it. Clients connect to the symlink's target (`ipc::connect_path`), never to a path they computed, because their environment can differ from the daemon's. Newline-delimited JSON, at most 1 MiB per line. The client sends `hello` within 5 s.
 
 ```
 → {"v":1,"hello":{"role":"door","agent":"cursor","key":"…","resumed":["search_context"]}}
