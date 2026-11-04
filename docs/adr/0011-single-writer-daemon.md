@@ -6,7 +6,7 @@ Each MCP client launches its own `tabelion door`. Since SPEC-04 every door has k
 
 ## Decision
 1. **One writer process per home.** `tabelion serve` (the daemon) is the only process that appends events, ledger entries, grant usage and request records. It holds an exclusive OS lock on `<home>/daemon.lock` (`File::try_lock`) for its whole life and writes its pid into it. A second daemon fails to take the lock and exits.
-2. **Socket.** The daemon listens on `<home>/door.sock`, mode 0600, inside the 0700 home; it refuses to start if the home is group/world accessible. Protocol `tabelion.ipc.v1`: newline-delimited JSON. The first line is a `hello` naming a role:
+2. **Socket.** The daemon listens on `<home>/door.sock`, mode 0600, inside the 0700 home; it refuses to start if the home is group/world accessible. *(Amended 2026-11-04: an open home owned by the current user is repaired instead (directories 0700, files 0600, logged); the daemon refuses only when the home or anything in it has another owner.)* Protocol `tabelion.ipc.v1`: newline-delimited JSON. The first line is a `hello` naming a role:
    - `door` (with agent name and key): after `welcome` the stream carries the client's MCP JSON-RPC unchanged; the daemon serves it with the identity resolved from `door.json` at connect time.
    - `owner`: request/response operations (`remember, forget, grant, revoke, approve, deny, flush, status, shutdown`).
    - `app` (SPEC-07): receives `request` events as grant requests are deferred and sends `decide` messages. `Request` and `Decision` are defined now (SPEC-06b §4).

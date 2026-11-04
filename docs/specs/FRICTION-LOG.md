@@ -14,3 +14,5 @@ Every stumble a real user hits, dated, with the spec that absorbs it. Never dele
 | 2026-11-03 | Grant request "pending on your device" has no UI to approve | SPEC-07 §3 | open; CLI path `tabelion requests`/`approve`/`deny` added in SPEC-06 |
 | 2026-11-03 | Two permission layers (client's tool approval + Tabelion grants) not explained | SPEC-06 §6 | fixed (SPEC-06) |
 | 2026-11-03 | Model searched Gmail when Tabelion was empty; no "what's available" summary | SPEC-04 `get_context_pack` v2 | open |
+| 2026-11-04 | Daemon refused to start because `~/.tabelion` was group/world-readable; the client only showed "daemon did not start … chmod 700" | fix on main (daemon repairs a home the user owns, `init` creates it 0700, `doctor` predicts the decision) | fixed |
+| 2026-11-04 | Every unsigned rebuild of `tabelion` re-triggers the macOS Keychain "allow access" prompt (the item's ACL is bound to the binary's signature) | Phase 3 (signed builds; SPEC-07 §10 packaging) | open |

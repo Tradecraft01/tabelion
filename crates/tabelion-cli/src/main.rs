@@ -10,6 +10,7 @@ mod args;
 mod client;
 mod clients;
 mod doctor;
+mod home;
 mod ledger_cmd;
 mod memories;
 mod proxy;
@@ -87,17 +88,34 @@ async fn init(dir: &Path, a: &Args) -> Result<()> {
     if dir.join("keyfile.json").exists() {
         bail!("{} is already set up", tilde(dir));
     }
+    if dir.exists() {
+        if let home::Decision::Refuse { path, owner, me } = home::check(dir)? {
+            bail!("{}", home::refusal(&path, owner, me));
+        }
+    }
     let pass = new_passphrase()?;
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // Created 0700 (no umask window); an existing empty home is tightened too.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let setup = Setup::with_passphrase(pass.as_bytes())?;
     let store = SqliteStore::open_with_master(dir.join("vault.db"), &setup.master_key)?;
     Vault::init(store, &setup).await?;
-    std::fs::write(dir.join("keyfile.json"), setup.key_file.to_json()?)?;
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("keyfile.json"))?
+            .write_all(setup.key_file.to_json()?.as_bytes())?;
+    }
     DoorConfig::default().save(&dir.join("door.json"))?;
     println!("Tabelion is set up in {}.", tilde(dir));
     if keychain_enabled() {
@@ -162,18 +180,27 @@ fn keychain(dir: &Path, a: &Args) -> Result<()> {
 /// `tabelion serve`: the daemon, the single writer for this home (ADR-0011).
 async fn serve(dir: &Path, a: &Args) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
     a.only(&["idle-timeout", "passphrase-stdin"], 1)?;
     key_file(dir)?;
-    let mode = std::fs::metadata(dir)?.permissions().mode();
-    if mode & 0o077 != 0 {
-        bail!(
-            "{} is readable by other users; run `chmod 700 {}` first",
-            tilde(dir),
-            tilde(dir)
-        );
+    // Same decision `doctor` reports (home.rs): repair our own home, refuse someone else's.
+    match home::check(dir)? {
+        home::Decision::Ok => {}
+        home::Decision::Repair(fixes) => {
+            home::apply(&fixes)?;
+            tracing::warn!(entries = fixes.len(), "home permissions repaired");
+            // stderr is daemon.log when started by a door or owner command.
+            eprintln!(
+                "note: repaired permissions (owner-only): {}",
+                home::describe(&fixes)
+            );
+        }
+        home::Decision::Refuse { path, owner, me } => {
+            bail!("{}", home::refusal(&path, owner, me))
+        }
     }
     let mut lock = std::fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(false)
         .read(true)

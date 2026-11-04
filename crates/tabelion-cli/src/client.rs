@@ -27,7 +27,11 @@ fn last_log_line(dir: &Path) -> Option<String> {
     let log = std::fs::read_to_string(dir.join("daemon.log")).ok()?;
     log.lines()
         .rev()
-        .find(|l| !l.trim().is_empty() && !l.starts_with("warning: using TABELION_PASSPHRASE"))
+        .find(|l| {
+            !l.trim().is_empty()
+                && !l.starts_with("warning: using TABELION_PASSPHRASE")
+                && !l.starts_with("note: ")
+        })
         .map(|l| l.trim_start_matches("error: ").to_owned())
 }
 

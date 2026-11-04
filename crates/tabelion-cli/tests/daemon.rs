@@ -178,26 +178,50 @@ fn killed_daemon_leaves_a_valid_chain_and_the_next_one_continues_it() {
 }
 
 #[test]
-fn daemon_refuses_an_open_home_and_the_door_says_why() {
+fn init_creates_an_owner_only_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    e.init();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).expect("md").permissions().mode() & 0o777;
+    assert_eq!(mode(&e.dir()), 0o700);
+    assert_eq!(mode(&e.dir().join("keyfile.json")), 0o600);
+}
+
+/// Owned by us but opened up (e.g. `chmod -R 755`, a restore from backup): doctor says what the
+/// daemon will do, the door's daemon repairs it, logs the repair and serves.
+#[test]
+fn daemon_repairs_an_open_home_it_owns_and_doctor_predicts_it() {
+    use std::os::unix::fs::PermissionsExt;
     let (e, ka, _) = setup();
     e.ok(&["stop"]);
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(e.dir(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let err = e.fails(&["serve"], 1);
-    assert!(err.contains("chmod 700"), "{err}");
-    let o = e
-        .cmd()
-        .args(["door", "--agent", "claude-desktop"])
-        .env("TABELION_AGENT_KEY", &ka)
-        .output()
-        .expect("door");
-    assert!(!o.status.success());
-    let err = String::from_utf8_lossy(&o.stderr);
+    let chmod = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod")
+    };
+    chmod(&e.dir(), 0o755);
+    chmod(&e.dir().join("vault.db"), 0o644);
+    let doc = String::from_utf8_lossy(&e.out(&["doctor"]).stdout).into_owned();
     assert!(
-        err.contains("did not start") && err.contains("chmod 700"),
-        "{err}"
+        doc.contains("the daemon will repair it at start") && doc.contains("755→700"),
+        "{doc}"
     );
-    std::fs::set_permissions(e.dir(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert!(doc.contains("vault.db 644→600"), "{doc}");
+
+    let mut c = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    assert_eq!(
+        c.call("search_context", json!({"query": "tea"}))["isError"],
+        false
+    );
+    c.close();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).expect("md").permissions().mode() & 0o777;
+    assert_eq!(mode(&e.dir()), 0o700);
+    assert_eq!(mode(&e.dir().join("vault.db")), 0o600);
+    let log = std::fs::read_to_string(e.dir().join("daemon.log")).expect("log");
+    assert!(
+        log.contains("note: repaired permissions") && log.contains("755→700"),
+        "{log}"
+    );
+    let doc = e.ok(&["doctor"]);
+    assert!(doc.contains("home is yours and owner-only"), "{doc}");
 }
 
 fn wait_dead(pid: &str) {

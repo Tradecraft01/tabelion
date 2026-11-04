@@ -8,6 +8,7 @@ use tabelion_door::{load_chain, Identity};
 
 use crate::args::{tilde, Args};
 use crate::clients::{self, Client};
+use crate::home::Decision;
 use crate::ui::{dim, green, red, yellow};
 use crate::unlock::{config, key_file, keychain_enabled, open_reader_with, space};
 
@@ -136,6 +137,7 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             std::process::exit(1);
         }
     };
+    home_permissions(&mut r, dir);
 
     if keychain_enabled() {
         match MacKeychainProvider::new(kf.vault_id()).master_key() {
@@ -253,6 +255,23 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
     }
     println!("All checks passed.");
     Ok(())
+}
+
+/// Ownership and modes of the home: exactly what the daemon will decide at start (home.rs).
+/// Doctor only reports; the daemon makes the repair.
+fn home_permissions(r: &mut Report, dir: &Path) {
+    match crate::home::check(dir) {
+        Ok(Decision::Ok) => r.ok("home is yours and owner-only (0700, files 0600)"),
+        Ok(Decision::Repair(fixes)) => r.warn(&format!(
+            "home is yours but not owner-only; the daemon will repair it at start: {}",
+            crate::home::describe(&fixes)
+        )),
+        Ok(Decision::Refuse { path, owner, me }) => r.fail(&format!(
+            "the daemon will refuse to start: {}",
+            crate::home::refusal(&path, owner, me)
+        )),
+        Err(e) => r.fail(&format!("home permissions: {e:#}")),
+    }
 }
 
 /// Running daemon (pid, uptime, connections) or not; flags a stale socket.
