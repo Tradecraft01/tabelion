@@ -90,7 +90,7 @@ pub struct Call {
     pub op: OpCall,
 }
 
-/// Operations. Owner: all but none are app-only. App: `pending`, `decide`, `status`.
+/// Operations. Owner: all. App: `pending`, `decide`, `status`, `lock`, `unlock`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OpCall {
@@ -168,6 +168,23 @@ pub enum OpCall {
     },
     /// Forget every rejected-text fingerprint.
     ClearRejected,
+    /// Give an accepted memory other labels: it is forgotten (`reason: relabel`) and an
+    /// accepted copy with `provenance.supersedes` takes its place (SPEC-07, ADR-0013 lineage).
+    Relabel {
+        /// Memory.
+        memory_id: MemoryId,
+        /// New labels (at least one).
+        labels: Vec<Label>,
+    },
+    /// Replace the redaction policy's flagged strings (`PolicySet "redaction"`, SPEC-07).
+    SetRedaction {
+        /// Strings replaced in every served memory unless a grant carries `pii`.
+        flagged: Vec<String>,
+    },
+    /// Lock: every door call is refused with `locked` until `unlock` (ADR-0014).
+    Lock,
+    /// Unlock.
+    Unlock,
     /// Requests waiting for the owner.
     Pending,
     /// Make every ledger entry enqueued so far durable.
@@ -199,6 +216,18 @@ pub enum Event {
     Request {
         /// The request.
         request: RequestMsg,
+    },
+    /// A request was decided (by any owner channel): its prompt can close.
+    Decided {
+        /// The request.
+        request_id: uuid::Uuid,
+        /// True if a grant was issued.
+        approved: bool,
+    },
+    /// The door was locked or unlocked (ADR-0014).
+    Lock {
+        /// Now locked?
+        locked: bool,
     },
 }
 
@@ -253,8 +282,13 @@ pub enum DecisionMsg {
         labels: Option<Vec<Label>>,
     },
     /// Allow for the requesting client's connection only: a session grant ending on
-    /// disconnect or after `min(requested, 3600 s)` (ADR-0012).
-    AllowOnce {},
+    /// disconnect or after `min(requested, 3600 s)` (ADR-0012), optionally for a narrower
+    /// subset of the requested labels (SPEC-07 review; additive, omitted when absent).
+    AllowOnce {
+        /// Non-empty subset of the requested labels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<Vec<Label>>,
+    },
     /// Refuse.
     Deny,
 }
@@ -300,7 +334,16 @@ mod tests {
         );
         for (d, want) in [
             (json!("deny"), DecisionMsg::Deny),
-            (json!({"allow_once": {}}), DecisionMsg::AllowOnce {}),
+            (
+                json!({"allow_once": {}}),
+                DecisionMsg::AllowOnce { labels: None },
+            ),
+            (
+                json!({"allow_once": {"labels": ["food"]}}),
+                DecisionMsg::AllowOnce {
+                    labels: Some(vec![Label::new("food").expect("l")]),
+                },
+            ),
             (
                 json!({"allow": {"ttl_secs": 60, "labels": ["food"]}}),
                 DecisionMsg::Allow {

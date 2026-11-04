@@ -1,0 +1,624 @@
+//! What the screens show, computed from a read-only vault and `door.json`. Serializable view
+//! models; the web UI only formats them.
+//!
+//! The record view is built from ledger entries, which hold ids, ops and times only: it never
+//! carries memory text (SPEC-07 acceptance). Memory text is shown only on the Context screen,
+//! when the owner opens a memory.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use tabelion_core::projection::GrantStatus;
+use tabelion_core::{
+    import::is_near_duplicate, AgentId, Grant, GrantScope, Label, Limits, Memory, MemoryStatus,
+    Ops, SpaceId, SpaceState, SqliteStore, Vault,
+};
+use tabelion_door::{DecidedRequest, DoorConfig, NS_LEDGER};
+use tabelion_ledger::{ActorKind, LedgerEntry, Op};
+
+use crate::Error;
+
+/// The space the app shows: `door.json`'s, else the personal space.
+pub fn space(cfg: &DoorConfig, v: &Vault<SqliteStore>) -> SpaceId {
+    cfg.space.unwrap_or_else(|| v.personal_space())
+}
+
+fn state<'a>(v: &'a Vault<SqliteStore>, sp: &SpaceId) -> Result<&'a SpaceState, Error> {
+    v.state(sp)
+        .ok_or_else(|| Error::Setup("the configured space is not in this vault".into()))
+}
+
+fn agent_names(cfg: &DoorConfig) -> BTreeMap<AgentId, String> {
+    cfg.agents
+        .iter()
+        .map(|a| (a.agent_id, a.name.clone()))
+        .collect()
+}
+
+fn agent_name(names: &BTreeMap<AgentId, String>, id: &AgentId) -> String {
+    names
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| format!("removed agent {}", &id.to_string()[..8]))
+}
+
+// ---- Requests ----
+
+/// A decided request, for the Requests list.
+#[derive(Clone, Debug, Serialize)]
+pub struct DecidedView {
+    /// Request.
+    pub request_id: uuid::Uuid,
+    /// Agent name.
+    pub agent: String,
+    /// Labels asked.
+    pub labels: Vec<Label>,
+    /// Ops asked.
+    pub ops: Ops,
+    /// TTL asked.
+    pub ttl_secs: u64,
+    /// When asked (unix ms).
+    pub at: i64,
+    /// Granted?
+    pub approved: bool,
+    /// Labels granted.
+    pub granted_labels: Option<Vec<Label>>,
+    /// TTL granted.
+    pub granted_ttl_secs: Option<u64>,
+    /// "once" for a session grant.
+    pub once: bool,
+    /// When decided (unix ms).
+    pub decided_at: i64,
+}
+
+impl From<&DecidedRequest> for DecidedView {
+    fn from(d: &DecidedRequest) -> Self {
+        Self {
+            request_id: d.request.request_id,
+            agent: d.request.agent_name.clone().unwrap_or_default(),
+            labels: d.request.labels.clone(),
+            ops: d.request.ops,
+            ttl_secs: d.request.ttl_secs,
+            at: d.request.at,
+            approved: d.approved,
+            granted_labels: d
+                .approved
+                .then(|| d.labels.clone().unwrap_or_else(|| d.request.labels.clone())),
+            granted_ttl_secs: d.ttl_secs,
+            once: d.scope == GrantScope::Session,
+            decided_at: d.decided_at,
+        }
+    }
+}
+
+/// The most recent decisions, newest first.
+pub async fn decided(
+    v: &Vault<SqliteStore>,
+    cfg: &DoorConfig,
+    limit: usize,
+) -> Result<Vec<DecidedView>, Error> {
+    let sp = space(cfg, v);
+    let mut d = tabelion_door::requests::decided(v, &sp).await?;
+    d.truncate(limit);
+    Ok(d.iter().map(DecidedView::from).collect())
+}
+
+// ---- Record ----
+
+/// What kind of entry, as the record counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Context served (search, pack).
+    Read,
+    /// Memory proposed or forgotten by an agent.
+    Write,
+    /// `log_action`.
+    Action,
+    /// Refused.
+    Denied,
+    /// Grant requested.
+    Request,
+    /// The owner's decisions and edits.
+    Owner,
+    /// Tabelion itself (session grants ending, genesis, keys).
+    System,
+}
+
+fn kind(e: &LedgerEntry) -> Kind {
+    match (e.actor.kind, e.op) {
+        (_, Op::AccessDenied) => Kind::Denied,
+        (ActorKind::Member, _) => Kind::Owner,
+        (ActorKind::Agent, Op::ContextSearched | Op::ContextPackServed) => Kind::Read,
+        (ActorKind::Agent, Op::ActionLogged) => Kind::Action,
+        (ActorKind::Agent, Op::GrantRequested) => Kind::Request,
+        (ActorKind::Agent, _) => Kind::Write,
+        _ => Kind::System,
+    }
+}
+
+/// Counts for a period or a row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    /// Context served.
+    pub reads: u64,
+    /// Proposals and forgets by agents.
+    pub writes: u64,
+    /// Declared actions.
+    pub actions: u64,
+    /// Refusals.
+    pub denied: u64,
+    /// Grant requests.
+    pub requests: u64,
+    /// Owner entries.
+    pub owner: u64,
+    /// System entries.
+    pub system: u64,
+}
+
+impl Counts {
+    fn add(&mut self, k: Kind) {
+        match k {
+            Kind::Read => self.reads += 1,
+            Kind::Write => self.writes += 1,
+            Kind::Action => self.actions += 1,
+            Kind::Denied => self.denied += 1,
+            Kind::Request => self.requests += 1,
+            Kind::Owner => self.owner += 1,
+            Kind::System => self.system += 1,
+        }
+    }
+}
+
+/// One row of the record table: one actor on one (local) day.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordRow {
+    /// `YYYY-MM-DD`, local.
+    pub day: String,
+    /// Stable key of the actor (for the entries drill-down).
+    pub actor_key: String,
+    /// Shown name: an agent's name, "You", "Tabelion", "Unidentified client".
+    pub actor: String,
+    /// Counts.
+    pub counts: Counts,
+}
+
+/// The record screen.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordView {
+    /// Start of the week window (unix ms).
+    pub since: i64,
+    /// Distinct identified agents seen this week.
+    pub agents: usize,
+    /// This week's counts.
+    pub week: Counts,
+    /// Rows, newest day first.
+    pub rows: Vec<RecordRow>,
+    /// Entries in the whole chain.
+    pub total_entries: usize,
+}
+
+/// One entry, as shown when a row is opened: ids, op and time; never content.
+#[derive(Clone, Debug, Serialize)]
+pub struct EntryView {
+    /// Seq.
+    pub seq: u64,
+    /// Unix ms.
+    pub ts: i64,
+    /// Op name (`context_searched`, …).
+    pub op: String,
+    /// Counted as.
+    pub kind: Kind,
+    /// Object ids (UUIDs).
+    pub objects: Vec<String>,
+    /// The writer raised `ts` to keep time non-decreasing.
+    pub clock_adjusted: bool,
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Days since the Unix epoch → `YYYY-MM-DD` (proleptic Gregorian; Hinnant's algorithm).
+fn civil(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Local day of `ts` given the UI's UTC offset in minutes (`-getTimezoneOffset()`).
+pub fn local_day(ts: i64, offset_min: i32) -> String {
+    civil((ts + i64::from(offset_min) * 60_000).div_euclid(DAY_MS))
+}
+
+fn actor(e: &LedgerEntry, names: &BTreeMap<AgentId, String>) -> (String, String) {
+    match e.actor.kind {
+        ActorKind::Agent if e.actor.id == [0; 16] => {
+            ("unidentified".into(), "Unidentified client".into())
+        }
+        ActorKind::Agent => {
+            let id = AgentId::from_uuid(uuid::Uuid::from_bytes(e.actor.id));
+            (format!("agent:{id}"), agent_name(names, &id))
+        }
+        ActorKind::Member => ("owner".into(), "You".into()),
+        _ => ("system".into(), "Tabelion".into()),
+    }
+}
+
+/// The record screen: this week's totals and per-day, per-actor rows.
+pub fn record(entries: &[LedgerEntry], cfg: &DoorConfig, now: i64, offset_min: i32) -> RecordView {
+    let names = agent_names(cfg);
+    let since = now - 7 * DAY_MS;
+    let mut week = Counts::default();
+    let mut agents = BTreeSet::new();
+    let mut rows: BTreeMap<(String, String), RecordRow> = BTreeMap::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.ts >= since && e.op != Op::Genesis)
+    {
+        let k = kind(e);
+        week.add(k);
+        if e.actor.kind == ActorKind::Agent && e.actor.id != [0; 16] {
+            agents.insert(e.actor.id);
+        }
+        let (key, name) = actor(e, &names);
+        let day = local_day(e.ts, offset_min);
+        rows.entry((day.clone(), key.clone()))
+            .or_insert_with(|| RecordRow {
+                day,
+                actor_key: key,
+                actor: name,
+                counts: Counts::default(),
+            })
+            .counts
+            .add(k);
+    }
+    let mut rows: Vec<RecordRow> = rows.into_values().collect();
+    rows.sort_by(|a, b| b.day.cmp(&a.day).then_with(|| a.actor.cmp(&b.actor)));
+    RecordView {
+        since,
+        agents: agents.len(),
+        week,
+        rows,
+        total_entries: entries.len(),
+    }
+}
+
+/// Entries of one row (actor on a local day), newest first.
+pub fn entries(
+    entries: &[LedgerEntry],
+    cfg: &DoorConfig,
+    actor_key: &str,
+    day: &str,
+    offset_min: i32,
+) -> Vec<EntryView> {
+    let names = agent_names(cfg);
+    let mut out: Vec<EntryView> = entries
+        .iter()
+        .filter(|e| e.op != Op::Genesis)
+        .filter(|e| local_day(e.ts, offset_min) == day && actor(e, &names).0 == actor_key)
+        .map(|e| EntryView {
+            seq: e.seq,
+            ts: e.ts,
+            op: e.op.name(),
+            kind: kind(e),
+            objects: e
+                .objects()
+                .iter()
+                .map(|id| uuid::Uuid::from_bytes(*id).to_string())
+                .collect(),
+            clock_adjusted: e.clock_adjusted(),
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+// ---- Context ----
+
+/// A memory, as the owner sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct MemoryView {
+    /// Id.
+    pub id: String,
+    /// Text.
+    pub content: String,
+    /// Labels.
+    pub labels: Vec<Label>,
+    /// `fact`, `preference`, …
+    pub memory_type: String,
+    /// 0–1.
+    pub confidence: f32,
+    /// `proposed` | `accepted`.
+    pub status: String,
+    /// Where it came from.
+    pub source: String,
+    /// Who wrote it (an agent's name, "You", or the importer).
+    pub actor: String,
+    /// When (unix ms).
+    pub ts: i64,
+    /// How it was derived.
+    pub derivation: String,
+    /// Where in the source.
+    pub origin_ref: Option<String>,
+    /// The memory this one replaced.
+    pub supersedes: Option<String>,
+    /// When accepted.
+    pub accepted_at: Option<i64>,
+    /// Agents whose live read grants expose it (all labels granted, ADR-0009).
+    pub readable_by: Vec<String>,
+    /// An agent asked to forget it.
+    pub forget_requested_by: Option<String>,
+    /// Close to an accepted memory (review queue only).
+    pub possible_duplicate: bool,
+}
+
+fn status(s: MemoryStatus) -> &'static str {
+    match s {
+        MemoryStatus::Proposed => "proposed",
+        MemoryStatus::Accepted => "accepted",
+        _ => "gone",
+    }
+}
+
+fn memory_view(
+    m: &Memory,
+    st: &SpaceState,
+    names: &BTreeMap<AgentId, String>,
+    now: i64,
+) -> MemoryView {
+    let actor = match m.provenance.source.as_str() {
+        "door" => m
+            .provenance
+            .actor
+            .parse::<AgentId>()
+            .map(|a| agent_name(names, &a))
+            .unwrap_or_else(|_| "an agent".into()),
+        "manual" => "You".into(),
+        _ => m.provenance.actor.clone(),
+    };
+    let mut readable_by: Vec<String> = if m.status == MemoryStatus::Accepted && !m.labels.is_empty()
+    {
+        st.grants
+            .values()
+            .filter(|g| g.status == GrantStatus::Active && g.is_live(now) && g.ops.read)
+            .filter(|g| m.labels.iter().all(|l| g.labels.contains(l)))
+            .map(|g| agent_name(names, &g.agent_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    readable_by.sort();
+    MemoryView {
+        id: m.id.to_string(),
+        content: m.content.clone().unwrap_or_default(),
+        labels: m.labels.clone(),
+        memory_type: serde_json::to_value(m.memory_type)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        confidence: m.confidence,
+        status: status(m.status).into(),
+        source: m.provenance.source.clone(),
+        actor,
+        ts: m.provenance.ts,
+        derivation: m.provenance.derivation.clone(),
+        origin_ref: m.provenance.origin_ref.clone(),
+        supersedes: m.provenance.supersedes.map(|s| s.to_string()),
+        accepted_at: m.accepted_at,
+        readable_by,
+        forget_requested_by: m.forget_proposed.as_ref().map(|f| agent_name(names, &f.by)),
+        possible_duplicate: false,
+    }
+}
+
+/// A label and how many accepted memories carry it.
+#[derive(Clone, Debug, Serialize)]
+pub struct LabelCount {
+    /// Label.
+    pub label: Label,
+    /// Accepted memories with it.
+    pub count: usize,
+}
+
+/// The context screen.
+#[derive(Clone, Debug, Serialize)]
+pub struct ContextView {
+    /// Labels of accepted memories.
+    pub labels: Vec<LabelCount>,
+    /// Accepted memories (filtered by label if asked), newest first.
+    pub memories: Vec<MemoryView>,
+    /// Proposals waiting for review, newest first.
+    pub review: Vec<MemoryView>,
+}
+
+/// The context screen, optionally filtered to one label.
+pub fn context(
+    v: &Vault<SqliteStore>,
+    cfg: &DoorConfig,
+    label: Option<&str>,
+    now: i64,
+) -> Result<ContextView, Error> {
+    let st = state(v, &space(cfg, v))?;
+    let names = agent_names(cfg);
+    let accepted: Vec<&Memory> = st
+        .memories
+        .values()
+        .filter(|m| m.status == MemoryStatus::Accepted)
+        .collect();
+    let mut counts: BTreeMap<Label, usize> = BTreeMap::new();
+    for m in &accepted {
+        for l in &m.labels {
+            *counts.entry(l.clone()).or_default() += 1;
+        }
+    }
+    let mut memories: Vec<MemoryView> = accepted
+        .iter()
+        .filter(|m| label.is_none_or(|l| m.labels.iter().any(|x| x.as_str() == l)))
+        .map(|m| memory_view(m, st, &names, now))
+        .collect();
+    memories.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
+    let texts: Vec<&str> = accepted
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    let mut review: Vec<MemoryView> = st
+        .memories
+        .values()
+        .filter(|m| m.status == MemoryStatus::Proposed)
+        .map(|m| {
+            let mut mv = memory_view(m, st, &names, now);
+            mv.possible_duplicate = is_near_duplicate(&mv.content, texts.iter().copied());
+            mv
+        })
+        .collect();
+    review.sort_by_key(|m| std::cmp::Reverse(m.ts));
+    Ok(ContextView {
+        labels: counts
+            .into_iter()
+            .map(|(label, count)| LabelCount { label, count })
+            .collect(),
+        memories,
+        review,
+    })
+}
+
+/// One live memory (accepted or proposed) by id; `None` if absent or gone.
+pub fn memory(
+    v: &Vault<SqliteStore>,
+    cfg: &DoorConfig,
+    id: &str,
+    now: i64,
+) -> Result<Option<MemoryView>, Error> {
+    let st = state(v, &space(cfg, v))?;
+    let Ok(id) = id.parse() else { return Ok(None) };
+    Ok(st
+        .memories
+        .get(&id)
+        .filter(|m| !m.status.is_gone())
+        .map(|m| memory_view(m, st, &agent_names(cfg), now)))
+}
+
+// ---- Agents ----
+
+/// A grant on the Agents screen.
+#[derive(Clone, Debug, Serialize)]
+pub struct GrantView {
+    /// Id.
+    pub id: String,
+    /// Labels.
+    pub labels: Vec<Label>,
+    /// Ops.
+    pub ops: Ops,
+    /// "Allow once".
+    pub once: bool,
+    /// Issued (unix ms).
+    pub issued_at: i64,
+    /// Expires (unix ms).
+    pub expires_at: i64,
+    /// Limits.
+    pub limits: Limits,
+    /// Calls charged so far.
+    pub used: u64,
+}
+
+/// An agent on the Agents screen.
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentView {
+    /// Name.
+    pub name: String,
+    /// Id.
+    pub agent_id: String,
+    /// Registered (unix ms).
+    pub created_at: Option<i64>,
+    /// Live grants, soonest to expire first.
+    pub grants: Vec<GrantView>,
+}
+
+async fn used(v: &Vault<SqliteStore>, g: &Grant) -> u64 {
+    use tabelion_core::KeyStore as _;
+    v.store()
+        .kv_get(NS_LEDGER, &format!("usage/{}", g.id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+        .map(u64::from_be_bytes)
+        .unwrap_or(0)
+}
+
+/// The agents screen.
+pub async fn agents(
+    v: &Vault<SqliteStore>,
+    cfg: &DoorConfig,
+    now: i64,
+) -> Result<Vec<AgentView>, Error> {
+    let st = state(v, &space(cfg, v))?;
+    let mut out = Vec::new();
+    for a in &cfg.agents {
+        let mut grants = Vec::new();
+        for g in st.grants.values().filter(|g| {
+            g.agent_id == a.agent_id && g.status == GrantStatus::Active && g.is_live(now)
+        }) {
+            grants.push(GrantView {
+                id: g.id.to_string(),
+                labels: g.labels.clone(),
+                ops: g.ops,
+                once: g.scope == GrantScope::Session,
+                issued_at: g.issued_at,
+                expires_at: g.expires_at,
+                limits: g.limits,
+                used: used(v, g).await,
+            });
+        }
+        grants.sort_by_key(|g| g.expires_at);
+        out.push(AgentView {
+            name: a.name.clone(),
+            agent_id: a.agent_id.to_string(),
+            created_at: a.created_at,
+            grants,
+        });
+    }
+    Ok(out)
+}
+
+/// The redaction policy's flagged strings.
+pub fn redaction(v: &Vault<SqliteStore>, cfg: &DoorConfig) -> Result<Vec<String>, Error> {
+    let st = state(v, &space(cfg, v))?;
+    Ok(st
+        .space
+        .as_ref()
+        .and_then(|s| s.policies.get("redaction"))
+        .and_then(|p| p.get("flagged"))
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_days() {
+        assert_eq!(civil(0), "1970-01-01");
+        assert_eq!(civil(20_759), "2026-11-02");
+        assert_eq!(civil(-1), "1969-12-31");
+        assert_eq!(civil(11_016), "2000-02-29");
+        // 23:30 UTC on 2026-11-02 is the 3rd in UTC+1 and still the 2nd in UTC-5.
+        let ts = 20_759 * DAY_MS + 23 * 3_600_000 + 30 * 60_000;
+        assert_eq!(local_day(ts, 60), "2026-11-03");
+        assert_eq!(local_day(ts, -300), "2026-11-02");
+    }
+}

@@ -165,6 +165,10 @@ ops! {
     MemoryRejected = 18, "memory_rejected";
     /// The owner cleared the rejected-text fingerprints (ADR-0013).
     RejectionsCleared = 19, "rejections_cleared";
+    /// The owner locked Tabelion: every door call is refused until unlocked (ADR-0014).
+    Locked = 20, "locked";
+    /// The owner unlocked Tabelion (ADR-0014).
+    Unlocked = 21, "unlocked";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.

@@ -65,7 +65,8 @@ What agents may see
   tabelion revoke <grant-id>
   tabelion requests [--all]              grant requests waiting for you
   tabelion approve <request-id> [--ttl SECS] [--labels a,b] [--once]
-                                         --once: until that client disconnects (≤ 1 h); a daemon
+                                         --once: until that client disconnects (≤ 1 h; --labels may
+                                         narrow it too); a daemon
                                          restart also ends it, and the agent must ask again
   tabelion deny <request-id>
 
@@ -78,6 +79,8 @@ Plumbing
   tabelion door [--agent NAME]           what an MCP client launches (key: TABELION_AGENT_KEY)
   tabelion serve [--idle-timeout SECS]   the background daemon (started for you when needed)
   tabelion stop                          stop the daemon
+  tabelion lock                          refuse every agent call (recorded) until unlocked
+  tabelion unlock                        serve agents again (asks Keychain or passphrase)
   tabelion keychain add|remove           store / remove the unlock key in the macOS Keychain
 
 Ids: the first 4+ characters shown by list/grants/requests are enough.
@@ -271,6 +274,28 @@ async fn door(dir: &Path, a: &Args) -> Result<()> {
     .await
 }
 
+/// `tabelion lock` / `tabelion unlock` (ADR-0014). Unlocking first proves the unlock key
+/// (Keychain, `TABELION_PASSPHRASE` or the passphrase), like the desktop app.
+async fn lock_cmd(dir: &Path, a: &Args, locked: bool) -> Result<()> {
+    a.only(&[], 1)?;
+    if !locked {
+        unlock::unlock(dir, true)?;
+    }
+    let op = if locked { "lock" } else { "unlock" };
+    client::Owner::open(dir)
+        .await?
+        .call(serde_json::json!({ "op": op }))
+        .await?;
+    if locked {
+        println!(
+            "Tabelion is locked: agents' calls are refused (and recorded) until `tabelion unlock`."
+        );
+    } else {
+        println!("Tabelion is unlocked: agents are served within their grants.");
+    }
+    Ok(())
+}
+
 /// `tabelion stop`
 async fn stop(dir: &Path, a: &Args) -> Result<()> {
     a.only(&[], 1)?;
@@ -321,6 +346,8 @@ async fn run(a: Args) -> Result<()> {
         (Some("door"), _) => door(&dir, &a).await,
         (Some("serve"), _) => serve(&dir, &a).await,
         (Some("stop"), _) => stop(&dir, &a).await,
+        (Some("lock"), _) => lock_cmd(&dir, &a, true).await,
+        (Some("unlock"), _) => lock_cmd(&dir, &a, false).await,
         (Some("keychain"), _) => keychain(&dir, &a),
         (Some(other), _) => Err(usage(format!("unknown command {other:?}"))),
         (None, _) => Ok(()),

@@ -191,9 +191,10 @@ where
         let r = &d.request;
         let ch = match d.scope {
             GrantScope::Standing => terms_hash(&r.labels, &r.ops, r.ttl_secs, &r.limits),
+            // The labels granted: the request's unless the owner narrowed them.
             GrantScope::Session => hash(
-                &serde_json::to_vec(&json!({"labels": r.labels, "ops": r.ops, "ttl": r.ttl_secs,
-                    "limits": r.limits, "scope": "session"}))
+                &serde_json::to_vec(&json!({"labels": d.labels.as_ref().unwrap_or(&r.labels),
+                    "ops": r.ops, "ttl": r.ttl_secs, "limits": r.limits, "scope": "session"}))
                 .unwrap_or_default(),
             ),
         };
@@ -400,6 +401,106 @@ where
         self.owner_record(owner, Op::MemoryAccepted, vec![*accepted.as_bytes()], ch)?;
         self.refresh_packs_in_background();
         Ok(accepted)
+    }
+
+    /// Give an accepted memory other labels. Labels are sealed in the body, so this forgets it
+    /// (`reason: relabel`, ADR-0013) and accepts a copy (same text, type, confidence) whose
+    /// provenance adds `supersedes`. Returns the new id; same labels return the old id.
+    pub async fn owner_relabel(
+        self: &Arc<Self>,
+        id: MemoryId,
+        labels: Vec<Label>,
+    ) -> Result<MemoryId, DoorError> {
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let owner = v.owner();
+        let m = v
+            .state(&space)
+            .and_then(|s| s.memories.get(&id))
+            .filter(|m| m.status == MemoryStatus::Accepted)
+            .cloned()
+            .ok_or_else(|| DoorError::Config(format!("no accepted memory {id}")))?;
+        let labels = tabelion_core::model::normalize_labels(labels);
+        if labels == m.labels {
+            return Ok(id);
+        }
+        let content = m.content.clone().unwrap_or_default();
+        let ch = hash(content.as_bytes());
+        let new = v
+            .propose_memory(
+                &space,
+                NewMemory {
+                    memory_type: m.memory_type,
+                    content,
+                    labels,
+                    provenance: Provenance {
+                        supersedes: Some(id),
+                        ..m.provenance.clone()
+                    },
+                    confidence: m.confidence,
+                },
+            )
+            .await?;
+        v.accept_memory(&space, new).await?;
+        v.forget_memory_with(&space, id, Some(tabelion_core::ForgetReason::Relabel))
+            .await?;
+        drop(v);
+        self.owner_record(owner, Op::MemoryProposed, vec![*new.as_bytes()], ch)?;
+        self.owner_record(owner, Op::MemoryAccepted, vec![*new.as_bytes()], ch)?;
+        self.owner_record(
+            owner,
+            Op::MemoryForgotten,
+            vec![*id.as_bytes()],
+            hash(id.to_string().as_bytes()),
+        )?;
+        self.refresh_packs_in_background();
+        Ok(new)
+    }
+
+    /// Record that the owner locked or unlocked Tabelion (ADR-0014; ledger ops 20/21, actor
+    /// owner). The lock itself is runtime state, not an event.
+    pub async fn owner_record_lock(self: &Arc<Self>, locked: bool) -> Result<(), DoorError> {
+        let owner = self.vault().read().await.owner();
+        let (op, what) = if locked {
+            (Op::Locked, "locked")
+        } else {
+            (Op::Unlocked, "unlocked")
+        };
+        self.owner_record(
+            owner,
+            op,
+            Vec::new(),
+            hash(format!("tabelion.v1/{what}").as_bytes()),
+        )
+    }
+
+    /// Replace the redaction policy's flagged strings (`PolicySet "redaction"`; ledger
+    /// `PolicySet` by the owner, hashing the policy, which the ledger never carries). Other
+    /// keys of the policy are kept. Returns how many strings are flagged.
+    pub async fn owner_set_redaction(
+        self: &Arc<Self>,
+        flagged: Vec<String>,
+    ) -> Result<usize, DoorError> {
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let owner = v.owner();
+        let mut flagged: Vec<String> = flagged.into_iter().map(|f| f.trim().to_owned()).collect();
+        flagged.sort();
+        flagged.dedup();
+        let mut policy = v
+            .state(&space)
+            .and_then(|s| s.space.as_ref())
+            .and_then(|s| s.policies.get("redaction"))
+            .cloned()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        policy["flagged"] = json!(flagged);
+        let ch = hash(&serde_json::to_vec(&policy).unwrap_or_default());
+        v.set_policy(&space, "redaction", policy).await?;
+        drop(v);
+        self.owner_record(owner, Op::PolicySet, Vec::new(), ch)?;
+        self.refresh_packs_in_background();
+        Ok(flagged.len())
     }
 
     /// Reject a proposed memory: a `MemoryRejected` event (crypto-shred, text gone) whose

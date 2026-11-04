@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tabelion</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="prompt" id="prompt" aria-live="polite">
+    <div class="who">
+      <img src="icon.png" alt="">
+      <div>
+        <h1 id="agent"></h1>
+        <div class="muted small" id="sub"></div>
+      </div>
+    </div>
+    <div id="reason-wrap" class="hidden">
+      <div class="muted small">Its reason</div>
+      <div class="reason selectable" id="reason"></div>
+    </div>
+    <div class="what">
+      <div class="label">It could</div>
+      <div id="ops"></div>
+    </div>
+    <div class="what">
+      <div class="label" id="labels-title">Memories labelled</div>
+      <div id="labels"></div>
+    </div>
+    <div class="what">
+      <div class="label">For</div>
+      <div id="ttl"></div>
+    </div>
+    <div class="hint" id="hint"></div>
+    <div class="actions">
+      <button class="left" id="deny">Deny</button>
+      <button id="once" title="Until this client disconnects, at most an hour">Allow once</button>
+      <button class="primary" id="allow"></button>
+    </div>
+  </div>
+  <script src="common.js"></script>
+  <script src="prompt.js"></script>
+</body>
+</html>

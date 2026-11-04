@@ -145,6 +145,11 @@ fn key_rotation_fixture_extends_v1_and_matches() {
         "rejections_cleared",
         "{GUARD}"
     );
+    assert_eq!(Op::Locked.code(), 20, "{GUARD}");
+    assert_eq!(Op::Locked.name(), "locked", "{GUARD}");
+    assert_eq!(Op::Unlocked.code(), 21, "{GUARD}");
+    assert_eq!(Op::Unlocked.name(), "unlocked", "{GUARD}");
+    assert_eq!(Op::from_code(21), Op::Unlocked, "{GUARD}");
     assert_eq!(hex::encode(&n.public_key()), ROTATED_PUBKEY_HEX, "{GUARD}");
     assert_eq!(hex::encode(&c.head()), ROTATED_HEAD_HEX, "{GUARD}");
 

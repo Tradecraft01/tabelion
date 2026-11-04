@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tabelion</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="lock-screen hidden" id="lock-screen">
+    <div class="card">
+      <img src="icon.png" alt="">
+      <h1 id="lock-title">Tabelion is locked</h1>
+      <p class="muted" id="lock-text">Agents are refused until you unlock. Each refusal is recorded.</p>
+      <form id="unlock-form">
+        <input type="password" id="passphrase" placeholder="Passphrase" autocomplete="current-password">
+        <div class="error small" id="unlock-error"></div>
+        <div class="row" style="justify-content:center">
+          <button type="button" id="keychain">Use Keychain</button>
+          <button type="submit" class="primary">Unlock</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="app hidden" id="app">
+    <nav>
+      <div class="brand"><img src="icon.png" alt="">Tabelion</div>
+      <button data-s="requests">Requests <span class="count hidden" id="nav-count"></span></button>
+      <button data-s="record">Record</button>
+      <button data-s="context">Context</button>
+      <button data-s="agents">Agents</button>
+      <button data-s="settings">Settings</button>
+      <div class="foot">
+        <div class="muted small" id="status"></div>
+        <button class="link" id="lock-now">Lock now</button>
+      </div>
+    </nav>
+    <main id="main"></main>
+  </div>
+  <script src="common.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

@@ -279,19 +279,29 @@ async fn daemon_status(r: &mut Report, dir: &Path) {
     let sock = dir.join(tabelion_door::ipc::SOCKET);
     match crate::client::Owner::if_running(dir).await {
         Ok(Some(mut o)) => match o.call(serde_json::json!({"op": "status"})).await {
-            Ok(st) => r.ok(&format!(
-                "daemon running: pid {}, up {}, {} other connection(s), stops after {} idle",
-                st["pid"],
-                crate::ui::span(st["uptime_secs"].as_i64().unwrap_or(0)),
-                st["connections"].as_u64().unwrap_or(1).saturating_sub(1),
-                crate::ui::span(st["idle_timeout_secs"].as_i64().unwrap_or(0)),
-            )),
+            Ok(st) => {
+                r.ok(&format!(
+                    "daemon running: pid {}, up {}, {} other connection(s), stops after {} idle",
+                    st["pid"],
+                    crate::ui::span(st["uptime_secs"].as_i64().unwrap_or(0)),
+                    st["connections"].as_u64().unwrap_or(1).saturating_sub(1),
+                    crate::ui::span(st["idle_timeout_secs"].as_i64().unwrap_or(0)),
+                ));
+                if st["locked"] == true {
+                    r.warn("locked: agents' calls are refused until `tabelion unlock`");
+                }
+            }
             Err(e) => r.fail(&format!("daemon answers but status failed: {e:#}")),
         },
         Ok(None) if sock.exists() => r.warn(
             "daemon socket present but nobody answers (crashed?); it is replaced on the next start",
         ),
-        Ok(None) => r.ok("daemon not running (starts with the first door or owner command)"),
+        Ok(None) => {
+            r.ok("daemon not running (starts with the first door or owner command)");
+            if dir.join(tabelion_door::daemon::LOCKED).exists() {
+                r.warn("locked: agents' calls are refused until `tabelion unlock`");
+            }
+        }
         Err(e) => r.fail(&format!("daemon: {e:#}")),
     }
 }

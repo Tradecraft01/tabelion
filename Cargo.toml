@@ -5,6 +5,7 @@ members = [
   "crates/tabelion-ledger",
   "crates/tabelion-door",
   "crates/tabelion-cli",
+  "apps/desktop",
 ]
 exclude = ["fuzz"]
 

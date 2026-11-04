@@ -43,6 +43,8 @@ pub enum DenyReason {
     InvalidArguments,
     /// No such tool in `tabelion.v1`.
     UnknownTool,
+    /// The owner locked Tabelion (ADR-0014); nothing is served until unlocked.
+    Locked,
 }
 
 impl DenyReason {
@@ -58,6 +60,7 @@ impl DenyReason {
             DenyReason::CountExhausted => "count_exhausted",
             DenyReason::InvalidArguments => "invalid_arguments",
             DenyReason::UnknownTool => "unknown_tool",
+            DenyReason::Locked => "locked",
         }
     }
 }

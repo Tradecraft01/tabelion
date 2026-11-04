@@ -1,6 +1,7 @@
 //! The door: `tabelion.v1` tool calls → policy → vault → response, each call recorded in the
 //! ledger (write after respond). Transport-independent; [`crate::mcp`] adapts it to MCP.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use libsodium_rs::crypto_hash::sha256;
@@ -268,6 +269,8 @@ pub struct Door<S: Store + KeyStore> {
     tools: Vec<ToolSpec>,
     redactor: Mutex<(u64, Arc<Redactor>)>,
     pending: Mutex<Vec<GrantRequest>>,
+    /// The owner locked Tabelion: every tool call is refused with `locked` (ADR-0014).
+    locked: AtomicBool,
 }
 
 impl<S: Store + KeyStore> std::fmt::Debug for Door<S> {
@@ -307,6 +310,7 @@ where
             tools,
             redactor: Mutex::new((u64::MAX, Arc::new(Redactor::default()))),
             pending: Mutex::new(Vec::new()),
+            locked: AtomicBool::new(false),
         });
         door.precompute_packs().await;
         Ok(door)
@@ -338,6 +342,17 @@ where
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Lock or unlock the door (ADR-0014). While locked every tool call is refused with
+    /// `locked` and recorded; nothing is served.
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::SeqCst);
+    }
+
+    /// Is the door locked?
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
     }
 
     /// Calls charged so far to a grant.
@@ -421,8 +436,17 @@ where
             };
         }
         let Some(spec) = self.tools.iter().find(|t| t.name == tool) else {
-            return self.refuse(who, tool, DenyReason::UnknownTool.code(), Vec::new());
+            let code = if self.is_locked() {
+                DenyReason::Locked.code()
+            } else {
+                DenyReason::UnknownTool.code()
+            };
+            return self.refuse(who, tool, code, Vec::new());
         };
+        // Fail closed before identity, grants or arguments are looked at (ADR-0014).
+        if self.is_locked() {
+            return self.refuse(who, tool, DenyReason::Locked.code(), Vec::new());
+        }
         if spec.op.is_some() && who.agent_id().is_none() {
             return self.refuse(who, tool, DenyReason::UnknownAgent.code(), Vec::new());
         }
