@@ -14,7 +14,7 @@ Status: approved with changes (review below); ADR-0014 accepted; merged `--no-ff
   - Agents: grants with time left and usage, revoke, install into Claude Desktop/Cursor.
   - Settings: lock, launch at login, redaction strings, Markdown export, recovery-code check.
 - **Daemon (ADR-0014)**: refusal `locked`, checked before identity, grants or arguments and recorded; 0.57 µs per call (bench), search unchanged. Persisted as `<home>/locked`. Additive ipc: `lock`, `unlock`, `relabel`, `set_redaction`, `status.locked`, events `decided` and `lock`. CLI `tabelion lock|unlock`; doctor shows it.
-- **Packaging**: `package-macos.sh` bundles the CLI into the .app, signs and notarizes when credentials are set, and builds the .dmg (unsigned run here: OK, 19.5 MB). A Homebrew cask whose zap never touches `~/.tabelion`. No auto-update.
+- **Packaging**: `package-macos.sh` bundles the CLI into the .app. With a Developer ID identity it signs inside out (CLI as `org.tabelion.cli`, then the app; hardened runtime, secure timestamp; Tauri also signs its binary), notarizes the app and the .dmg with the notarytool profile, staples both and runs `spctl --assess`. Identity and profile come from `TABELION_SIGN_IDENTITY` (default: first "Developer ID Application") and `TABELION_NOTARY_PROFILE` (default `tabelion-notary`); `TABELION_NOTARIZE=0` signs only; nothing is committed. `scripts/sign-cli.sh` signs `cargo install`ed binaries so dev rebuilds keep Keychain trust. A Homebrew cask whose zap never touches `~/.tabelion`. No auto-update.
 
 ## Acceptance
 - **Day-2 scenario** (`tests/app_flow.rs`, real daemon and socket, an agent speaking MCP): request `contact` → app event in 0.2–0.4 ms → Allow 10 min → search succeeds → the record has the agent, read, request, refusal and owner approval. Live on this Mac with a real `tabelion door`: the prompt came up on screen and both requests were approved through *Allow for 10 min*. **The owner confirmed clicking Allow on both prompts** (review item 7), so this is the intended path, not a bug. **Not tried with the real Claude Desktop**: please run it once.
@@ -36,7 +36,10 @@ Status: approved with changes (review below); ADR-0014 accepted; merged `--no-ff
 2. **Edit = relabel only** in v0.1 (forget `reason: relabel` + copy with `supersedes`); text editing is on the v0.2 roadmap.
 3. Redaction "patterns" are literal strings (`redaction.flagged`), not regexes.
 4. Allowing and owner writes need the app unlocked; Deny never does. Import and install run the bundled CLI.
-5. **Unsigned and not notarized** (no Developer ID here). The Keychain prompt reappears after every rebuild (friction log, Phase 3).
+5. Signing and notarization landed after review (2026-11-04), from the owner's Developer ID; first run result below in *Signed build*.
+
+## Signed build (2026-11-04)
+First run of `package-macos.sh` on the owner's Mac: the CLI and the app are signed and pass `codesign --verify --deep --strict`; notarization submitted, result pending.
 
 ## Before this branch, on main (79f2882, CI green)
 `init` creates the home 0700 and `keyfile.json` 0600. The daemon repairs an open home it owns (and logs it); it refuses only when another user owns something in it. `doctor` reports the same decision.

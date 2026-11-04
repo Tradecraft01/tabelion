@@ -12,7 +12,10 @@ You need Rust and the Xcode command-line tools. If `cargo --version` says "comma
 git clone https://github.com/Tradecraft01/tabelion && cd tabelion
 cargo install --path crates/tabelion-cli
 cargo install --path crates/tabelion-ledger --bin tabelion-verify
+scripts/sign-cli.sh   # optional: signs both if you have a Developer ID; otherwise does nothing
 ```
+
+**Developers with a Developer ID.** Run `scripts/sign-cli.sh` after every `cargo install` (or `scripts/sign-cli.sh --install`, which does both). A signed `tabelion` is trusted by its identifier and team, not by its exact bytes, so rebuilds stop re-triggering Keychain prompts: you choose *Always Allow* once more, the first time after signing, and then never again. It uses the first "Developer ID Application" identity in your keychains; set `TABELION_SIGN_IDENTITY` to pick another (name or SHA-1). Without an identity it prints a note and leaves the binaries unsigned.
 
 Now check that your shell finds it:
 
@@ -94,14 +97,22 @@ In Claude Desktop:
 
 **With the Tabelion app** (menu bar, the door icon): the approval prompt opens by itself. It shows who asks, why (in the agent's words), what it could do, the labels and for how long. Tap a label to leave it out, then **Allow for 10 min**, **Allow once** (until Claude disconnects, at most an hour; also with labels left out) or **Deny**. Closing the prompt leaves the request waiting; the menu-bar badge counts what's waiting.
 
-Build and open the app (until signed builds ship):
+Build and open the app:
 
 ```sh
 cargo install tauri-cli --version '^2'
-cd apps/desktop && cargo tauri build --bundles app && open ../../target/release/bundle/macos/Tabelion.app
+apps/desktop/packaging/package-macos.sh && open target/release/bundle/macos/Tabelion.app
 ```
 
-Unsigned builds make macOS ask again for Keychain access after each rebuild; choose *Always Allow* (see Troubleshooting).
+With a Developer ID identity in your keychain, the script signs the bundled CLI and the app (hardened runtime, secure timestamp), notarizes both the app and the `.dmg` through the notarytool profile `tabelion-notary`, staples them and checks them with `spctl`. Settings, all optional:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TABELION_SIGN_IDENTITY` | first "Developer ID Application" identity | codesigning identity, name or SHA-1 |
+| `TABELION_NOTARY_PROFILE` | `tabelion-notary` | profile made once with `xcrun notarytool store-credentials tabelion-notary` |
+| `TABELION_NOTARIZE` | `1` | `0` signs without notarizing (faster local builds) |
+
+Without an identity the app is unsigned, and macOS asks again for Keychain access after each rebuild; choose *Always Allow* (see Troubleshooting).
 
 **From Terminal** (works with or without the app):
 
@@ -192,7 +203,7 @@ Both apps can be open at once: they share one background process (the Tabelion d
 ## Troubleshooting
 
 - **Something doesn't work.** Run `tabelion doctor`; it names the problem and the fix.
-- **macOS keeps asking for Keychain access.** Development builds (`cargo install`, `cargo build`, `cargo tauri build`) are unsigned. macOS trusts the exact binary you allowed, so after each rebuild it asks **once** per program (the `tabelion` command, its background daemon, the app). Choose **Always Allow** and it stops asking until the next rebuild. Each run reads the Keychain at most once, so one command never asks twice. `tabelion keychain status` says whether the current binary is trusted, without asking. Shipped builds are signed (Phase 3) and keep their trust across updates.
+- **macOS keeps asking for Keychain access.** Unsigned builds (`cargo install`, `cargo build`, `cargo tauri build` without signing) are trusted by their exact bytes, so after each rebuild macOS asks **once** per program (the `tabelion` command, its background daemon, the app). Choose **Always Allow** and it stops asking until the next rebuild. Each run reads the Keychain at most once, so one command never asks twice. `tabelion keychain status` says whether the current binary is trusted, without asking. Signed builds (`scripts/sign-cli.sh`, `package-macos.sh`, shipped releases) keep their trust across rebuilds and updates.
 - **An app connected before this quickstart, or lost its entry.** `tabelion agent rekey claude-desktop --install claude-desktop` writes a fresh key into its settings. The old key stops working and the agent's grants stay.
 - **Disconnect an app.** `tabelion uninstall claude-desktop` removes only the Tabelion entry and restores the backup when nothing else changed.
 - **Claude Desktop logs** are in `~/Library/Logs/Claude/` (files starting with `mcp`).
