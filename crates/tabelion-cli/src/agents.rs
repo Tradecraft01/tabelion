@@ -452,9 +452,9 @@ pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
         },
         2,
     )?;
-    if a.has("once") && (a.has("ttl") || a.has("labels")) {
+    if a.has("once") && a.has("ttl") {
         return Err(crate::args::usage(
-            "--once lasts for the client's session (at most an hour); it takes no --ttl or --labels",
+            "--once lasts for the client's session (at most an hour); it takes no --ttl",
         ));
     }
     let prefix = a.need(1, "request id (see `tabelion requests`)")?;
@@ -465,7 +465,8 @@ pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
         serde_json::from_value(o.call(json!({"op": "pending"})).await?["requests"].take())?;
     let r = by_prefix(&p, |r| r.request_id.to_string(), prefix, "pending request")?;
     let op = if approve && a.has("once") {
-        json!({"op": "decide", "request_id": r.request_id, "decision": {"allow_once": {}}})
+        json!({"op": "decide", "request_id": r.request_id,
+               "decision": {"allow_once": {"labels": labels}}})
     } else if approve {
         json!({"op": "approve", "request_id": r.request_id, "ttl_secs": ttl, "labels": labels})
     } else {
@@ -478,7 +479,7 @@ pub async fn decide_cmd(dir: &Path, a: &Args, approve: bool) -> Result<()> {
             "Approved once. Grant {}: {who} may {} memories labelled {} until it disconnects (at most {}). It can retry now.",
             short(&g),
             ops_str(&d.request.ops),
-            labels_str(&d.request.labels),
+            labels_str(d.labels.as_deref().unwrap_or(&d.request.labels)),
             span(i64::try_from(d.ttl_secs.unwrap_or(0)).unwrap_or(i64::MAX))
         ),
         Some(g) => println!(

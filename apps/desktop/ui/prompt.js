@@ -29,14 +29,13 @@ function renderButtons() {
   const locked = !state.unlocked;
   $("allow").textContent = `Allow for ${shortSpan(current.ttl_secs)}`;
   $("allow").disabled = locked || kept.size === 0;
-  // "Allow once" grants the labels as asked (ADR-0012); with labels left out, allow for a time.
-  $("once").disabled = locked || narrowed();
+  $("once").disabled = locked || kept.size === 0;
   if (locked) {
     clear($("hint"), "Unlock Tabelion to allow. ", h("button", { class: "link", onclick: () => invoke("show_main", { section: "unlock" }) }, "Unlock…"));
   } else if (kept.size === 0) {
     $("hint").textContent = "Keep at least one label, or deny.";
   } else if (narrowed()) {
-    $("hint").textContent = `Only ${[...kept].join(", ")}. Allow once uses the labels as asked.`;
+    $("hint").textContent = `Only ${[...kept].join(", ")}.`;
   } else {
     $("hint").textContent = "";
   }
@@ -95,7 +94,7 @@ async function answer(decision) {
 }
 
 $("deny").addEventListener("click", () => answer("deny"));
-$("once").addEventListener("click", () => answer({ allow_once: {} }));
+$("once").addEventListener("click", () => answer({ allow_once: narrowed() ? { labels: [...kept] } : {} }));
 $("allow").addEventListener("click", () => {
   const labels = narrowed() ? [...kept] : null;
   answer({ allow: { ttl_secs: current.ttl_secs, labels } });

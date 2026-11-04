@@ -368,7 +368,12 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// "Allow once": only while the requesting connection is open; the grant is bound to it.
-async fn allow_once<S>(shared: &Arc<Shared<S>>, id: u64, request_id: uuid::Uuid) -> Reply
+async fn allow_once<S>(
+    shared: &Arc<Shared<S>>,
+    id: u64,
+    request_id: uuid::Uuid,
+    labels: Option<Vec<tabelion_core::Label>>,
+) -> Reply
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
 {
@@ -390,7 +395,10 @@ where
             "the requesting client is no longer connected; allow it for a time instead",
         );
     };
-    let d = match door.owner_decide(request_id, OwnerDecision::Once).await {
+    let d = match door
+        .owner_decide(request_id, OwnerDecision::Once { labels })
+        .await
+    {
         Ok(d) => d,
         Err(e) => return from_door(id, e),
     };
@@ -490,12 +498,14 @@ where
 }
 
 /// Lock or unlock: the marker file first when locking fails closed (the door locks even if
-/// the marker can't be written), and is removed before unlocking.
-fn set_lock<S>(shared: &Arc<Shared<S>>, locked: bool) -> Result<Value, DoorError>
+/// the marker can't be written), and is removed before unlocking. A change is an owner ledger
+/// entry (`Locked`/`Unlocked`); locking an already locked door records nothing.
+async fn set_lock<S>(shared: &Arc<Shared<S>>, locked: bool) -> Result<Value, DoorError>
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
 {
     let marker = shared.opts.home.join(LOCKED);
+    let changed = shared.door.is_locked() != locked;
     if locked {
         shared.door.set_locked(true);
         use std::os::unix::fs::OpenOptionsExt;
@@ -514,7 +524,10 @@ where
         }
         shared.door.set_locked(false);
     }
-    tracing::info!(locked, "lock changed");
+    if changed {
+        shared.door.owner_record_lock(locked).await?;
+    }
+    tracing::info!(locked, changed, "lock set");
     let _ = shared.app_events.send(Event::Lock { locked });
     Ok(json!({"locked": locked}))
 }
@@ -573,8 +586,8 @@ where
             .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
         OpCall::Decide {
             request_id,
-            decision: DecisionMsg::AllowOnce {},
-        } => return allow_once(shared, id, request_id).await,
+            decision: DecisionMsg::AllowOnce { labels },
+        } => return allow_once(shared, id, request_id, labels).await,
         OpCall::Import { items } => {
             if items.len() > 1000 {
                 return err(id, "invalid", "at most 1000 candidates per call");
@@ -616,8 +629,8 @@ where
                 .await
                 .map(|n| json!({"flagged": n}))
         }
-        OpCall::Lock => set_lock(shared, true),
-        OpCall::Unlock => set_lock(shared, false),
+        OpCall::Lock => set_lock(shared, true).await,
+        OpCall::Unlock => set_lock(shared, false).await,
         OpCall::Pending => {
             let v = door.vault().read().await;
             requests::pending(&v, &door.space()).await.map(|p| {

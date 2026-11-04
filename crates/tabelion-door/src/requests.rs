@@ -48,7 +48,11 @@ pub enum OwnerDecision {
     },
     /// "Allow once": a session grant bound to the requesting connection (ADR-0012), for
     /// `min(requested TTL, 3600 s)`. The caller checks that connection is still open.
-    Once,
+    /// `labels` may narrow (never widen) the requested labels; the grant carries them.
+    Once {
+        /// Non-empty subset of the requested labels, if any.
+        labels: Option<Vec<Label>>,
+    },
     /// Refuse.
     Deny,
 }
@@ -219,19 +223,20 @@ where
             tracing::info!(approved = false, "grant request decided");
             Ok(out)
         }
-        OwnerDecision::Once if request.session.is_none() => Err(DoorError::Config(
+        OwnerDecision::Once { .. } if request.session.is_none() => Err(DoorError::Config(
             "this request did not come over a live connection; allow it for a time instead".into(),
         )),
-        OwnerDecision::Once | OwnerDecision::Approve { .. } => {
+        OwnerDecision::Once { .. } | OwnerDecision::Approve { .. } => {
             let (ttl_secs, labels, scope) = match decision {
                 OwnerDecision::Approve { ttl_secs, labels } => {
                     (ttl_secs, labels, GrantScope::Standing)
                 }
-                _ => (
+                OwnerDecision::Once { labels } => (
                     Some(request.ttl_secs.min(SESSION_MAX_TTL_SECS)),
-                    None,
+                    labels,
                     GrantScope::Session,
                 ),
+                OwnerDecision::Deny => unreachable!("handled above"),
             };
             let ttl = match ttl_secs {
                 Some(t) if t == 0 || t > request.ttl_secs => {

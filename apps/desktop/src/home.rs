@@ -44,6 +44,8 @@ pub struct Settings {
     pub auto_lock_minutes: u32,
     /// Lock when the computer sleeps.
     pub lock_on_sleep: bool,
+    /// Lock when the screen locks.
+    pub lock_on_screen_lock: bool,
     /// Start the app at login.
     pub launch_at_login: bool,
 }
@@ -53,6 +55,7 @@ impl Default for Settings {
         Self {
             auto_lock_minutes: 60,
             lock_on_sleep: true,
+            lock_on_screen_lock: true,
             launch_at_login: false,
         }
     }
@@ -126,6 +129,7 @@ mod tests {
         let s = Settings {
             auto_lock_minutes: 15,
             lock_on_sleep: false,
+            lock_on_screen_lock: false,
             launch_at_login: true,
         };
         s.save(d.path()).expect("save");
@@ -138,6 +142,10 @@ mod tests {
         std::fs::write(d.path().join("app.json"), r#"{"auto_lock_minutes": 5}"#).expect("w");
         assert_eq!(Settings::load(d.path()).auto_lock_minutes, 5);
         assert!(Settings::load(d.path()).lock_on_sleep);
+        assert!(
+            Settings::load(d.path()).lock_on_screen_lock,
+            "older app.json: on by default"
+        );
     }
 
     #[test]

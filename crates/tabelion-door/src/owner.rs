@@ -191,9 +191,10 @@ where
         let r = &d.request;
         let ch = match d.scope {
             GrantScope::Standing => terms_hash(&r.labels, &r.ops, r.ttl_secs, &r.limits),
+            // The labels granted: the request's unless the owner narrowed them.
             GrantScope::Session => hash(
-                &serde_json::to_vec(&json!({"labels": r.labels, "ops": r.ops, "ttl": r.ttl_secs,
-                    "limits": r.limits, "scope": "session"}))
+                &serde_json::to_vec(&json!({"labels": d.labels.as_ref().unwrap_or(&r.labels),
+                    "ops": r.ops, "ttl": r.ttl_secs, "limits": r.limits, "scope": "session"}))
                 .unwrap_or_default(),
             ),
         };
@@ -454,6 +455,23 @@ where
         )?;
         self.refresh_packs_in_background();
         Ok(new)
+    }
+
+    /// Record that the owner locked or unlocked Tabelion (ADR-0014; ledger ops 20/21, actor
+    /// owner). The lock itself is runtime state, not an event.
+    pub async fn owner_record_lock(self: &Arc<Self>, locked: bool) -> Result<(), DoorError> {
+        let owner = self.vault().read().await.owner();
+        let (op, what) = if locked {
+            (Op::Locked, "locked")
+        } else {
+            (Op::Unlocked, "unlocked")
+        };
+        self.owner_record(
+            owner,
+            op,
+            Vec::new(),
+            hash(format!("tabelion.v1/{what}").as_bytes()),
+        )
     }
 
     /// Replace the redaction policy's flagged strings (`PolicySet "redaction"`; ledger

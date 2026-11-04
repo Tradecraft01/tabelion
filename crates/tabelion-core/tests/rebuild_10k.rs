@@ -97,8 +97,12 @@ async fn ten_thousand_events_rebuild_equal_and_fast() {
         .collect();
     assert_eq!(hits, live_hits);
     eprintln!("rebuild of {head} events took {elapsed:?}");
+    // The 2 s budget is for release builds; unoptimised debug builds on shared CI runners get
+    // 5 s (SPEC-07 review: a 2.3 s debug run on GitHub Actions failed a commit that didn't touch
+    // rebuild).
+    let budget = if cfg!(debug_assertions) { 5.0 } else { 2.0 };
     assert!(
-        elapsed.as_secs_f64() < 2.0,
-        "rebuild took {elapsed:?} (budget 2 s)"
+        elapsed.as_secs_f64() < budget,
+        "rebuild took {elapsed:?} (budget {budget} s)"
     );
 }

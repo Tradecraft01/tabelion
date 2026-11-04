@@ -487,7 +487,7 @@ async fn daemon_start_revokes_session_grants_left_by_a_previous_run() {
         .and_then(|s| s.parse().ok())
         .expect("id");
     f.door
-        .owner_decide(rid, OwnerDecision::Once)
+        .owner_decide(rid, OwnerDecision::Once { labels: None })
         .await
         .expect("once");
     assert_eq!(
@@ -580,13 +580,20 @@ async fn lock_fails_closed_is_recorded_persists_and_is_pushed_to_apps() {
     }
     let c = chain(&f).await;
     let new: Vec<_> = c.entries().iter().skip(before).collect();
-    assert_eq!(new.len(), 5, "one entry per refused call");
+    // The switch is the owner's entry; then one entry per refused call.
+    assert_eq!(new.len(), 6, "lock + one entry per refused call");
+    assert_eq!(new[0].op, tabelion_ledger::Op::Locked);
+    assert_eq!(new[0].actor.kind, tabelion_ledger::ActorKind::Member);
     let locked_hash =
         libsodium_rs::crypto_hash::sha256::hash(b"tabelion.v1/refused/search_context/locked");
-    assert!(new
+    assert!(new[1..]
         .iter()
         .all(|e| e.op == tabelion_ledger::Op::AccessDenied));
-    assert_eq!(new[0].content_hash, locked_hash);
+    assert_eq!(new[1].content_hash, locked_hash);
+    // Locking again changes nothing and records nothing.
+    app.call(9, json!({"op": "lock"})).await;
+    let _ = app.recv().await;
+    assert_eq!(chain(&f).await.len(), c.len());
     assert!(
         f.door.pending_requests().is_empty(),
         "no request while locked"
@@ -600,6 +607,15 @@ async fn lock_fails_closed_is_recorded_persists_and_is_pushed_to_apps() {
         json!({"event": "lock", "locked": false})
     );
     assert!(!home.join(tabelion_door::daemon::LOCKED).exists());
+    let c = chain(&f).await;
+    let last = c.entries().last().expect("entry");
+    assert_eq!(
+        (last.op, last.actor.kind),
+        (
+            tabelion_ledger::Op::Unlocked,
+            tabelion_ledger::ActorKind::Member
+        )
+    );
     assert_eq!(
         tool(
             &mut door,
@@ -751,4 +767,71 @@ async fn relabel_keeps_lineage_and_redaction_policy_is_set_by_the_owner() {
         .call(4, json!({"op": "set_redaction", "flagged": ["  "]}))
         .await;
     assert_eq!(r["err"]["code"], "invalid");
+}
+
+/// SPEC-07 review: "allow once" may narrow the labels; the grant carries the narrowed set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_once_with_narrowed_labels() {
+    let (f, home, _task, key) = start(Duration::from_secs(60)).await;
+    f.clock.set(wall_ms());
+    let mut door = mcp(&home, &key, json!([])).await;
+    let ask = json!({"labels": ["food", "health"], "ops": {"read": true}, "ttl": 600});
+    let rid = tool(&mut door, 1, "request_grant", ask.clone()).await["request_id"].clone();
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    // Widening is refused.
+    let r = app
+        .call(
+            1,
+            json!({"op": "decide", "request_id": rid,
+                   "decision": {"allow_once": {"labels": ["contact"]}}}),
+        )
+        .await;
+    assert_eq!(r["err"]["code"], "invalid", "{r}");
+    let d = app
+        .call(
+            2,
+            json!({"op": "decide", "request_id": rid,
+                   "decision": {"allow_once": {"labels": ["health"]}}}),
+        )
+        .await;
+    assert_eq!(d["ok"]["scope"], "session", "{d}");
+    assert_eq!(d["ok"]["labels"], json!(["health"]));
+    let g = session_grants(&f).await;
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].labels, vec![l("health")]);
+    // Served within the narrowed set only.
+    assert_eq!(
+        tool(
+            &mut door,
+            2,
+            "search_context",
+            json!({"query": "penicillin"})
+        )
+        .await["count"],
+        1
+    );
+    let r = tool(
+        &mut door,
+        3,
+        "search_context",
+        json!({"query": "tea", "labels": ["food"]}),
+    )
+    .await;
+    assert_eq!(r["reason"], "label_not_granted", "{r}");
+    // The ledger entry hashes the narrowed terms.
+    let c = chain(&f).await;
+    let e = c
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| e.op == tabelion_ledger::Op::GrantIssued)
+        .expect("issued");
+    let want = libsodium_rs::crypto_hash::sha256::hash(
+        &serde_json::to_vec(
+            &json!({"labels": ["health"], "ops": {"read": true, "write": false, "act": false},
+            "ttl": 600, "limits": tabelion_core::Limits::default(), "scope": "session"}),
+        )
+        .expect("json"),
+    );
+    assert_eq!(e.content_hash, want);
 }

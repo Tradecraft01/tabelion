@@ -331,6 +331,7 @@ async function settings() {
     h("div", { class: "card" },
       h("div", { class: "row" }, "Lock Tabelion ", minutes),
       check("lock_on_sleep", "Lock when the computer sleeps"),
+      check("lock_on_screen_lock", "Lock when the screen locks"),
       h("p", { class: "muted small", style: "margin:6px 0 0" }, "While locked, every agent call is refused and recorded.")),
     h("h2", {}, "Start"),
     h("div", { class: "card" }, check("launch_at_login", "Open Tabelion at login")),

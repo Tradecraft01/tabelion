@@ -1,5 +1,5 @@
 # ADR 0014 — Lock (`locked` refusal) and the app's protocol additions
-Date: 2026-11-04 · Status: proposed (SPEC-07, awaiting review) · Touches: NEVER-BREAK §5 (door: new refusal reason, additive), §3 (no new ledger op; uses existing codes)
+Date: 2026-11-04 · Status: accepted (2026-11-04, SPEC-07 review; items 5–6 directed at review) · Touches: NEVER-BREAK §5 (door: new refusal reason, additive), §3 (ledger op codes 20, 21, additive)
 
 ## Context
 SPEC-07 acceptance: "after lock, door calls fail closed (`locked`) and are recorded as such". The daemon (ADR-0011) holds the keys and serves every door, so a lock that only hides the app's windows would leave agents served. The app also needs to know when a request is decided elsewhere (CLI) so its prompt can close, and the Context and Settings screens need two owner writes the protocol lacked: relabel an accepted memory, and set the redaction policy.
@@ -14,11 +14,14 @@ SPEC-07 acceptance: "after lock, door calls fail closed (`locked`) and are recor
    - app events `{"event":"decided","request_id","approved"}` (after any owner channel decides) and `{"event":"lock","locked"}`.
    The app role may now also `lock` and `unlock`; everything else still requires the owner role.
 4. **Unlock needs the unlock key on the client side** (Keychain or passphrase in the app; `tabelion unlock` does the same). The daemon itself does not authenticate `unlock`: the owner channel trusts any process of the user (SECURITY known limitation, v0.2 peer credentials + app token).
+5. **Lock and unlock are ledger entries** (review): ops 20 `Locked` and 21 `Unlocked`, actor `Member(owner)`, `object_ids = []`, `content_hash = SHA-256("tabelion.v1/locked" | "tabelion.v1/unlocked")`. Only a change is recorded (locking a locked door adds nothing); a daemon starting locked from the marker records nothing. Codes are appended under ADR-0008 §4 and pinned by the serialization fixture test.
+6. **"Allow once" may narrow labels** (review): `{"allow_once": {"labels": [...]}}`, a non-empty subset of the requested labels (`labels` omitted = as asked, so the v1 wire form is unchanged). The session grant carries the narrowed set; its ledger `content_hash` covers the labels granted (identical to before when not narrowed).
+7. **Version unchanged.** All of the above stays `tabelion.ipc.v1` / `tabelion.v1` (additive); the protocol is documented in `docs/door/ipc.v1.md`.
 
 ## Consequences
 - The lock protects against agents acting while the owner is away; it does not protect against other processes of the same user (they could send `unlock`, as they can already send `approve`).
-- Lock and unlock are not ledger entries: the record shows the refusals, not the switch. A `Locked`/`Unlocked` op pair would be additive (ADR-0008 §4) if review wants it.
-- Auto-lock (idle, sleep) is decided by the app; with the app closed, nothing locks automatically (the CLI `tabelion lock` still works).
+- The record shows both the switch (ops 20/21) and every refusal while locked. Verifiers built before op 20 read them as `Other(20)`/`Other(21)` and still verify.
+- Auto-lock (idle, sleep, screen lock) is decided by the app; with the app closed, nothing locks automatically (the CLI `tabelion lock` still works).
 
 ## Migration path
-None needed: no data format changes. Old clients never see `locked` unless the owner locks; old apps ignore the new events.
+None needed: no event-schema or ledger-format change (ops 20/21 are appended codes). Old clients never see `locked` unless the owner locks; old apps ignore the new events.

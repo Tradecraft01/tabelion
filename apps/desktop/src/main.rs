@@ -215,7 +215,7 @@ async fn on_link_event(app: &AppHandle, ev: LinkEvent) {
 }
 
 /// Auto-lock: after the idle time (keyboard/mouse; or time since the app was last used where
-/// the OS doesn't say), and on sleep.
+/// the OS doesn't say), on sleep and on screen lock (each configurable).
 async fn watch_idle(app: AppHandle) {
     let mut sleep = idle::SleepWatch::default();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -231,6 +231,11 @@ async fn watch_idle(app: AppHandle) {
         let s = m(&core.settings).clone();
         if slept && s.lock_on_sleep {
             tracing::info!("slept: locking");
+            let _ = lock_all(&app).await;
+            continue;
+        }
+        if s.lock_on_screen_lock && idle::screen_locked() == Some(true) {
+            tracing::info!("screen locked: locking");
             let _ = lock_all(&app).await;
             continue;
         }

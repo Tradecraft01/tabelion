@@ -282,8 +282,13 @@ pub enum DecisionMsg {
         labels: Option<Vec<Label>>,
     },
     /// Allow for the requesting client's connection only: a session grant ending on
-    /// disconnect or after `min(requested, 3600 s)` (ADR-0012).
-    AllowOnce {},
+    /// disconnect or after `min(requested, 3600 s)` (ADR-0012), optionally for a narrower
+    /// subset of the requested labels (SPEC-07 review; additive, omitted when absent).
+    AllowOnce {
+        /// Non-empty subset of the requested labels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<Vec<Label>>,
+    },
     /// Refuse.
     Deny,
 }
@@ -329,7 +334,16 @@ mod tests {
         );
         for (d, want) in [
             (json!("deny"), DecisionMsg::Deny),
-            (json!({"allow_once": {}}), DecisionMsg::AllowOnce {}),
+            (
+                json!({"allow_once": {}}),
+                DecisionMsg::AllowOnce { labels: None },
+            ),
+            (
+                json!({"allow_once": {"labels": ["food"]}}),
+                DecisionMsg::AllowOnce {
+                    labels: Some(vec![Label::new("food").expect("l")]),
+                },
+            ),
             (
                 json!({"allow": {"ttl_secs": 60, "labels": ["food"]}}),
                 DecisionMsg::Allow {
