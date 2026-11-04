@@ -1,0 +1,37 @@
+[package]
+name = "tabelion-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tabelion menu-bar app: the approval prompt, the record, context and agents"
+default-run = "tabelion-desktop"
+
+[lib]
+name = "tabelion_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tabelion-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+tabelion-core = { path = "../../crates/tabelion-core" }
+tabelion-door = { path = "../../crates/tabelion-door" }
+tabelion-ledger = { path = "../../crates/tabelion-ledger" }
+tauri = { version = "2.12", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.8"
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
+uuid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }

@@ -1,0 +1,472 @@
+//! SPEC-07 acceptance, headless: a real daemon (in process, on a real socket), a real agent
+//! speaking MCP over its door connection, and the app's own link, session and views. What the
+//! Tauri shell adds on top is drawing and buttons that call exactly these functions.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tabelion_core::{MemoryType, NewMemory, Provenance, Setup, SqliteStore, Vault};
+use tabelion_desktop::link::{owner_call, Link, LinkEvent};
+use tabelion_desktop::session::Session;
+use tabelion_desktop::views;
+use tabelion_door::ipc::SOCKET;
+use tabelion_door::{AppNotifier, DaemonOptions, Door, DoorConfig, DoorOptions};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+const PASS: &str = "correct horse battery";
+const SECRET: &str = "Ana's phone is 600 123 456";
+
+struct Home {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+    key: String,
+}
+
+/// `tabelion init` + `agent add claude-desktop` + one `contact` memory, then a daemon.
+async fn home_with_daemon() -> Home {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = tmp.path().join(".tabelion");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let setup = Setup::with_passphrase(PASS.as_bytes()).expect("setup");
+    let store =
+        SqliteStore::open_with_master(dir.join("vault.db"), &setup.master_key).expect("store");
+    let mut v = Vault::init(store, &setup).await.expect("init");
+    std::fs::write(
+        dir.join("keyfile.json"),
+        setup.key_file.to_json().expect("kf"),
+    )
+    .expect("write kf");
+    let sp = v.personal_space();
+    let id = v
+        .propose_memory(
+            &sp,
+            NewMemory {
+                memory_type: MemoryType::Fact,
+                content: SECRET.into(),
+                labels: vec![tabelion_core::Label::new("contact").expect("l")],
+                provenance: Provenance {
+                    source: "manual".into(),
+                    actor: v.owner().to_string(),
+                    ts: 1,
+                    derivation: "verbatim".into(),
+                    origin_ref: None,
+                    supersedes: None,
+                },
+                confidence: 1.0,
+            },
+        )
+        .await
+        .expect("propose");
+    v.accept_memory(&sp, id).await.expect("accept");
+    let mut cfg = DoorConfig::default();
+    let (_, key) = cfg.add_agent("claude-desktop").expect("agent");
+    cfg.save(&dir.join("door.json")).expect("save");
+    start_daemon(&dir, v).await;
+    Home {
+        _tmp: tmp,
+        dir,
+        key,
+    }
+}
+
+async fn start_daemon(dir: &Path, v: Vault<SqliteStore>) {
+    let notifier = Arc::new(AppNotifier::default());
+    let door = Door::open(
+        v,
+        DoorOptions {
+            approver: Arc::clone(&notifier) as Arc<dyn tabelion_door::Approver>,
+            ..DoorOptions::default()
+        },
+    )
+    .await
+    .expect("door");
+    let home = dir.to_path_buf();
+    tokio::spawn(async move {
+        tabelion_door::daemon::run(
+            door,
+            &notifier,
+            DaemonOptions {
+                home,
+                idle: Duration::from_secs(600),
+            },
+        )
+        .await
+    });
+    for _ in 0..400 {
+        if UnixStream::connect(dir.join(SOCKET)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("daemon did not start");
+}
+
+/// Claude Desktop's door: MCP over the socket with its agent identity.
+struct Agent {
+    r: BufReader<tokio::net::unix::OwnedReadHalf>,
+    w: tokio::net::unix::OwnedWriteHalf,
+    next: u64,
+}
+
+impl Agent {
+    async fn connect(h: &Home) -> Self {
+        let s = UnixStream::connect(h.dir.join(SOCKET))
+            .await
+            .expect("connect");
+        let (r, w) = s.into_split();
+        let mut a = Self {
+            r: BufReader::new(r),
+            w,
+            next: 1,
+        };
+        a.send(json!({"v": 1, "hello": {"role": "door", "agent": "claude-desktop", "key": h.key}}))
+            .await;
+        assert!(a.recv().await["welcome"].is_object());
+        a.send(
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "claude-desktop", "version": "0"}}}),
+        )
+        .await;
+        a.recv().await;
+        a.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        a
+    }
+    async fn send(&mut self, v: Value) {
+        self.w
+            .write_all(format!("{v}\n").as_bytes())
+            .await
+            .expect("write");
+    }
+    async fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), self.r.read_line(&mut line))
+            .await
+            .expect("timely")
+            .expect("read");
+        serde_json::from_str(&line).expect("json")
+    }
+    async fn tool(&mut self, name: &str, args: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}}))
+            .await;
+        loop {
+            let m = self.recv().await;
+            if m["id"] == id {
+                return m["result"]["structuredContent"].clone();
+            }
+        }
+    }
+}
+
+async fn next_event(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> LinkEvent {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("event in time")
+        .expect("link alive")
+}
+
+async fn record_of(
+    h: &Home,
+    s: &Session,
+) -> (views::RecordView, Vec<tabelion_ledger::LedgerEntry>) {
+    owner_call(&h.dir, json!({"op": "flush"}))
+        .await
+        .expect("flush");
+    let v = s.reader().await.expect("reader");
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    let pk = tabelion_ledger::Signer::public_key(v.signer());
+    let chain = tabelion_door::load_chain(v.store(), &views::space(&cfg, &v), &[pk])
+        .await
+        .expect("verified")
+        .expect("chain");
+    let entries = chain.entries().to_vec();
+    (
+        views::record(&entries, &cfg, tabelion_desktop::now_ms(), 0),
+        entries,
+    )
+}
+
+fn unlocked(h: &Home) -> Session {
+    let mut s = Session::new(&h.dir).expect("session");
+    s.with_passphrase(PASS).expect("unlock");
+    s
+}
+
+/// Day-2 scenario: Claude Desktop requests `contact` → the prompt has it within 1 s → Allow
+/// 10 min → the next search succeeds → the record shows all of it, with no memory text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn day_two_request_prompt_allow_search_record() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let link = Link::start(h.dir.clone(), tx);
+    assert_eq!(
+        next_event(&mut rx).await,
+        LinkEvent::Up {
+            locked: false,
+            pending: vec![]
+        }
+    );
+    let mut agent = Agent::connect(&h).await;
+    assert_eq!(
+        agent
+            .tool("search_context", json!({"query": "phone"}))
+            .await["reason"],
+        "no_grant"
+    );
+    let asked = Instant::now();
+    let r = agent
+        .tool(
+            "request_grant",
+            json!({"labels": ["contact"], "ops": {"read": true}, "ttl": 600,
+                   "reason": "to text Ana"}),
+        )
+        .await;
+    assert_eq!(r["status"], "pending", "{r}");
+    let LinkEvent::Request(req) = next_event(&mut rx).await else {
+        panic!("expected a request")
+    };
+    let shown_after = asked.elapsed();
+    assert!(
+        shown_after < Duration::from_secs(1),
+        "prompt after {shown_after:?}"
+    );
+    assert_eq!(req.agent, "claude-desktop");
+    assert_eq!(req.labels[0].as_str(), "contact");
+    assert_eq!(
+        (req.ttl_secs, req.reason.as_deref()),
+        (600, Some("to text Ana"))
+    );
+
+    let d = link
+        .call(json!({"op": "decide", "request_id": req.request_id,
+                     "decision": {"allow": {"ttl_secs": 600}}}))
+        .await
+        .expect("decide");
+    assert_eq!(d["approved"], true, "{d}");
+    assert_eq!(
+        next_event(&mut rx).await,
+        LinkEvent::Decided {
+            request_id: req.request_id,
+            approved: true
+        }
+    );
+    let r = agent
+        .tool("search_context", json!({"query": "phone"}))
+        .await;
+    assert_eq!(r["count"], 1, "{r}");
+
+    let (rec, _) = record_of(&h, &s).await;
+    assert_eq!(rec.agents, 1);
+    assert_eq!(rec.week.reads, 1);
+    assert_eq!(rec.week.denied, 1);
+    assert_eq!(rec.week.requests, 1);
+    assert!(rec.week.owner >= 1, "the owner's approval is an entry");
+    let row = rec
+        .rows
+        .iter()
+        .find(|r| r.actor == "claude-desktop")
+        .expect("agent row");
+    assert_eq!((row.counts.reads, row.counts.denied), (1, 1));
+    // No memory text anywhere in the record view or its entries.
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    let (_, entries) = record_of(&h, &s).await;
+    let detail = views::entries(&entries, &cfg, &row.actor_key, &row.day, 0);
+    assert_eq!(
+        detail.len() as u64,
+        row.counts.reads + row.counts.denied + row.counts.requests
+    );
+    let all = serde_json::to_string(&(&rec, &detail)).expect("json");
+    for needle in ["Ana", "600 123", "phone", "to text"] {
+        assert!(!all.contains(needle), "record leaks {needle:?}");
+    }
+    // The decision is in Requests, newest first.
+    let v = s.reader().await.expect("reader");
+    let dec = views::decided(&v, &cfg, 10).await.expect("decided");
+    assert!(dec[0].approved && dec[0].request_id == req.request_id && !dec[0].once);
+}
+
+/// App closed: the request stays pending, the CLI's approve works, and the app on relaunch
+/// shows it as decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_closed_request_stays_pending_cli_approves_relaunch_shows_decided() {
+    let h = home_with_daemon().await;
+    let mut agent = Agent::connect(&h).await;
+    let r = agent
+        .tool(
+            "request_grant",
+            json!({"labels": ["contact"], "ops": {"read": true}, "ttl": 600}),
+        )
+        .await;
+    let rid = r["request_id"].clone();
+    let p = owner_call(&h.dir, json!({"op": "pending"}))
+        .await
+        .expect("pending");
+    assert_eq!(p["requests"][0]["request_id"], rid);
+
+    // A relaunched app sees it waiting.
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _link = Link::start(h.dir.clone(), tx);
+        let LinkEvent::Up { pending, .. } = next_event(&mut rx).await else {
+            panic!("up")
+        };
+        assert_eq!(
+            serde_json::to_value(pending[0].request_id).expect("id"),
+            rid
+        );
+    }
+    // App closed again; `tabelion approve` is this owner op.
+    owner_call(&h.dir, json!({"op": "approve", "request_id": rid}))
+        .await
+        .expect("approve");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _link = Link::start(h.dir.clone(), tx);
+    let LinkEvent::Up { pending, .. } = next_event(&mut rx).await else {
+        panic!("up")
+    };
+    assert!(pending.is_empty());
+    let s = unlocked(&h);
+    let v = s.reader().await.expect("reader");
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    let dec = views::decided(&v, &cfg, 10).await.expect("decided");
+    assert_eq!(serde_json::to_value(dec[0].request_id).expect("id"), rid);
+    assert!(dec[0].approved);
+    assert_eq!(
+        agent
+            .tool("search_context", json!({"query": "phone"}))
+            .await["count"],
+        1
+    );
+}
+
+/// Lock from the app: door calls fail closed (`locked`) and are recorded as such; the CLI's
+/// lock reaches the app too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_fails_door_calls_closed_and_records_them() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let link = Link::start(h.dir.clone(), tx);
+    next_event(&mut rx).await;
+    let mut agent = Agent::connect(&h).await;
+    let (before, _) = record_of(&h, &s).await;
+
+    link.call(json!({"op": "lock"})).await.expect("lock");
+    assert_eq!(next_event(&mut rx).await, LinkEvent::Lock(true));
+    for (tool, args) in [
+        ("search_context", json!({"query": "phone"})),
+        (
+            "request_grant",
+            json!({"labels": ["contact"], "ops": {"read": true}, "ttl": 60}),
+        ),
+    ] {
+        assert_eq!(
+            agent.tool(tool, args).await,
+            json!({"error": "access_denied", "reason": "locked"})
+        );
+    }
+    let (after, _) = record_of(&h, &s).await;
+    assert_eq!(after.week.denied, before.week.denied + 2);
+    assert_eq!(
+        after.week.requests, before.week.requests,
+        "no request while locked"
+    );
+
+    // `tabelion unlock` from a terminal: the app hears it.
+    owner_call(&h.dir, json!({"op": "unlock"}))
+        .await
+        .expect("unlock");
+    assert_eq!(next_event(&mut rx).await, LinkEvent::Lock(false));
+    assert_eq!(
+        agent
+            .tool("search_context", json!({"query": "phone"}))
+            .await["reason"],
+        "no_grant"
+    );
+    // A relaunched app learns the lock state on connect.
+    owner_call(&h.dir, json!({"op": "lock"}))
+        .await
+        .expect("lock");
+    let (tx, mut rx2) = mpsc::unbounded_channel();
+    let _l2 = Link::start(h.dir.clone(), tx);
+    assert!(matches!(
+        next_event(&mut rx2).await,
+        LinkEvent::Up { locked: true, .. }
+    ));
+}
+
+/// Context and Agents screens: what an agent can read, review queue, relabel, revoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_and_agents_screens() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    let agent_id = cfg.agents[0].agent_id;
+    let g = owner_call(
+        &h.dir,
+        json!({"op": "grant", "agent_id": agent_id, "labels": ["contact"],
+               "ops": {"read": true, "write": true, "act": false}, "ttl_secs": 3600}),
+    )
+    .await
+    .expect("grant");
+    let mut agent = Agent::connect(&h).await;
+    let r = agent
+        .tool(
+            "remember",
+            json!({"content": "Ana prefers WhatsApp", "labels": ["contact"], "provenance": {"derivation": "verbatim"}}),
+        )
+        .await;
+    assert_eq!(r["status"], "proposed", "{r}");
+
+    let now = tabelion_desktop::now_ms();
+    let v = s.reader().await.expect("reader");
+    let c = views::context(&v, &cfg, None, now).expect("context");
+    assert_eq!(c.memories.len(), 1);
+    assert_eq!(c.memories[0].readable_by, vec!["claude-desktop".to_owned()]);
+    assert_eq!(c.labels[0].label.as_str(), "contact");
+    assert_eq!(c.review.len(), 1);
+    assert_eq!(c.review[0].actor, "claude-desktop");
+    let a = views::agents(&v, &cfg, now).await.expect("agents");
+    assert_eq!(a[0].grants.len(), 1);
+    assert_eq!(a[0].grants[0].id, g["grant_id"].as_str().expect("gid"));
+    drop(v);
+
+    // Accept the proposal with another label; relabel the original; revoke.
+    let original = c.memories[0].id.clone();
+    owner_call(
+        &h.dir,
+        json!({"op": "accept", "memory_id": c.review[0].id, "labels": ["contact", "chat"]}),
+    )
+    .await
+    .expect("accept");
+    let r = owner_call(
+        &h.dir,
+        json!({"op": "relabel", "memory_id": c.memories[0].id, "labels": ["family"]}),
+    )
+    .await
+    .expect("relabel");
+    owner_call(&h.dir, json!({"op": "revoke", "grant_id": g["grant_id"]}))
+        .await
+        .expect("revoke");
+    let v = s.reader().await.expect("reader");
+    let c = views::context(&v, &cfg, Some("family"), now).expect("context");
+    assert_eq!(c.memories.len(), 1);
+    assert_eq!(c.memories[0].id, r["memory_id"].as_str().expect("id"));
+    assert_eq!(c.memories[0].supersedes.as_deref(), Some(original.as_str()));
+    assert!(c.memories[0].readable_by.is_empty(), "grant revoked");
+    assert!(c.review.is_empty());
+    let all = views::context(&v, &cfg, None, now).expect("context");
+    assert_eq!(all.memories.len(), 2);
+    assert!(views::agents(&v, &cfg, now).await.expect("agents")[0]
+        .grants
+        .is_empty());
+}
