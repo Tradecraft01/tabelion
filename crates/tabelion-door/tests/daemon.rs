@@ -518,3 +518,237 @@ async fn daemon_start_revokes_session_grants_left_by_a_previous_run() {
         tabelion_core::projection::GrantStatus::Revoked
     );
 }
+
+// ---- SPEC-07 / ADR-0014: lock, app events, relabel, redaction policy ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_fails_closed_is_recorded_persists_and_is_pushed_to_apps() {
+    let (f, home, task, key) = start(Duration::from_secs(60)).await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    let bob = f.bob.agent_id().expect("bob");
+    let g = owner
+        .call(
+            1,
+            json!({"op": "grant", "agent_id": bob, "labels": ["health"],
+                   "ops": {"read": true, "write": false, "act": false}, "ttl_secs": 600}),
+        )
+        .await;
+    assert!(g["ok"]["grant_id"].is_string(), "{g}");
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(
+        &mut door,
+        1,
+        "search_context",
+        json!({"query": "penicillin"}),
+    )
+    .await;
+    assert_eq!(r["count"], 1, "{r}");
+    let before = chain(&f).await.len();
+
+    // The app may lock; it hears the change.
+    let r = app.call(1, json!({"op": "lock"})).await;
+    assert_eq!(r["ok"]["locked"], true, "{r}");
+    assert_eq!(
+        app.recv().await.expect("event"),
+        json!({"event": "lock", "locked": true})
+    );
+    assert!(home.join(tabelion_door::daemon::LOCKED).exists());
+    let st = owner.call(2, json!({"op": "status"})).await;
+    assert_eq!(st["ok"]["locked"], true);
+
+    // Every tool, identified or not, valid or not, is refused `locked`, with no data.
+    for (i, (name, args)) in [
+        ("search_context", json!({"query": "penicillin"})),
+        ("get_context_pack", json!({"task": "t", "max_tokens": 100})),
+        (
+            "request_grant",
+            json!({"labels": ["food"], "ops": {"read": true}, "ttl": 60}),
+        ),
+        ("search_context", json!({"bogus": 1})),
+        ("no_such_tool", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = tool(&mut door, 10 + i as u64, name, args).await;
+        assert_eq!(
+            r,
+            json!({"error": "access_denied", "reason": "locked"}),
+            "{name}"
+        );
+    }
+    let c = chain(&f).await;
+    let new: Vec<_> = c.entries().iter().skip(before).collect();
+    assert_eq!(new.len(), 5, "one entry per refused call");
+    let locked_hash =
+        libsodium_rs::crypto_hash::sha256::hash(b"tabelion.v1/refused/search_context/locked");
+    assert!(new
+        .iter()
+        .all(|e| e.op == tabelion_ledger::Op::AccessDenied));
+    assert_eq!(new[0].content_hash, locked_hash);
+    assert!(
+        f.door.pending_requests().is_empty(),
+        "no request while locked"
+    );
+
+    // Unlock: served again; the app hears it; the marker is gone.
+    let r = app.call(2, json!({"op": "unlock"})).await;
+    assert_eq!(r["ok"]["locked"], false);
+    assert_eq!(
+        app.recv().await.expect("event"),
+        json!({"event": "lock", "locked": false})
+    );
+    assert!(!home.join(tabelion_door::daemon::LOCKED).exists());
+    assert_eq!(
+        tool(
+            &mut door,
+            20,
+            "search_context",
+            json!({"query": "penicillin"})
+        )
+        .await["count"],
+        1
+    );
+    // The app role still can't do owner things.
+    let r = app
+        .call(3, json!({"op": "forget", "memory_id": f.tea}))
+        .await;
+    assert_eq!(r["err"]["code"], "not_allowed");
+    drop((door, app, owner));
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_started_on_a_locked_home_starts_locked() {
+    let notifier = Arc::new(AppNotifier::default());
+    let f = fixture().await;
+    let home = f.dir.path().to_path_buf();
+    DoorConfig::default()
+        .save(&home.join("door.json"))
+        .expect("save");
+    std::fs::write(home.join(tabelion_door::daemon::LOCKED), "").expect("marker");
+    let door = Arc::clone(&f.door);
+    let h = home.clone();
+    tokio::spawn(async move {
+        run(
+            door,
+            &notifier,
+            DaemonOptions {
+                home: h,
+                idle: Duration::from_secs(60),
+            },
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if home.join(SOCKET).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(f.door.is_locked());
+    let r = f.door.call(&f.alice, "search_context", None).await;
+    assert_eq!(r.body["reason"], "locked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decisions_are_pushed_to_apps_whoever_makes_them() {
+    let (f, home, _task, key) = start(Duration::from_secs(60)).await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    let mut door = mcp(&home, &key, json!([])).await;
+    let mut rids = Vec::new();
+    for i in 0..2 {
+        let r = tool(
+            &mut door,
+            i,
+            "request_grant",
+            json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600}),
+        )
+        .await;
+        rids.push(r["request_id"].clone());
+        let ev = app.recv().await.expect("request event");
+        assert_eq!(ev["event"], "request");
+    }
+    // The CLI approves one, the app denies the other: the app hears both.
+    owner
+        .call(1, json!({"op": "approve", "request_id": rids[0]}))
+        .await;
+    assert_eq!(
+        app.recv().await.expect("decided"),
+        json!({"event": "decided", "request_id": rids[0], "approved": true})
+    );
+    app.call(
+        7,
+        json!({"op": "decide", "request_id": rids[1], "decision": "deny"}),
+    )
+    .await;
+    // Reply and event may come in either order.
+    let ev = app.recv().await.expect("decided");
+    assert_eq!(
+        ev,
+        json!({"event": "decided", "request_id": rids[1], "approved": false})
+    );
+    let _ = f;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relabel_keeps_lineage_and_redaction_policy_is_set_by_the_owner() {
+    let (f, home, _task, _) = start(Duration::from_secs(60)).await;
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    let r = owner
+        .call(
+            1,
+            json!({"op": "relabel", "memory_id": f.tea, "labels": ["food", "morning"]}),
+        )
+        .await;
+    let new: tabelion_core::MemoryId =
+        serde_json::from_value(r["ok"]["memory_id"].clone()).expect("id {r}");
+    assert_ne!(new, f.tea);
+    {
+        let v = f.door.vault().read().await;
+        let st = v.state(&f.door.space()).expect("s");
+        assert!(st.memories[&f.tea].status.is_gone());
+        let m = &st.memories[&new];
+        assert_eq!(m.provenance.supersedes, Some(f.tea));
+        assert_eq!(
+            m.content.as_deref(),
+            Some("Prefers green tea in the morning")
+        );
+        assert_eq!(m.labels.len(), 2);
+    }
+    let r = owner
+        .call(
+            2,
+            json!({"op": "relabel", "memory_id": f.tea, "labels": ["food"]}),
+        )
+        .await;
+    assert_eq!(
+        r["err"]["code"], "not_found",
+        "a gone memory can't be relabelled: {r}"
+    );
+
+    let before = chain(&f).await.len();
+    let r = owner
+        .call(
+            3,
+            json!({"op": "set_redaction", "flagged": ["Acme Corp", " Acme Corp ", "Project X"]}),
+        )
+        .await;
+    assert_eq!(r["ok"]["flagged"], 2, "{r}");
+    {
+        let v = f.door.vault().read().await;
+        let st = v.state(&f.door.space()).expect("s");
+        let p = &st.space.as_ref().expect("space").policies["redaction"];
+        assert_eq!(p["flagged"], json!(["Acme Corp", "Project X"]));
+    }
+    let c = chain(&f).await;
+    let e = &c.entries()[before];
+    assert_eq!(e.op, tabelion_ledger::Op::PolicySet);
+    assert_eq!(e.actor.kind, tabelion_ledger::ActorKind::Member);
+    let r = owner
+        .call(4, json!({"op": "set_redaction", "flagged": ["  "]}))
+        .await;
+    assert_eq!(r["err"]["code"], "invalid");
+}

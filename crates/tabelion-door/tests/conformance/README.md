@@ -19,4 +19,4 @@ To check another client, replay the same calls through it against `tabelion door
 Refusal reasons (stable codes): `unknown_agent`, `no_grant`, `op_not_granted`,
 `label_not_granted`, `not_in_scope`, `rate_limited`, `count_exhausted`, `invalid_arguments`,
 `unknown_tool`, `internal_error`, `ledger_unavailable`, `daemon_restarted` (added by ADR-0012:
-sent by the door proxy for calls in flight when the daemon was lost).
+sent by the door proxy for calls in flight when the daemon was lost). `locked` (added by ADR-0014: the owner locked Tabelion; every call is refused before identity, grants or arguments are looked at, and recorded).

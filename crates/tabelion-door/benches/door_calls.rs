@@ -108,6 +108,16 @@ fn bench(c: &mut Criterion) {
                 .await
         })
     });
+    // SPEC-07 / ADR-0014: a locked door refuses before any lookup (one atomic load + entry).
+    f.door.set_locked(true);
+    g.bench_function("locked", |b| {
+        b.to_async(&rt).iter(|| async {
+            f.door
+                .call(&reader, "search_context", args(json!({"query": "tea"})))
+                .await
+        })
+    });
+    f.door.set_locked(false);
     g.finish();
     rt.block_on(async { f.door.flush().await.expect("flush") });
 }

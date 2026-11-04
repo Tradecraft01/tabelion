@@ -28,6 +28,9 @@ use crate::owner::OwnerGrant;
 use crate::requests::{self, OwnerDecision};
 use crate::DoorError;
 
+/// Marker file in the home: present while the owner has locked Tabelion (ADR-0014).
+pub const LOCKED: &str = "locked";
+
 /// Longest accepted line on the owner/app channel (a memory is at most a few KiB).
 const MAX_LINE: u64 = 1 << 20;
 /// Time a client has to send its `hello`.
@@ -79,6 +82,8 @@ struct Shared<S: AtomicStore + Clone + Send + Sync + 'static> {
     /// Open door connections → session grants bound to them (ADR-0012).
     sessions: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Vec<tabelion_core::GrantId>>>,
     events: broadcast::Sender<GrantRequest>,
+    /// Decisions and lock changes, for connected apps.
+    app_events: broadcast::Sender<Event>,
     active: AtomicUsize,
     changed: Notify,
     shutdown: watch::Sender<bool>,
@@ -133,6 +138,11 @@ where
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
+    // A lock survives restarts (ADR-0014): the idle daemon a door starts later stays locked.
+    if opts.home.join(LOCKED).exists() {
+        door.set_locked(true);
+        tracing::info!("starting locked");
+    }
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     // No connection survives a restart, so neither does any session grant.
     let swept = door.revoke_session_grants().await?;
@@ -143,6 +153,7 @@ where
         door: Arc::clone(&door),
         sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         events: notifier.tx.clone(),
+        app_events: broadcast::channel(64).0,
         active: AtomicUsize::new(0),
         changed: Notify::new(),
         shutdown,
@@ -320,6 +331,7 @@ where
         Role::App => {
             write_line(&mut w, &welcome).await?;
             let mut events = shared.events.subscribe();
+            let mut app_events = shared.app_events.subscribe();
             loop {
                 tokio::select! {
                     line = read_line(&mut r) => match line? {
@@ -336,6 +348,12 @@ where
                         }
                         Ok(_) => {}
                         // Missed some: the app can ask for `pending`.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    },
+                    ev = app_events.recv() => match ev {
+                        Ok(e) => write_line(&mut w, &e).await?,
+                        // Missed some: `pending` and `status` give the current state.
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     },
@@ -443,19 +461,70 @@ where
         }
     };
     let id = call.id;
-    let door = &shared.door;
     let app_allowed = matches!(
         call.op,
-        OpCall::Pending | OpCall::Decide { .. } | OpCall::Status
+        OpCall::Pending | OpCall::Decide { .. } | OpCall::Status | OpCall::Lock | OpCall::Unlock
     );
     if app && !app_allowed {
         return err(
             id,
             "not_allowed",
-            "the app role may only list, decide and ask status",
+            "the app role may only list, decide, lock, unlock and ask status",
         );
     }
-    let r = match call.op {
+    let decided_request = match &call.op {
+        OpCall::Approve { request_id, .. }
+        | OpCall::Deny { request_id }
+        | OpCall::Decide { request_id, .. } => Some(*request_id),
+        _ => None,
+    };
+    let reply = handle_op(shared, id, call.op).await;
+    if let (Some(request_id), Some(v)) = (decided_request, &reply.ok) {
+        let approved = v.get("approved").and_then(Value::as_bool).unwrap_or(false);
+        let _ = shared.app_events.send(Event::Decided {
+            request_id,
+            approved,
+        });
+    }
+    reply
+}
+
+/// Lock or unlock: the marker file first when locking fails closed (the door locks even if
+/// the marker can't be written), and is removed before unlocking.
+fn set_lock<S>(shared: &Arc<Shared<S>>, locked: bool) -> Result<Value, DoorError>
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let marker = shared.opts.home.join(LOCKED);
+    if locked {
+        shared.door.set_locked(true);
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&marker)
+            .map_err(|e| DoorError::Config(format!("cannot persist the lock: {e}")))?;
+    } else {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DoorError::Config(format!("cannot remove the lock: {e}"))),
+        }
+        shared.door.set_locked(false);
+    }
+    tracing::info!(locked, "lock changed");
+    let _ = shared.app_events.send(Event::Lock { locked });
+    Ok(json!({"locked": locked}))
+}
+
+async fn handle_op<S>(shared: &Arc<Shared<S>>, id: u64, op: OpCall) -> Reply
+where
+    S: AtomicStore + Clone + Send + Sync + 'static,
+{
+    let door = &shared.door;
+    let r = match op {
         OpCall::Remember { content, labels } => {
             if content.trim().is_empty() || content.chars().count() > 65_536 || labels.is_empty() {
                 return err(id, "invalid", "text (1–65536 chars) and at least one label");
@@ -523,6 +592,32 @@ where
             .owner_clear_rejected()
             .await
             .map(|n| json!({"cleared": n})),
+        OpCall::Relabel { memory_id, labels } => {
+            if labels.is_empty() {
+                return err(id, "invalid", "at least one label");
+            }
+            door.owner_relabel(memory_id, labels)
+                .await
+                .map(|m| json!({"memory_id": m}))
+        }
+        OpCall::SetRedaction { flagged } => {
+            let bad = flagged.len() > 256
+                || flagged
+                    .iter()
+                    .any(|f| f.trim().is_empty() || f.chars().count() > 256);
+            if bad {
+                return err(
+                    id,
+                    "invalid",
+                    "at most 256 non-empty strings of ≤ 256 chars",
+                );
+            }
+            door.owner_set_redaction(flagged)
+                .await
+                .map(|n| json!({"flagged": n}))
+        }
+        OpCall::Lock => set_lock(shared, true),
+        OpCall::Unlock => set_lock(shared, false),
         OpCall::Pending => {
             let v = door.vault().read().await;
             requests::pending(&v, &door.space()).await.map(|p| {
@@ -541,6 +636,7 @@ where
                 "connections": shared.active.load(Ordering::SeqCst),
                 "idle_timeout_secs": shared.opts.idle.as_secs(),
                 "ledger_seq": h.seq,
+                "locked": door.is_locked(),
             })
         }),
         OpCall::Shutdown => {
