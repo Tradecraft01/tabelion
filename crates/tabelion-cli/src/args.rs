@@ -190,7 +190,8 @@ impl Args {
     }
 }
 
-fn parse_labels(raw: &str) -> Result<Vec<Label>> {
+/// Parse `a,b` into labels (usage error on an invalid one).
+pub fn parse_labels(raw: &str) -> Result<Vec<Label>> {
     raw.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())

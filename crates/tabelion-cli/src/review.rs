@@ -99,7 +99,7 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-fn pending(st: &tabelion_core::SpaceState) -> Vec<&Memory> {
+pub(crate) fn pending(st: &tabelion_core::SpaceState) -> Vec<&Memory> {
     let mut v: Vec<&Memory> = st
         .memories
         .values()
@@ -109,7 +109,7 @@ fn pending(st: &tabelion_core::SpaceState) -> Vec<&Memory> {
     v
 }
 
-fn matches(m: &Memory, label: Option<&Label>, from: Option<&str>) -> bool {
+pub(crate) fn matches(m: &Memory, label: Option<&Label>, from: Option<&str>) -> bool {
     label.is_none_or(|l| m.labels.contains(l))
         && from.is_none_or(|f| {
             let s = &m.provenance.source;
@@ -123,22 +123,29 @@ fn label_flag(a: &Args) -> Result<Option<Label>> {
         .transpose()
 }
 
-/// `tabelion review [--label X] [--from SOURCE]` and its `accept`, `reject`, `accept-all`.
+/// `tabelion review [--label X] [--from SOURCE]`: on a terminal the interactive session
+/// ([`crate::review_session`]), otherwise the list; plus `list`, `session`, `accept`, `reject`,
+/// `accept-all`, `clear-rejected`.
 pub async fn review(dir: &Path, a: &Args) -> Result<()> {
     match a.arg(1) {
-        None => list(dir, a).await,
+        None if crate::review_session::on_terminal() => {
+            crate::review_session::session(dir, a, 1).await
+        }
+        None => list(dir, a, 1).await,
+        Some("list") => list(dir, a, 2).await,
+        Some("session") => crate::review_session::session(dir, a, 2).await,
         Some("accept") => accept(dir, a).await,
         Some("reject") => reject(dir, a).await,
         Some("accept-all") => accept_all(dir, a).await,
         Some("clear-rejected") => clear_rejected(dir, a).await,
         Some(other) => Err(usage(format!(
-            "unknown review action {other:?}: use accept, reject, accept-all or clear-rejected"
+            "unknown review action {other:?}: use list, session, accept, reject, accept-all or clear-rejected"
         ))),
     }
 }
 
-async fn list(dir: &Path, a: &Args) -> Result<()> {
-    a.only(&["label", "from"], 1)?;
+async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
+    a.only(&["label", "from"], max_pos)?;
     let label = label_flag(a)?;
     let cfg = config(dir)?;
     let v = open_vault(dir).await?;
@@ -193,6 +200,7 @@ async fn list(dir: &Path, a: &Args) -> Result<()> {
         "{}",
         dim(&format!(
             "{} waiting. dup? = close to something you already accepted.\n\
+             On a terminal `tabelion review` goes through them one key each (a/r/l/s/q).\n\
              tabelion review accept <id> [--labels a,b] · tabelion review reject <id> · tabelion review accept-all --label X",
             shown.len()
         ))

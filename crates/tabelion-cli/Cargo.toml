@@ -17,7 +17,7 @@ tracing.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 indexmap = { version = "2", features = ["serde"] }
 uuid = "1"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "termios", "stdio"] }
 zeroize.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time"] }
 

@@ -119,9 +119,112 @@ pub fn find_cli() -> Option<PathBuf> {
     c.is_file().then_some(c)
 }
 
+/// The CLI bundled in this app (`Tabelion.app/Contents/MacOS/tabelion`), when the app runs from
+/// a bundle. It is signed with the app (package-macos.sh), so Keychain trust survives updates.
+pub fn bundled_cli() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    let dir = me.parent()?;
+    let c = dir.join("tabelion");
+    (dir.ends_with("Contents/MacOS") && c.is_file()).then_some(c)
+}
+
+/// What [`link_cli`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliLink {
+    /// `<bin>/tabelion` now points at the bundled CLI (created or moved from another app copy).
+    Linked(PathBuf),
+    /// It already did.
+    AlreadyLinked(PathBuf),
+    /// Something else is there (a `cargo install`ed binary, the user's own link): left alone.
+    Kept(PathBuf),
+}
+
+/// Put the bundled, signed CLI on PATH as the symlink `<bin_dir>/tabelion` (macOS: the app
+/// calls this with `~/.local/bin` at launch; Homebrew's cask links it too). Only a missing
+/// entry, a dangling link or a link into another `Tabelion.app` is replaced; a regular file
+/// or another link is never touched.
+pub fn link_cli(bundled: &Path, bin_dir: &Path) -> Result<CliLink, Error> {
+    let at = bin_dir.join("tabelion");
+    match std::fs::symlink_metadata(&at) {
+        Ok(md) if md.file_type().is_symlink() => {
+            let target = std::fs::read_link(&at)?;
+            if target == bundled {
+                return Ok(CliLink::AlreadyLinked(at));
+            }
+            let dangling = !at.exists();
+            let other_app = target.ends_with("Contents/MacOS/tabelion")
+                && target.to_string_lossy().contains(".app/");
+            if !(dangling || other_app) {
+                return Ok(CliLink::Kept(at));
+            }
+            std::fs::remove_file(&at)?;
+        }
+        Ok(_) => return Ok(CliLink::Kept(at)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::create_dir_all(bin_dir)?;
+    std::os::unix::fs::symlink(bundled, &at)?;
+    Ok(CliLink::Linked(at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_the_bundled_cli_without_touching_other_binaries() {
+        let d = tempfile::tempdir().expect("tmp");
+        let app = d.path().join("A/Tabelion.app/Contents/MacOS");
+        std::fs::create_dir_all(&app).expect("app");
+        let cli = app.join("tabelion");
+        std::fs::write(&cli, b"signed").expect("cli");
+        let bin = d.path().join("bin");
+        let at = bin.join("tabelion");
+        assert_eq!(
+            link_cli(&cli, &bin).expect("link"),
+            CliLink::Linked(at.clone())
+        );
+        assert_eq!(std::fs::read_link(&at).expect("link"), cli);
+        assert_eq!(
+            link_cli(&cli, &bin).expect("again"),
+            CliLink::AlreadyLinked(at.clone())
+        );
+        // A link into another copy of the app is moved to this one.
+        let old = d.path().join("B/Tabelion.app/Contents/MacOS");
+        std::fs::create_dir_all(&old).expect("old");
+        std::fs::write(old.join("tabelion"), b"old").expect("old cli");
+        std::fs::remove_file(&at).expect("rm");
+        std::os::unix::fs::symlink(old.join("tabelion"), &at).expect("ln");
+        assert_eq!(
+            link_cli(&cli, &bin).expect("move"),
+            CliLink::Linked(at.clone())
+        );
+        // A dangling link is replaced.
+        std::fs::remove_file(&at).expect("rm");
+        std::os::unix::fs::symlink(d.path().join("gone"), &at).expect("ln");
+        assert_eq!(
+            link_cli(&cli, &bin).expect("dangling"),
+            CliLink::Linked(at.clone())
+        );
+        // The user's own binary or link is never touched.
+        std::fs::remove_file(&at).expect("rm");
+        std::fs::write(&at, b"cargo build").expect("file");
+        assert_eq!(
+            link_cli(&cli, &bin).expect("kept"),
+            CliLink::Kept(at.clone())
+        );
+        assert_eq!(std::fs::read(&at).expect("read"), b"cargo build");
+        std::fs::remove_file(&at).expect("rm");
+        let mine = d.path().join("mine");
+        std::fs::write(&mine, b"mine").expect("mine");
+        std::os::unix::fs::symlink(&mine, &at).expect("ln");
+        assert_eq!(
+            link_cli(&cli, &bin).expect("kept"),
+            CliLink::Kept(at.clone())
+        );
+        assert_eq!(std::fs::read_link(&at).expect("link"), mine);
+    }
 
     #[test]
     fn settings_round_trip_owner_only_with_defaults_for_missing_fields() {

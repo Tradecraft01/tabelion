@@ -51,6 +51,8 @@ impl Env {
             .env("TABELION_NO_KEYCHAIN", "1")
             .env("TABELION_NO_AUTO_LOCK", "1")
             .env("TABELION_IDLE_TIMEOUT", "3")
+            // No real /Applications/Tabelion.app may change what `--install` writes.
+            .env("TABELION_APPS_DIR", self.tmp.path().join("Applications"))
             .env("PATH", path)
             .env("SHELL", "/bin/zsh")
             .stdin(Stdio::null());

@@ -8,14 +8,25 @@ Set up Tabelion, connect Claude Desktop, watch the door decide, and read the rec
 
 You need Rust and the Xcode command-line tools. If `cargo --version` says "command not found", install Rust from https://rustup.rs first.
 
+**Simplest: the app.** Install `Tabelion.app` (the signed, notarized `.dmg`, or `brew install --cask tabelion`). It carries a signed `tabelion` command and, on first launch, links it as `~/.local/bin/tabelion` (Homebrew links it into its own `bin`). It never replaces a `tabelion` you installed yourself. If `~/.local/bin` is not on your PATH, the fix is below.
+
+**From source:**
+
 ```sh
 git clone https://github.com/Tradecraft01/tabelion && cd tabelion
-cargo install --path crates/tabelion-cli
-cargo install --path crates/tabelion-ledger --bin tabelion-verify
-scripts/sign-cli.sh   # optional: signs both if you have a Developer ID; otherwise does nothing
+scripts/install-cli.sh
 ```
 
-**Developers with a Developer ID.** Run `scripts/sign-cli.sh` after every `cargo install` (or `scripts/sign-cli.sh --install`, which does both). A signed `tabelion` is trusted by its identifier and team, not by its exact bytes, so rebuilds stop re-triggering Keychain prompts: you choose *Always Allow* once more, the first time after signing, and then never again. It uses the first "Developer ID Application" identity in your keychains; set `TABELION_SIGN_IDENTITY` to pick another (name or SHA-1). Without an identity it prints a note and leaves the binaries unsigned.
+`install-cli.sh` builds with the pinned toolchain, installs `tabelion` and `tabelion-verify` into `~/.cargo/bin`, **signs them with your Developer ID** when you have one, stops a daemon still running the old binary and runs `tabelion doctor`. Run it again after every change you want to try.
+
+Why signing matters: macOS ties the Keychain item's "Always Allow" to the program. An unsigned build (plain `cargo install`) is recognised only by its exact bytes, so after each rebuild **every command and every door launch asks again**. A signed one is recognised by its identifier (`org.tabelion.cli`) and team, so you choose *Always Allow* once more after the first signed install and never again, and the app's CLI and yours share that trust.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TABELION_SIGN_IDENTITY` | `Developer ID Application` (the first such identity in your keychains) | codesigning identity, name or SHA-1 |
+| `TABELION_SIGN_TIMESTAMP` | `1` | `0` skips Apple's timestamp server (offline builds) |
+
+Without an identity it installs unsigned and says so. `scripts/sign-cli.sh` signs binaries you built some other way.
 
 Now check that your shell finds it:
 
@@ -23,10 +34,11 @@ Now check that your shell finds it:
 tabelion --help
 ```
 
-If that says `command not found: tabelion`, Cargo's folder is not on your PATH yet. Fix it once, then open a new Terminal window:
+If that says `command not found: tabelion`, its folder is not on your PATH yet. Fix it once, then open a new Terminal window:
 
 ```sh
-echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc   # built from source
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # from the app's .dmg
 ```
 
 ## 2. Set up
@@ -156,16 +168,19 @@ tabelion import ~/Downloads/your-export.zip
 tabelion review
 ```
 
-Tabelion reads the export on your Mac, picks out sentences where you said something about yourself ("I prefer…", "my dentist is…", "I work at…") and proposes them with suggested labels. Nothing reaches any agent until you accept it:
+Tabelion reads the export on your Mac, picks out sentences where you said something about yourself ("I prefer…", "my dentist is…", "I work at…") and proposes them with suggested labels. Nothing reaches any agent until you accept it.
+
+On a terminal, `tabelion review` goes through them one at a time: each proposal is shown with its suggested labels, and one key decides it: **a** accept, **r** reject (its text is destroyed), **l** accept with other labels (type them, then Return), **s** or space skip, **q** quit. The data is unlocked once for the whole session. `dup?` marks a proposal close to something you already accepted.
+
+The same decisions as single commands (scripts, or one item):
 
 ```sh
+tabelion review list                        # just the table
 tabelion review accept 3f2a                 # as proposed
 tabelion review accept 8b10 --labels food   # with other labels
 tabelion review reject 51d0                 # its text is destroyed
 tabelion review accept-all --label work --yes
 ```
-
-`dup?` in the list marks a proposal close to something you already accepted.
 
 ## 7. Read the record
 
@@ -203,7 +218,7 @@ Both apps can be open at once: they share one background process (the Tabelion d
 ## Troubleshooting
 
 - **Something doesn't work.** Run `tabelion doctor`; it names the problem and the fix.
-- **macOS keeps asking for Keychain access.** Unsigned builds (`cargo install`, `cargo build`, `cargo tauri build` without signing) are trusted by their exact bytes, so after each rebuild macOS asks **once** per program (the `tabelion` command, its background daemon, the app). Choose **Always Allow** and it stops asking until the next rebuild. Each run reads the Keychain at most once, so one command never asks twice. `tabelion keychain status` says whether the current binary is trusted, without asking. Signed builds (`scripts/sign-cli.sh`, `package-macos.sh`, shipped releases) keep their trust across rebuilds and updates.
+- **macOS keeps asking for Keychain access.** Unsigned builds (`cargo install`, `cargo build`, `cargo tauri build` without signing) are trusted by their exact bytes, so after each rebuild macOS asks **once** per program (the `tabelion` command, its background daemon, the app). Choose **Always Allow** and it stops asking until the next rebuild. Each run reads the Keychain at most once, so one command never asks twice. `tabelion keychain status` says whether the current binary is trusted, without asking. Signed builds (`scripts/install-cli.sh`, `package-macos.sh`, shipped releases) keep their trust across rebuilds and updates. `tabelion doctor` warns when this binary, or the one a client config launches, is unsigned; after installing a signed one, point the client at it with `tabelion agent rekey <name> --install claude-desktop` (run from the signed binary, or with Tabelion.app installed: `--install` prefers a signed binary).
 - **An app connected before this quickstart, or lost its entry.** `tabelion agent rekey claude-desktop --install claude-desktop` writes a fresh key into its settings. The old key stops working and the agent's grants stay.
 - **Disconnect an app.** `tabelion uninstall claude-desktop` removes only the Tabelion entry and restores the backup when nothing else changed.
 - **Claude Desktop logs** are in `~/Library/Logs/Claude/` (files starting with `mcp`).

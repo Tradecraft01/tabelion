@@ -94,8 +94,9 @@ pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
         }
         cfg.add_agent(name)?
     };
-    let exe = exe()?;
-    let mcp = clients::entry(&exe, dir, &entry.name, &key);
+    // The client launches a signed binary when one is installed (Keychain trust survives).
+    let bin = crate::signature::door_binary(&exe()?);
+    let mcp = clients::entry(bin.path(), dir, &entry.name, &key);
     let verb = if rekey { "has a new key" } else { "registered" };
     match client {
         Some(c) => {
@@ -116,6 +117,7 @@ pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
                 "The agent key was written there and is not shown. Quit and reopen {} to connect.",
                 c.name()
             );
+            door_binary_note(&bin);
         }
         None => {
             save_config(dir, &cfg)?;
@@ -150,6 +152,30 @@ pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
         println!("(Linux/CI: the door also needs TABELION_PASSPHRASE in its environment.)");
     }
     Ok(())
+}
+
+/// Say which binary the client will launch when it isn't simply this signed one.
+fn door_binary_note(bin: &crate::signature::DoorBinary) {
+    use crate::signature::DoorBinary;
+    match bin {
+        DoorBinary::ThisSigned(_) => {}
+        DoorBinary::Signed { path, instead_of } => println!(
+            "{}",
+            dim(&format!(
+                "It launches the signed {} (this {} is not signed), so macOS keeps Keychain trust across updates.",
+                tilde(path),
+                tilde(instead_of)
+            ))
+        ),
+        DoorBinary::ThisUnsigned(path, sig) if sig.is_unstable() => println!(
+            "{} {} is {}: macOS will ask for Keychain access again after every rebuild. \
+             Install a signed CLI (scripts/install-cli.sh, or Tabelion.app) and run this again.",
+            yellow("note:"),
+            tilde(path),
+            sig.describe()
+        ),
+        DoorBinary::ThisUnsigned(..) => {}
+    }
 }
 
 /// `tabelion uninstall <client>`

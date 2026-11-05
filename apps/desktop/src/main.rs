@@ -704,6 +704,22 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Put the app's signed CLI on PATH (`~/.local/bin/tabelion`) so terminal commands and client
+/// configs written by `--install` use a binary macOS keeps trusting (FRICTION-LOG 2026-11-05).
+fn link_bundled_cli() {
+    let (Some(cli), Some(h)) = (home::bundled_cli(), std::env::var_os("HOME")) else {
+        return;
+    };
+    match home::link_cli(&cli, &std::path::PathBuf::from(h).join(".local/bin")) {
+        Ok(home::CliLink::Linked(_)) => tracing::info!("bundled CLI linked into ~/.local/bin"),
+        Ok(home::CliLink::AlreadyLinked(_)) => {}
+        Ok(home::CliLink::Kept(_)) => {
+            tracing::info!("~/.local/bin/tabelion is another binary; left alone")
+        }
+        Err(e) => tracing::warn!(error = %e, "could not link the bundled CLI"),
+    }
+}
+
 fn main() {
     let home = match home::default_home() {
         Ok(h) => h,
@@ -736,6 +752,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray(app)?;
+            link_bundled_cli();
             let h = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let core = h.state::<Core>();

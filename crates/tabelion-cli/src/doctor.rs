@@ -9,6 +9,7 @@ use tabelion_door::{load_chain, Identity};
 use crate::args::{tilde, Args};
 use crate::clients::{self, Client};
 use crate::home::Decision;
+use crate::signature::{self, Signature};
 use crate::ui::{dim, green, red, yellow};
 use crate::unlock::{config, key_file, keychain_enabled, open_reader_with, space};
 
@@ -127,6 +128,8 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
         }
     }
 
+    own_signature(&r, &me);
+
     let kf = match key_file(dir) {
         Ok(kf) => {
             r.ok(&format!("Tabelion home {}", tilde(dir)));
@@ -211,17 +214,27 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             continue;
         };
         let mut problems = Vec::new();
+        let mut unsigned = None;
         match f.command.as_deref().map(Path::new) {
             None => problems.push("no command".to_owned()),
             Some(cmd) if !cmd.is_file() => {
                 problems.push(format!("command {} does not exist", tilde(cmd)))
             }
-            Some(cmd) if canon(cmd) != me => problems.push(format!(
-                "command is {}, not this binary {}",
-                tilde(cmd),
-                tilde(&me)
-            )),
-            Some(_) => {}
+            Some(cmd) => {
+                let sig = signature::of(cmd);
+                // Another binary is fine when it is a signed Tabelion CLI (the app's, or one
+                // installed by scripts/install-cli.sh): that is what `--install` prefers.
+                if canon(cmd) != me && !sig.is_stable() {
+                    problems.push(format!(
+                        "command is {}, not this binary {}",
+                        tilde(cmd),
+                        tilde(&me)
+                    ));
+                }
+                if sig.is_unstable() {
+                    unsigned = Some((cmd.to_path_buf(), sig));
+                }
+            }
         }
         if !f.runs_door {
             problems.push("args do not start with \"door\"".into());
@@ -245,14 +258,35 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
         if f.has_passphrase {
             problems.push("the entry contains TABELION_PASSPHRASE; remove it".into());
         }
+        let flag = if c == Client::Cursor {
+            "cursor"
+        } else {
+            "claude-desktop"
+        };
         if problems.is_empty() {
+            let which = match f.command.as_deref() {
+                Some(cmd) if canon(Path::new(cmd)) != me => {
+                    format!("the signed {}", tilde(Path::new(cmd)))
+                }
+                _ => "this tabelion".into(),
+            };
             r.ok(&format!(
-                "{}: runs this tabelion as agent {agent} ({})",
+                "{}: runs {which} as agent {agent} ({})",
                 c.name(),
                 tilde(&f.path)
             ));
         } else {
             r.fail(&format!("{}: {}", c.name(), problems.join("; ")));
+        }
+        if let Some((cmd, sig)) = unsigned {
+            r.warn(&format!(
+                "{}: launches {}, which is {}: macOS asks for Keychain access on every door start \
+                 after a rebuild. Fix: scripts/install-cli.sh (or install Tabelion.app), then \
+                 `tabelion agent rekey {agent} --install {flag}`",
+                c.name(),
+                tilde(&cmd),
+                sig.describe()
+            ));
         }
     }
 
@@ -261,6 +295,26 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
     }
     println!("All checks passed.");
     Ok(())
+}
+
+/// This binary's signature (macOS): unsigned builds re-prompt for the Keychain on every rebuild.
+fn own_signature(r: &Report, me: &Path) {
+    match signature::of(me) {
+        Signature::Team { identifier, .. } if identifier == signature::CLI_IDENTIFIER => r.ok(
+            &format!("this binary is signed ({identifier}); Keychain trust survives updates"),
+        ),
+        Signature::Team { identifier, .. } => r.warn(&format!(
+            "this binary is signed as {identifier}, not {}: it doesn't share Keychain trust with \
+             Tabelion.app; re-sign with scripts/install-cli.sh",
+            signature::CLI_IDENTIFIER
+        )),
+        s @ (Signature::AdHoc | Signature::Unsigned) => r.warn(&format!(
+            "this binary is {}: macOS asks for Keychain access after every rebuild; \
+             install a signed one with scripts/install-cli.sh",
+            s.describe()
+        )),
+        Signature::Unknown => {}
+    }
 }
 
 /// Ownership and modes of the home: exactly what the daemon will decide at start (home.rs).

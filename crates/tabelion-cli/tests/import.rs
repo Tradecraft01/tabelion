@@ -178,3 +178,53 @@ fn claude_import_and_bad_files() {
     );
     e.fails(&["review", "frobnicate"], 2);
 }
+
+/// FRICTION-LOG 2026-11-05: one session decides a batch with one key each and one unlock.
+#[test]
+fn review_session_decides_a_batch_with_one_unlock() {
+    use std::io::Write as _;
+    let e = Env::new();
+    e.init();
+    e.ok(&["import", &fixture("claude_conversations.json")]);
+    assert!(e.ok(&["review", "list"]).contains("5 waiting"));
+    let mut child = e
+        .cmd()
+        .args(["review", "session"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    // accept, reject, relabel to `food`, skip, then an unknown key (help) and quit.
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"a r l\nfood\ns x q")
+        .expect("keys");
+    let o = child.wait_with_output().expect("wait");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{out}\n{err}");
+    assert!(out.contains("5 waiting for review"), "{out}");
+    assert!(out.contains("[1/5]") && out.contains("[5/5]") && out.contains("skip · q quit"));
+    assert!(
+        out.contains("Accepted 1, relabelled 1, rejected 1, skipped 1; 2 still waiting."),
+        "{out}"
+    );
+    // One unlock in this process (the env fallback warns once per unlock; the owner
+    // connection reuses the running daemon).
+    assert!(
+        err.matches("using TABELION_PASSPHRASE").count() <= 2,
+        "one unlock for the batch, not one per item: {err}"
+    );
+    assert!(e.ok(&["review", "list"]).contains("2 waiting"));
+    let listed = e.ok(&["list", "--labels", "food"]);
+    assert!(
+        listed.lines().count() >= 2,
+        "relabelled one is food: {listed}"
+    );
+    // Off a terminal, bare `review` is still the table.
+    assert!(e.ok(&["review"]).contains("2 waiting"));
+    e.fails(&["review", "session", "extra"], 2);
+}

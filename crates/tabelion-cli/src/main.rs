@@ -15,6 +15,8 @@ mod ledger_cmd;
 mod memories;
 mod proxy;
 mod review;
+mod review_session;
+mod signature;
 mod ui;
 mod unlock;
 
@@ -47,7 +49,11 @@ Your memories
 
 Bring in what other assistants learned
   tabelion import FILE [--from chatgpt|claude]   a ChatGPT or Claude export (.zip or conversations.json)
-  tabelion review [--label X] [--from SOURCE]    proposals waiting for you (imports and agents)
+  tabelion review [--label X] [--from SOURCE]    proposals waiting for you (imports and agents); on a
+                                         terminal, one key each: a accept · r reject · l relabel ·
+                                         s skip · q quit (one unlock for the whole batch)
+  tabelion review list [--label X] [--from SOURCE]   just the table (what `review` prints off a terminal)
+  tabelion review session                        the one-key walk, keys read from stdin when piped
   tabelion review accept <id> [--labels a,b]
   tabelion review reject <id>
   tabelion review accept-all --label X [--yes]
