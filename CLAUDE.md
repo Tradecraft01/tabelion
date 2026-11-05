@@ -28,5 +28,6 @@ Read `docs/NEVER-BREAK.md` and `docs/ARCHITECTURE.md` before any change. Specs l
 
 ## Process
 - A spec is not done until the GitHub Actions run on the merge commit is green; check with `gh run list` before writing the report. Lint and test with the pinned toolchain (`rust-toolchain.toml`), never only with whatever `cargo` is on the PATH.
+- Before reporting a spec (or any task) done, run `gh run list -L 5` (or `scripts/ci-status.sh`, which adds a verdict per run). **Any red on main is blocking**, including an older run you didn't cause: fix it or get it re-run green first, and say so in the report. A job cancelled before a runner picked it up (no step ran) is not a code failure; `retry-queued.yml` re-runs it, but it still blocks until green.
 - At the end of each spec, write `docs/specs/SPEC-NN-REPORT.md`: what shipped, what deviated from spec and why, open questions. Keep it under one page.
 - If a spec is ambiguous, implement the most conservative reading (least data exposed, least surface) and flag it in the report.

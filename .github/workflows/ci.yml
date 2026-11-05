@@ -3,6 +3,7 @@ on: [push, pull_request]
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       # Same compiler and clippy as rust-toolchain.toml (keep the two in step).
@@ -18,14 +19,5 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
-  # macOS first (SPEC-07): the app and its headless acceptance tests on the platform it ships on.
-  desktop-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.0
-        with: { components: clippy }
-      - run: cargo clippy -p tabelion-desktop --all-targets -- -D warnings
-      - run: cargo test -p tabelion-desktop --no-fail-fast
-        env:
-          TABELION_NO_KEYCHAIN: "1"
+  # The macOS job lives in desktop-macos.yml: a macOS runner that never arrives must not turn
+  # this workflow red (f2403a8). Jobs cancelled before they started are re-run by retry-queued.yml.

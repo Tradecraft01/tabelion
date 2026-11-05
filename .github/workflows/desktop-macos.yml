@@ -1,0 +1,23 @@
+name: desktop-macos
+# macOS first (SPEC-07): the app and its headless acceptance tests on the platform it ships on.
+# Its own workflow, so that macOS runner availability never colours `ci` (f2403a8: the job was
+# cancelled after 15 min in the queue, with no runner and no step run, and main showed red).
+# A run cancelled before any step started is re-run up to twice by retry-queued.yml; a failing
+# step is never retried.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  desktop-macos:
+    runs-on: macos-latest
+    # Counts from when a runner picks the job up, not queue time.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with: { components: clippy }
+      - run: cargo clippy -p tabelion-desktop --all-targets -- -D warnings
+      - run: cargo test -p tabelion-desktop --no-fail-fast
+        env:
+          TABELION_NO_KEYCHAIN: "1"

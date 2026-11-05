@@ -1,0 +1,42 @@
+name: retry-queued
+# A job that GitHub cancels while it waits for a runner (no runner assigned, no step run) says
+# nothing about the code. Re-run such jobs, at most twice per run (attempts 2 and 3), which in
+# effect gives a slow queue (macOS) a much longer wait. A run with any job that started and
+# failed is left alone: that is a real red, and scripts/ci-status.sh reports it as blocking.
+on:
+  workflow_run:
+    workflows: [ci, desktop-macos, fuzz]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-run jobs cancelled before they started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --jq '.jobs[]' | jq -s .)
+          # Jobs that did not succeed (skipped counts as fine).
+          bad=$(jq '[.[] | select(.conclusion != "success" and .conclusion != "skipped")]' <<<"$jobs")
+          # Of those, the ones cancelled before any step ran (never got a runner).
+          queued=$(jq '[.[] | select(.conclusion == "cancelled" and
+                         ((.steps // []) | map(select(.conclusion != null and .conclusion != "skipped")) | length) == 0)]' <<<"$bad")
+          nbad=$(jq length <<<"$bad"); nq=$(jq length <<<"$queued")
+          echo "run $RUN attempt $ATTEMPT: $nbad not successful, $nq cancelled before starting"
+          jq -r '.[] | "  \(.name): \(.conclusion), runner \(.runner_name // "-"), steps \((.steps // []) | length)"' <<<"$bad"
+          if [[ $nbad -gt 0 && $nbad -eq $nq ]]; then
+            gh run rerun "$RUN" --failed --repo "$REPO"
+            echo "re-ran: only queue cancellations, no code failure"
+          else
+            echo "nothing to retry (a job ran and failed, or nothing failed)"
+          fi
