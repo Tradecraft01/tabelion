@@ -1,0 +1,19 @@
+# ADR 0016 — Import v2: memories-file provenance, extractor derivations, attribution before proposal
+Date: 2026-11-05 · Status: proposed (SPEC-05b; for review) · Touches: NEVER-BREAK §9 (provenance *values*, no new field), §2 (no plaintext leaves the device: local models only), §4 (space model: **not** changed)
+
+## Context
+SPEC-05b imports Claude's v2 export, whose memories file is a better source than conversations, and runs extraction through a pluggable `Extractor` (a local model, or a heuristic). ADR-0013 fixed `provenance.source = import:<vendor>` with the location in `origin_ref`, and its v4→v5 upcast splits a legacy `import:<vendor>:<ref>` string when `origin_ref` is absent. Shared accounts mean an export can hold another person's facts.
+
+## Decision
+1. **Sub-source.** Memories-file candidates carry `source: import:claude:memories`, `origin_ref: memories/<file id>` (as SPEC-05b asks). A source with a part is accepted by the daemon **only with an `origin_ref`**, so ADR-0013's split (which runs only without one) can never read the part as a conversation id. Conversations keep `import:claude`.
+2. **Derivation values.** `memories_v1/<extractor>` and `conversations_v2/<extractor>`, where the extractor id is `heuristic_v1` or `ollama:<model>`; v1 stays `extract_v1`. The ipc `import` item gains optional `derivation` (additive; default `extract_v1`). No event-schema change: these are values of existing fields.
+3. **Local models only.** The model adapter (CLI `adapters/`) talks to a loopback server and refuses any other host. Model output is untrusted: facts must be grounded in the source text (≥ 70 % of content words) and labels must be in the known set.
+4. **Attribution happens before proposal.** Groups flagged "possibly more than one person" are decided by the owner before anything is sent to the daemon; "another person" and "role-play" groups are dropped. In review, tagging a conversation as someone else's rejects its waiting proposals (ADR-0013 reject: shred + fingerprint). **No space is created for other people's material**: that would touch the space model (NEVER-BREAK §4) and needs its own decision.
+
+## Consequences
+- `review --from import:claude` matches both conversations and memories (prefix); `import:claude:memories` narrows to the file.
+- Re-importing asks again about the same flagged conversations (decisions are not persisted).
+- A future Apple Foundation Models adapter is another `Extractor` id, nothing else.
+
+## Migration path
+None: additive values and an optional ipc field. Older daemons refuse a part source (validation error) rather than mis-store it.

@@ -228,3 +228,185 @@ fn review_session_decides_a_batch_with_one_unlock() {
     assert!(e.ok(&["review"]).contains("2 waiting"));
     e.fails(&["review", "session", "extra"], 2);
 }
+
+fn v2(p: &str) -> String {
+    fixture(&format!("claude_v2/{p}"))
+}
+
+fn pending_texts(e: &Env) -> String {
+    e.ok(&["review", "list"])
+}
+
+/// SPEC-05b acceptance through the CLI: memories first, conversations only when asked, the
+/// mixed-person conversation held back or dropped, never in the owner's space.
+#[test]
+fn import_v2_memories_attribution_and_sensitivity() {
+    let e = Env::new();
+    e.init();
+    // auto with no model answering: the heuristic, and a note.
+    let o = e
+        .cmd()
+        .args(["import", &v2("export/manifest.json")])
+        .env("TABELION_OLLAMA_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{out}\n{err}");
+    assert!(
+        out.contains("Read a Claude export: 8 parts (1 opened, 7 not read), 1 memories file."),
+        "{out}"
+    );
+    assert!(out.contains("Conversations were not read"), "{out}");
+    assert!(out.contains("Extractor: heuristic_v1."), "{out}");
+    assert!(err.contains("no local model answered"), "{err}");
+    assert!(out.contains("20 candidate memories proposed"), "{out}");
+    assert!(
+        out.contains("Sensitive: ") && out.contains("pii") && out.contains("health"),
+        "{out}"
+    );
+    let r = pending_texts(&e);
+    assert!(
+        r.contains("import:claude:memories") && r.contains("20 waiting"),
+        "{r}"
+    );
+    assert!(!r.contains("Secret Corp"));
+    let by = e.ok(&["review", "list", "--by-label"]);
+    let first = by.lines().nth(1).unwrap_or_default();
+    assert!(
+        first.starts_with("pii"),
+        "most sensitive group first:\n{by}"
+    );
+    let penicillin = id_of(&r, "penicillin");
+    assert!(e
+        .ok(&["show", &penicillin])
+        .contains("memories_v1/heuristic_v1"));
+
+    // With conversations: the mixed-person one is held back (off a terminal).
+    let out = e.ok(&[
+        "import",
+        &v2("export"),
+        "--conversations",
+        "--extractor",
+        "heuristic",
+    ]);
+    assert!(out.contains("5 conversations"), "{out}");
+    assert!(
+        out.contains("held back") && out.contains("possibly more than one person"),
+        "{out}"
+    );
+    assert!(out.contains("c0000004") && out.contains("nurse"), "{out}");
+    assert!(
+        out.contains("2 candidate memories proposed"),
+        "the owner's two: {out}"
+    );
+    let r = pending_texts(&e);
+    assert!(
+        r.contains("I work at Acme Robotics") && r.contains("dark mode"),
+        "{r}"
+    );
+    for absent in [
+        "I'm a nurse",
+        "tea to coffee",
+        "Getxo",
+        "uploading",
+        "pirate",
+        "tenant",
+        "squats",
+    ] {
+        assert!(
+            !r.contains(absent),
+            "{absent} must not be in the owner's space:\n{r}"
+        );
+    }
+    // Tagged as another person: dropped, named in the summary, still not in the space.
+    let out = e.ok(&[
+        "import",
+        &v2("claude_v2_export.zip"),
+        "--conversations",
+        "--extractor",
+        "heuristic",
+        "--tag",
+        "c0000004=other:Jordan",
+    ]);
+    assert!(
+        out.contains("Not yours, so not imported: 3 about Jordan"),
+        "{out}"
+    );
+    assert!(!out.contains("held back"), "{out}");
+    let r = pending_texts(&e);
+    assert!(
+        !r.contains("I'm a nurse") && !r.contains("tea to coffee"),
+        "{r}"
+    );
+    e.fails(
+        &[
+            "import",
+            &v2("export"),
+            "--conversations",
+            "--extractor",
+            "heuristic",
+            "--tag",
+            "zzzz=me",
+        ],
+        2,
+    );
+    e.fails(&["import", &v2("export"), "--tag", "c0000004=boss"], 2);
+
+    // Control: tagged as the owner, it is imported.
+    let e2 = Env::new();
+    e2.init();
+    let out = e2.ok(&[
+        "import",
+        &v2("export"),
+        "--conversations",
+        "--extractor",
+        "heuristic",
+        "--tag",
+        "c0000004=me",
+    ]);
+    assert!(out.contains("25 candidate memories proposed"), "{out}");
+    assert!(pending_texts(&e2).contains("tea to coffee"));
+}
+
+/// SPEC-05b §4: in review, `t` tags a proposal's whole conversation as someone else's and
+/// rejects everything waiting from it.
+#[test]
+fn review_tags_a_conversation_as_someone_elses() {
+    use std::io::Write as _;
+    let e = Env::new();
+    e.init();
+    e.ok(&["import", &v2("export"), "--extractor", "heuristic"]);
+    let mut child = e
+        .cmd()
+        .args(["review", "session"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"t o\nSam\ny")
+        .expect("keys");
+    let o = child.wait_with_output().expect("wait");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("rejected: the conversation is Sam's"), "{out}");
+    assert!(
+        out.contains("rejected 20") && out.contains("0 still waiting"),
+        "{out}"
+    );
+    assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
+    // Bulk by group, non-interactive.
+    e.ok(&["review", "clear-rejected", "--yes"]);
+    e.ok(&["import", &v2("export"), "--extractor", "heuristic"]);
+    e.fails(&["review", "reject-all", "--label", "pii"], 1);
+    let out = e.ok(&["review", "reject-all", "--label", "pii", "--yes"]);
+    assert!(out.starts_with("Rejected "), "{out}");
+    assert!(!e
+        .ok(&["review", "list", "--label", "pii"])
+        .contains(" waiting."));
+}

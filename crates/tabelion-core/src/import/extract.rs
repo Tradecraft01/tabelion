@@ -31,14 +31,23 @@ pub struct Candidate {
     pub conversation_id: String,
     /// Message time (unix ms; 0 if unknown).
     pub message_ts: i64,
-    /// 0.3–0.8.
+    /// 0.3–0.8 (v2: 0–1).
     pub confidence: f32,
+    /// Part of the export, when not conversations (`memories`, SPEC-05b): provenance source
+    /// `import:<vendor>:<part>`.
+    pub part: Option<String>,
+    /// Provenance `derivation` (`extract_v1`, `memories_v1/<extractor>`, …).
+    pub derivation: String,
 }
 
 impl Candidate {
-    /// Provenance `source`: `import:<vendor>`.
+    /// Provenance `source`: `import:<vendor>`, or `import:<vendor>:<part>` (SPEC-05b; always
+    /// with an `origin_ref`, so never confused with the v4 joined form, ADR-0013).
     pub fn provenance_source(&self) -> String {
-        format!("import:{}", self.source.tag())
+        match &self.part {
+            Some(p) => format!("import:{}:{p}", self.source.tag()),
+            None => format!("import:{}", self.source.tag()),
+        }
     }
 
     /// Provenance `origin_ref`: the conversation id (`memory` for the memory section).
@@ -203,6 +212,8 @@ pub fn extract(conv: &Conversation, source: Source, labeler: &dyn Labeler) -> Ve
                 },
                 message_ts: m.ts,
                 confidence,
+                part: None,
+                derivation: DERIVATION.into(),
             });
         }
     }
@@ -226,6 +237,8 @@ pub fn extract_memories(
             conversation_id: "memory".into(),
             message_ts: 0,
             confidence: 0.8,
+            part: None,
+            derivation: DERIVATION.into(),
         })
         .collect()
 }

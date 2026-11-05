@@ -214,6 +214,49 @@ fn item(text: &str, labels: &[&str]) -> ImportItem {
         origin_ref: Some("conv-1".into()),
         ts: 1_714_557_601_000,
         confidence: 0.6,
+        derivation: None,
+    }
+}
+
+/// SPEC-05b: memories-file candidates carry `import:claude:memories` and a v2 derivation; a
+/// part is accepted only with an `origin_ref`, and junk derivations are refused.
+#[tokio::test]
+async fn import_v2_sources_and_derivations() {
+    let f = fixture().await;
+    let mut m = item("Alex is allergic to penicillin", &["health"]);
+    m.source = "import:claude:memories".into();
+    m.origin_ref = Some("memories/7f3c".into());
+    m.derivation = Some("memories_v1/heuristic_v1".into());
+    let out = f.door.owner_import(vec![m.clone()]).await.expect("import");
+    let st = f.door.vault().read().await;
+    let mem = &st.state(&f.door.space()).expect("space").memories[&out.proposed[0]];
+    assert_eq!(mem.provenance.source, "import:claude:memories");
+    assert_eq!(mem.provenance.origin_ref.as_deref(), Some("memories/7f3c"));
+    assert_eq!(mem.provenance.derivation, "memories_v1/heuristic_v1");
+    drop(st);
+    for bad in [
+        ImportItem {
+            origin_ref: None,
+            ..m.clone()
+        },
+        ImportItem {
+            source: "import:claude:memories:x".into(),
+            ..m.clone()
+        },
+        ImportItem {
+            source: "import:Claude".into(),
+            ..m.clone()
+        },
+        ImportItem {
+            derivation: Some("Bad Derivation!".into()),
+            ..m.clone()
+        },
+        ImportItem {
+            derivation: Some(String::new()),
+            ..m.clone()
+        },
+    ] {
+        assert!(f.door.owner_import(vec![bad]).await.is_err());
     }
 }
 

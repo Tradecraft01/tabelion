@@ -30,7 +30,7 @@ Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer th
 | `deny` | `request_id` | DecidedRequest | SPEC-06b |
 | `decide` | `request_id, decision` | DecidedRequest | SPEC-06b; `allow_once.labels` SPEC-07 |
 | `pending` | — | `{requests: [Request]}` | SPEC-06b |
-| `import` | `items[]` (≤ 1000) | `{proposed[], duplicates, rejected}` | SPEC-05 |
+| `import` | `items[]` (≤ 1000): `{content, labels[], source, origin_ref?, ts, confidence, derivation?}` | `{proposed[], duplicates, rejected}` | SPEC-05; `derivation?` (default `extract_v1`, `[a-z0-9_.:/-]{1,64}`) and `source: import:<vendor>:<part>` (only with `origin_ref`) SPEC-05b (ADR-0016) |
 | `accept` | `memory_id, labels?` | `{memory_id}` | SPEC-05 |
 | `reject` | `memory_id` | `{}` | SPEC-05 |
 | `clear_rejected` | — | `{cleared}` | SPEC-05 |

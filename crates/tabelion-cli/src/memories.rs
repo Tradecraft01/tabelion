@@ -36,8 +36,16 @@ pub fn display_source(cfg: &DoorConfig, m: &Memory) -> String {
     if p.source == "door" {
         format!("door:{}", agent_name(cfg, &p.actor))
     } else if let Some(rest) = p.source.strip_prefix("import:") {
-        // v5: `import:<vendor>`; a v4 string carried `:<conversation id>` too.
-        format!("import:{}", clean(rest.split(':').next().unwrap_or(rest)))
+        // v5: `import:<vendor>` or `import:<vendor>:<part>` (SPEC-05b, always with an
+        // origin_ref); a v4 string carried `:<conversation id>` instead, never shown.
+        let mut it = rest.split(':');
+        let vendor = it.next().unwrap_or(rest);
+        match (it.next(), p.origin_ref.is_some()) {
+            (Some(part), true) if part.chars().all(|c| c.is_ascii_lowercase() || c == '_') => {
+                format!("import:{}:{}", clean(vendor), clean(part))
+            }
+            _ => format!("import:{}", clean(vendor)),
+        }
     } else {
         clean(&p.source)
     }

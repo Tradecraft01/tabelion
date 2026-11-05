@@ -195,3 +195,61 @@ fn fuzz_zip_container() {
     }
     println!("zip: {n} inputs, no panic");
 }
+
+/// SPEC-05b: manifests, single conversations, memories prose (split, labelled, attributed).
+#[test]
+fn fuzz_v2_parsers_and_extractors() {
+    use tabelion_core::import::attribution::{detect, Group};
+    use tabelion_core::import::extract2::{Extractor, HeuristicExtractor};
+    use tabelion_core::import::sensitivity::SensitiveLabeler;
+    use tabelion_core::import::Labeler;
+    run(
+        "v2",
+        &[
+            "claude_v2/export/manifest.json",
+            "claude_v2/expected_memories.json",
+            "claude_conversations.json",
+        ],
+        |d| {
+            let _ = tabelion_core::import::v2::manifest_parts(d);
+            let text = String::from_utf8_lossy(d);
+            let facts = HeuristicExtractor.split_memories(&text).unwrap_or_default();
+            for f in &facts {
+                let _ = SensitiveLabeler.suggest(&f.text);
+            }
+            let _ = detect(&[Group {
+                origin: "memories/x".into(),
+                is_memories: true,
+                facts: facts.iter().map(|f| f.text.as_str()).collect(),
+            }]);
+            match claude::parse_one(d) {
+                Ok(c) => {
+                    let _ = HeuristicExtractor.conversation_facts(&c);
+                    1
+                }
+                Err(_) => 0,
+            }
+        },
+    );
+}
+
+/// SPEC-05b: mutated part zips and nested-zip containers through `read_any`.
+#[test]
+fn fuzz_v2_zips() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let p = dir.path().join("e.zip");
+    let seeds = [
+        seed("claude_v2/export/memories.zip"),
+        seed("claude_v2/export/conversations-001.zip"),
+        seed("claude_v2/export/conversations-002.zip"),
+        seed("claude_v2/claude_v2_export.zip"),
+    ];
+    let mut rng = Rng(4242);
+    let n = (iters() / 20).max(500);
+    for _ in 0..n {
+        let s = &seeds[rng.below(seeds.len())];
+        std::fs::write(&p, mutate(&mut rng, s)).expect("w");
+        let _ = tabelion_core::import::read_any(&p, None, true, |_, _, _| Ok(()), |_| Ok(()));
+    }
+    println!("v2 zips: {n} inputs, no panic");
+}

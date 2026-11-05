@@ -272,8 +272,8 @@ where
     ) -> Result<ImportOutcome, DoorError> {
         use tabelion_core::import::{extract, normalize};
         for i in &items {
-            let ok = i.source.starts_with("import:")
-                && !i.source["import:".len()..].contains(':')
+            let ok = import_source_ok(&i.source, i.origin_ref.as_deref())
+                && i.derivation.as_deref().is_none_or(derivation_ok)
                 && i.origin_ref
                     .as_deref()
                     .is_none_or(|r| !r.is_empty() && r.len() <= 128)
@@ -283,7 +283,7 @@ where
                 && (0.0..=1.0).contains(&i.confidence);
             if !ok {
                 return Err(DoorError::Config(
-                    "each candidate needs text (≤ 2000 chars), an import: source and a confidence in [0, 1]".into(),
+                    "each candidate needs text (≤ 2000 chars), an import: source, a valid derivation and a confidence in [0, 1]".into(),
                 ));
             }
         }
@@ -322,7 +322,7 @@ where
                             source: i.source,
                             actor: extract::ACTOR.into(),
                             ts: i.ts,
-                            derivation: extract::DERIVATION.into(),
+                            derivation: i.derivation.unwrap_or_else(|| extract::DERIVATION.into()),
                             origin_ref: i.origin_ref,
                             supersedes: None,
                         },
@@ -574,8 +574,39 @@ pub struct ImportItem {
     pub origin_ref: Option<String>,
     /// Message time (unix ms).
     pub ts: i64,
-    /// 0.3–0.8.
+    /// 0.3–0.8 (v2 extractors: 0–1).
     pub confidence: f32,
+    /// Provenance derivation (SPEC-05b; additive): default `extract_v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<String>,
+}
+
+/// `import:<vendor>`, or `import:<vendor>:<part>` only together with an `origin_ref` (SPEC-05b):
+/// ADR-0013's split of the v4 joined form runs only when `origin_ref` is absent, so a part
+/// can never be read as a conversation id.
+fn import_source_ok(source: &str, origin_ref: Option<&str>) -> bool {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 32
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    match source
+        .strip_prefix("import:")
+        .map(|r| r.split(':').collect::<Vec<_>>())
+    {
+        Some(v) if v.len() == 1 => ok(v[0]),
+        Some(v) if v.len() == 2 => ok(v[0]) && ok(v[1]) && origin_ref.is_some(),
+        _ => false,
+    }
+}
+
+/// `[a-z0-9_.:/-]{1,64}`.
+fn derivation_ok(d: &str) -> bool {
+    (1..=64).contains(&d.len())
+        && d.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | ':' | '/' | '-')
+        })
 }
 
 /// What [`Door::owner_import`] did.
