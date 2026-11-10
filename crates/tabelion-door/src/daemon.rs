@@ -438,6 +438,7 @@ async fn allow_once<S>(
     id: u64,
     request_id: uuid::Uuid,
     labels: Option<Vec<tabelion_core::Label>>,
+    channel: requests::Channel,
 ) -> Reply
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
@@ -461,7 +462,7 @@ where
         );
     };
     let d = match door
-        .owner_decide(request_id, OwnerDecision::Once { labels })
+        .owner_decide(request_id, OwnerDecision::Once { labels }, channel)
         .await
     {
         Ok(d) => d,
@@ -552,7 +553,12 @@ where
         | OpCall::Decide { request_id, .. } => Some(*request_id),
         _ => None,
     };
-    let reply = handle_op(shared, id, call.op).await;
+    let channel = if app {
+        requests::Channel::App
+    } else {
+        requests::Channel::Cli
+    };
+    let reply = handle_op(shared, id, call.op, channel).await;
     if let (Some(request_id), Some(v)) = (decided_request, &reply.ok) {
         let approved = v.get("approved").and_then(Value::as_bool).unwrap_or(false);
         let _ = shared.app_events.send(Event::Decided {
@@ -661,7 +667,12 @@ where
     }
 }
 
-async fn handle_op<S>(shared: &Arc<Shared<S>>, id: u64, op: OpCall) -> Reply
+async fn handle_op<S>(
+    shared: &Arc<Shared<S>>,
+    id: u64,
+    op: OpCall,
+    channel: requests::Channel,
+) -> Reply
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
 {
@@ -702,7 +713,11 @@ where
             request_id,
             decision: DecisionMsg::Allow { ttl_secs, labels },
         } => door
-            .owner_decide(request_id, OwnerDecision::Approve { ttl_secs, labels })
+            .owner_decide(
+                request_id,
+                OwnerDecision::Approve { ttl_secs, labels },
+                channel,
+            )
             .await
             .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
         OpCall::Deny { request_id }
@@ -710,13 +725,13 @@ where
             request_id,
             decision: DecisionMsg::Deny,
         } => door
-            .owner_decide(request_id, OwnerDecision::Deny)
+            .owner_decide(request_id, OwnerDecision::Deny, channel)
             .await
             .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
         OpCall::Decide {
             request_id,
             decision: DecisionMsg::AllowOnce { labels },
-        } => return allow_once(shared, id, request_id, labels).await,
+        } => return allow_once(shared, id, request_id, labels, channel).await,
         OpCall::Import { items } => {
             if items.len() > 1000 {
                 return err(id, "invalid", "at most 1000 candidates per call");

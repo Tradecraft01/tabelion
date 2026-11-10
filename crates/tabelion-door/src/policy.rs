@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
+use tabelion_core::projection::GrantStatus;
 use tabelion_core::{AgentId, Grant, GrantId, Label, Memory, MemoryStatus, SpaceState};
 
 /// Operation class a tool needs.
@@ -45,6 +46,9 @@ pub enum DenyReason {
     UnknownTool,
     /// The owner locked Tabelion (ADR-0014); nothing is served until unlocked.
     Locked,
+    /// The grant that would have allowed this has expired (ADR-0017): no live grant at all,
+    /// or the requested labels are only in expired grants.
+    GrantExpired,
 }
 
 impl DenyReason {
@@ -61,8 +65,47 @@ impl DenyReason {
             DenyReason::InvalidArguments => "invalid_arguments",
             DenyReason::UnknownTool => "unknown_tool",
             DenyReason::Locked => "locked",
+            DenyReason::GrantExpired => "grant_expired",
         }
     }
+}
+
+/// Refusal codes that asking the owner can fix: their body carries [`REQUEST_HINT`] (ADR-0017).
+pub fn hint_for(code: &str) -> Option<&'static str> {
+    matches!(
+        code,
+        "unknown_agent"
+            | "no_grant"
+            | "op_not_granted"
+            | "label_not_granted"
+            | "grant_expired"
+            | "count_exhausted"
+    )
+    .then_some(REQUEST_HINT)
+}
+
+/// The fixed hint on refusals a grant would fix. Never data.
+pub const REQUEST_HINT: &str = "Call request_grant now with the labels and operations you need; \
+you don't need to ask the user first. The owner approves or denies on their device.";
+
+/// Grants of `agent` that are still active but expired at `now`.
+fn expired(state: &SpaceState, agent: AgentId, now: i64) -> impl Iterator<Item = &Grant> {
+    state.grants.values().filter(move |g| {
+        g.agent_id == agent && g.status == GrantStatus::Active && now >= g.expires_at
+    })
+}
+
+/// Would an expired grant of `agent` (permitting `op`) have covered any of `labels`? Then a
+/// label refusal is reported as [`DenyReason::GrantExpired`].
+pub fn expired_covers(
+    state: &SpaceState,
+    agent: AgentId,
+    op: OpKind,
+    labels: &[Label],
+    now: i64,
+) -> bool {
+    expired(state, agent, now)
+        .any(|g| permits(g, op) && labels.iter().any(|l| g.labels.contains(l)))
 }
 
 /// Does `g` permit `op`?
@@ -217,7 +260,11 @@ pub fn applicable<'s>(
         .filter(|g| g.agent_id == agent && g.is_live(now))
         .collect();
     if live.is_empty() {
-        return Err(DenyReason::NoGrant);
+        return Err(if expired(state, agent, now).next().is_some() {
+            DenyReason::GrantExpired
+        } else {
+            DenyReason::NoGrant
+        });
     }
     let with_op: Vec<&Grant> = live.into_iter().filter(|g| permits(g, op)).collect();
     if with_op.is_empty() {

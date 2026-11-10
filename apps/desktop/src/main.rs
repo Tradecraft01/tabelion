@@ -372,9 +372,10 @@ async fn reader(core: &Core) -> Result<tabelion_core::Vault<tabelion_core::Sqlit
 
 #[tauri::command]
 async fn decided(core: State<'_, Core>) -> Res<Vec<views::DecidedView>> {
+    let (entries, _) = chain(&core).await.map_err(msg)?;
     let v = reader(&core).await.map_err(msg)?;
     let cfg = home::door_config(&core.home).map_err(msg)?;
-    views::decided(&v, &cfg, 50).await.map_err(msg)
+    views::decided(&v, &cfg, &entries, 50).await.map_err(msg)
 }
 
 async fn chain(

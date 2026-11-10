@@ -5,12 +5,31 @@
 const $ = (id) => document.getElementById(id);
 let current = null;      // the request shown
 let kept = new Set();    // labels the owner keeps (narrowing)
+let ttl = null;          // seconds "Allow for" grants: one of ttlChoices(current)
 let state = {};
 // Clicks are ignored for a moment after a request appears, so a click meant for another
 // window can't land on Allow when the prompt pops up under the pointer.
 const SETTLE_MS = 700;
 let settledAt = 0;
 let shownId = null;
+
+// TTL chips: 10 min, 1 h and the agent's ask, never longer than the ask (a TTL can only
+// shorten). The shortest is suggested (selected), so a one-off question gets a short grant.
+function ttlChoices(req) {
+  return [...new Set([600, 3600, req.ttl_secs])].filter((t) => t <= req.ttl_secs).sort((a, b) => a - b);
+}
+
+function renderTtl() {
+  const ask = current.ttl_secs;
+  clear($("ttl-chips"), ttlChoices(current).map((t) => {
+    const b = h("button", {
+      class: t === ttl ? "chip ttl sel" : "chip ttl",
+      title: t === ask ? "What the agent asked for" : "A shorter grant than the agent asked for",
+    }, t === ask ? `${shortSpan(t)} (asked)` : shortSpan(t));
+    b.addEventListener("click", () => { ttl = t; renderTtl(); renderButtons(); });
+    return b;
+  }));
+}
 
 function narrowed() {
   return current && kept.size < current.labels.length;
@@ -27,7 +46,7 @@ function renderButtons() {
   if (Date.now() < settledAt) return;
   $("deny").disabled = false;
   const locked = !state.unlocked;
-  $("allow").textContent = `Allow for ${shortSpan(current.ttl_secs)}`;
+  $("allow").textContent = `Allow for ${shortSpan(ttl)}`;
   $("allow").disabled = locked || kept.size === 0;
   $("once").disabled = locked || kept.size === 0;
   if (locked) {
@@ -50,6 +69,7 @@ function render(list) {
   if (current.request_id !== shownId) {
     shownId = current.request_id;
     kept = new Set(current.labels);
+    ttl = ttlChoices(current)[0];
     settle();
   }
   $("agent").textContent = current.agent || "An agent";
@@ -68,8 +88,9 @@ function render(list) {
     });
     return b;
   }));
+  renderTtl();
   const lim = limitsText(current.limits);
-  $("ttl").textContent = span(current.ttl_secs) + (lim ? ` · ${lim}` : "");
+  $("ttl").textContent = lim || "";
   renderButtons();
 }
 
@@ -97,7 +118,7 @@ $("deny").addEventListener("click", () => answer("deny"));
 $("once").addEventListener("click", () => answer({ allow_once: narrowed() ? { labels: [...kept] } : {} }));
 $("allow").addEventListener("click", () => {
   const labels = narrowed() ? [...kept] : null;
-  answer({ allow: { ttl_secs: current.ttl_secs, labels } });
+  answer({ allow: { ttl_secs: ttl, labels } });
 });
 // Esc closes the prompt and leaves the request waiting; Enter does nothing on purpose.
 document.addEventListener("keydown", (e) => {

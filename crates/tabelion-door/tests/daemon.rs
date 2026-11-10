@@ -413,7 +413,7 @@ async fn allow_once_ends_after_an_hour_even_while_connected() {
     )
     .await;
     assert_eq!(
-        r["reason"], "no_grant",
+        r["reason"], "grant_expired",
         "expired after 3600 s, connection still open"
     );
     drop(door);
@@ -495,7 +495,7 @@ async fn daemon_start_revokes_session_grants_left_by_a_previous_run() {
         .and_then(|s| s.parse().ok())
         .expect("id");
     f.door
-        .owner_decide(rid, OwnerDecision::Once { labels: None })
+        .owner_decide(rid, OwnerDecision::Once { labels: None }, Channel::App)
         .await
         .expect("once");
     assert_eq!(

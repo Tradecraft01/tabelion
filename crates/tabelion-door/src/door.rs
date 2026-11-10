@@ -19,7 +19,7 @@ use crate::config::Identity;
 use crate::ledger::{DoorLedger, Record};
 use crate::pack::{Pack, PackBuilder, PackInput, PackKey, TemplatePackBuilder};
 use crate::policy::{
-    applicable, covers, pii_allowed, visible_through, DenyReason, Limiter, OpKind,
+    applicable, covers, expired_covers, pii_allowed, visible_through, DenyReason, Limiter, OpKind,
 };
 use crate::redact::{Redactor, PII_LABEL};
 use crate::schema::{
@@ -541,7 +541,10 @@ where
         ToolResponse {
             is_error: true,
             body: if recorded.is_ok() {
-                json!({"error": error, "reason": code})
+                match crate::policy::hint_for(code) {
+                    Some(hint) => json!({"error": error, "reason": code, "hint": hint}),
+                    None => json!({"error": error, "reason": code}),
+                }
             } else {
                 json!({"error": "unavailable", "reason": "ledger_unavailable"})
             },
@@ -558,11 +561,19 @@ where
         let state = v.state(&self.space).ok_or(Fail::Internal)?;
         let grants = applicable(state, agent, OpKind::Read, now, &self.limiter)?;
         let wanted: Vec<Label> = requested
-            .into_iter()
+            .iter()
             .filter(|l| grants.iter().any(|g| g.labels.contains(l)))
+            .cloned()
             .collect();
         if !a.labels.is_empty() && wanted.is_empty() {
-            return Err(DenyReason::LabelNotGranted.into());
+            return Err(
+                if expired_covers(state, agent, OpKind::Read, &requested, now) {
+                    DenyReason::GrantExpired
+                } else {
+                    DenyReason::LabelNotGranted
+                }
+                .into(),
+            );
         }
         let limit = a.limit as usize;
         let mut window = (limit * 8).max(64);
@@ -669,7 +680,14 @@ where
                 grants.into_iter().filter(|g| covers(g, &labels)).collect()
             };
             if used.is_empty() {
-                return Err(DenyReason::LabelNotGranted.into());
+                return Err(
+                    if expired_covers(state, agent, OpKind::Write, &labels, now) {
+                        DenyReason::GrantExpired
+                    } else {
+                        DenyReason::LabelNotGranted
+                    }
+                    .into(),
+                );
             }
             self.limiter.try_charge(&used, now)?;
             (

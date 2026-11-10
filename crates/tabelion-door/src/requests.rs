@@ -77,6 +77,21 @@ pub struct DecidedRequest {
     pub scope: GrantScope,
     /// When decided (unix ms).
     pub decided_at: i64,
+    /// Where it was decided (SPEC-07.1; absent in records decided before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+}
+
+/// Where a decision was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    /// The desktop app (its `app` connection).
+    App,
+    /// An owner connection: the CLI.
+    Cli,
+    /// Tabelion itself (no person decided).
+    System,
 }
 
 fn seal<S: Store + KeyStore, T: Serialize>(
@@ -179,6 +194,7 @@ pub async fn decide<S>(
     request_id: uuid::Uuid,
     decision: OwnerDecision,
     now: i64,
+    channel: Channel,
 ) -> Result<DecidedRequest, DoorError>
 where
     S: AtomicStore + Clone,
@@ -217,6 +233,7 @@ where
                 labels: None,
                 scope: GrantScope::Standing,
                 decided_at: now,
+                channel: Some(channel),
             };
             let value = seal(vault, space, &dkey, &out)?;
             vault.store().clone().kv_batch(move_ops(value)).await?;
@@ -269,6 +286,7 @@ where
                 labels: Some(labels.clone()),
                 scope,
                 decided_at: now,
+                channel: Some(channel),
                 request,
             };
             let value = seal(vault, space, &dkey, &out)?;

@@ -44,6 +44,8 @@ Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer th
 | `status` | — | `{pid, version, protocol, uptime_secs, connections, idle_timeout_secs, ledger_seq, locked}` (`locked` since SPEC-07) | SPEC-06b |
 | `shutdown` | — | `{}` | SPEC-06b |
 
+`DecidedRequest` = `{request, approved, grant_id?, ttl_secs?, labels?, scope, decided_at, channel?}`. `channel` (SPEC-07.1, additive) is where it was decided: `app` (an `app` connection's `decide`), `cli` (an `owner` connection), `system`; absent in records decided before.
+
 - `Request = {request_id, agent, labels[], ops, ttl_secs, limits{rate_per_min?,count?,budget?}, reason?, at}`. `reason` is the agent's text: untrusted.
 - `Decision = {"allow":{"ttl_secs"?,"labels"?}} | {"allow_once":{"labels"?}} | "deny"`. TTL can only shorten and labels can only narrow (a non-empty subset). `allow_once` is accepted only while the requesting door connection is open. It issues a session grant for `min(requested, 3600 s)` with the labels decided (ADR-0012, ADR-0014 §6).
 

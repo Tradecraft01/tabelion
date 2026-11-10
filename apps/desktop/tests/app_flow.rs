@@ -292,8 +292,15 @@ async fn day_two_request_prompt_allow_search_record() {
     }
     // The decision is in Requests, newest first.
     let v = s.reader().await.expect("reader");
-    let dec = views::decided(&v, &cfg, 10).await.expect("decided");
+    let dec = views::decided(&v, &cfg, &entries, 10)
+        .await
+        .expect("decided");
     assert!(dec[0].approved && dec[0].request_id == req.request_id && !dec[0].once);
+    assert_eq!(
+        (dec[0].by, dec[0].kind),
+        (Some("app"), "request"),
+        "decided in the app"
+    );
 }
 
 /// App closed: the request stays pending, the CLI's approve works, and the app on relaunch
@@ -339,9 +346,10 @@ async fn app_closed_request_stays_pending_cli_approves_relaunch_shows_decided() 
     let s = unlocked(&h);
     let v = s.reader().await.expect("reader");
     let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
-    let dec = views::decided(&v, &cfg, 10).await.expect("decided");
+    let dec = views::decided(&v, &cfg, &[], 10).await.expect("decided");
     assert_eq!(serde_json::to_value(dec[0].request_id).expect("id"), rid);
     assert!(dec[0].approved);
+    assert_eq!(dec[0].by, Some("cli"), "`tabelion approve` is the CLI");
     assert_eq!(
         agent
             .tool("search_context", json!({"query": "phone"}))
@@ -440,6 +448,18 @@ async fn context_and_agents_screens() {
     let a = views::agents(&v, &cfg, now).await.expect("agents");
     assert_eq!(a[0].grants.len(), 1);
     assert_eq!(a[0].grants[0].id, g["grant_id"].as_str().expect("gid"));
+    assert!(a[0].expired.is_empty());
+    // An hour later it has run out: listed as expired, no longer live (SPEC-07.1).
+    let later = views::agents(&v, &cfg, now + 3_700_000)
+        .await
+        .expect("agents");
+    assert!(later[0].grants.is_empty());
+    assert_eq!(later[0].expired.len(), 1);
+    // Past the 30-day window it is no longer listed.
+    let much_later = views::agents(&v, &cfg, now + 3_700_000 + views::EXPIRED_SHOWN_MS)
+        .await
+        .expect("agents");
+    assert!(much_later[0].expired.is_empty());
     drop(v);
 
     // Accept the proposal with another label; relabel the original; revoke.
@@ -470,5 +490,11 @@ async fn context_and_agents_screens() {
     assert_eq!(all.memories.len(), 2);
     assert!(views::agents(&v, &cfg, now).await.expect("agents")[0]
         .grants
+        .is_empty());
+    // Revoked is not "expired".
+    assert!(views::agents(&v, &cfg, now + 3_700_000)
+        .await
+        .expect("agents")[0]
+        .expired
         .is_empty());
 }

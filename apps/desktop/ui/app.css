@@ -70,6 +70,9 @@ input[type=checkbox] { accent-color: var(--accent); }
 }
 button.chip { box-shadow: none; }
 button.chip.off { background: var(--chip-off); color: var(--muted); text-decoration: line-through; }
+/* TTL choices on the prompt: one selected, the others plain (not struck through). */
+button.chip.ttl { background: var(--chip-off); color: var(--muted); }
+button.chip.ttl.sel { background: var(--chip); color: var(--text); border-color: var(--accent); }
 
 /* ---- main window ---- */
 .app { display: grid; grid-template-columns: 188px 1fr; height: 100%; }

@@ -9,6 +9,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use tabelion_core::SqliteStore;
+use tabelion_door::policy::REQUEST_HINT;
 use tabelion_door::*;
 
 async fn connect(f: &Fixture, who: Identity) -> RunningService<RoleClient, ()> {
@@ -82,7 +83,7 @@ async fn c3_c4_unidentified_client() {
         assert_eq!(r.is_error, Some(true));
         assert_eq!(
             structured(&r),
-            json!({"error": "access_denied", "reason": "unknown_agent"})
+            json!({"error": "access_denied", "reason": "unknown_agent", "hint": REQUEST_HINT})
         );
     }
     let r = tool(
@@ -103,7 +104,7 @@ async fn c5_c6_grants_scope_results() {
     let r = tool(&bob, "search_context", json!({"query": "tea"})).await;
     assert_eq!(
         structured(&r),
-        json!({"error": "access_denied", "reason": "no_grant"})
+        json!({"error": "access_denied", "reason": "no_grant", "hint": REQUEST_HINT})
     );
 
     let alice = connect(&f, f.alice.clone()).await;

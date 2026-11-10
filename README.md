@@ -1,5 +1,7 @@
 # Tabelion
 
+*The `.md` files here are plain text: open them in any text editor, or read them on GitHub.*
+
 **The door your AIs go through, and the record of what they did.**
 
 Every assistant and agent you use (or your company uses) reaches what it may know about you through one permissioned door (MCP): it sees only the scope you grant, nothing by default. Every read, write and action through that door is written to a signed, append-only record. What sits behind the door stays on your device, encrypted under your keys.

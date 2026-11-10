@@ -182,12 +182,13 @@ where
         self: &Arc<Self>,
         request_id: uuid::Uuid,
         decision: OwnerDecision,
+        channel: requests::Channel,
     ) -> Result<DecidedRequest, DoorError> {
         let space = self.space();
         let now = self.clock.now_millis();
         let mut v = self.vault().write().await;
         let owner = v.owner();
-        let d = requests::decide(&mut v, &space, request_id, decision, now).await?;
+        let d = requests::decide(&mut v, &space, request_id, decision, now, channel).await?;
         drop(v);
         let r = &d.request;
         let ch = match d.scope {

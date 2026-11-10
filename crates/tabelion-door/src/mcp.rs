@@ -16,8 +16,8 @@ use crate::door::{Door, ToolResponse};
 use crate::schema::NAMESPACE;
 
 const INSTRUCTIONS: &str = "Tabelion is the door to the user's context and the record of what \
-agents do with it. Everything is default-deny: call request_grant to ask for access to labels. \
-Every call, including refused ones, is written to the user's signed ledger.";
+agents do with it. Everything is default-deny: call request_grant to ask for access to labels, \
+directly when a call is refused (the owner decides on their device). Every call, including refused ones, is written to the user's signed ledger.";
 
 /// MCP server for one client.
 pub struct DoorServer<S: Store + KeyStore> {

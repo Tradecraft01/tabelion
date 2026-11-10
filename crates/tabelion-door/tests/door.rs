@@ -693,3 +693,85 @@ async fn every_call_is_one_signed_entry_in_order() {
     }
     assert_eq!(c.space(), *f.door.space().as_bytes());
 }
+
+/// ADR-0017: an expired grant is reported as `grant_expired` (not `no_grant` or
+/// `label_not_granted`), and refusals a grant would fix carry the fixed request hint.
+#[tokio::test]
+async fn expired_grants_are_reported_as_such() {
+    let f = fixture().await;
+    let bob = f.bob.agent_id().expect("id");
+    let short = |labels: &[&str]| OwnerGrant {
+        agent_id: bob,
+        labels: labels.iter().map(|s| l(s)).collect(),
+        ops: ops(true, false, false),
+        ttl_secs: 600,
+        limits: Limits::default(),
+    };
+    f.door.owner_grant(short(&["health"])).await.expect("grant");
+    let r = call(&f, &f.bob, "search_context", json!({"query": ""})).await;
+    assert!(!r.is_error, "{r:?}");
+    // The vault stamps expiry from the wall clock: move the door's clock past it.
+    let expires = {
+        let v = f.door.vault().read().await;
+        v.state(&f.door.space())
+            .expect("state")
+            .grants
+            .values()
+            .filter(|g| g.agent_id == bob)
+            .map(|g| g.expires_at)
+            .max()
+            .expect("grant")
+    };
+    f.clock.set(expires + 1_000);
+    let r = call(&f, &f.bob, "search_context", json!({"query": ""})).await;
+    denied(&r, "grant_expired");
+    assert_eq!(r.body["hint"], tabelion_door::policy::REQUEST_HINT);
+    // A live grant for other labels: asking for the expired one's label says so; a label
+    // never granted is still label_not_granted.
+    f.door
+        .owner_grant(OwnerGrant {
+            ttl_secs: 3600,
+            ..short(&["food"])
+        })
+        .await
+        .expect("grant");
+    denied(
+        &call(
+            &f,
+            &f.bob,
+            "search_context",
+            json!({"query": "", "labels": ["health"]}),
+        )
+        .await,
+        "grant_expired",
+    );
+    denied(
+        &call(
+            &f,
+            &f.bob,
+            "search_context",
+            json!({"query": "", "labels": ["contact"]}),
+        )
+        .await,
+        "label_not_granted",
+    );
+    // Revoked is not expired.
+    let carol = agent("carol");
+    let g = f
+        .door
+        .owner_grant(OwnerGrant {
+            agent_id: carol.agent_id().expect("id"),
+            ..short(&["food"])
+        })
+        .await
+        .expect("grant")
+        .0;
+    f.door.owner_revoke(g).await.expect("revoke");
+    denied(
+        &call(&f, &carol, "search_context", json!({"query": ""})).await,
+        "no_grant",
+    );
+    // Codes a grant can't fix carry no hint.
+    let r = call(&f, &f.alice, "nonexistent_tool", json!({})).await;
+    assert!(r.body.get("hint").is_none(), "{r:?}");
+}

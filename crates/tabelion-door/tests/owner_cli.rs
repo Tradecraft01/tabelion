@@ -63,7 +63,7 @@ async fn approve_is_one_owner_entry_and_takes_effect_at_once() {
             labels: Some(vec![]),
         },
     ] {
-        assert!(f.door.owner_decide(id, bad).await.is_err());
+        assert!(f.door.owner_decide(id, bad, Channel::Cli).await.is_err());
     }
     let d = f
         .door
@@ -73,9 +73,11 @@ async fn approve_is_one_owner_entry_and_takes_effect_at_once() {
                 ttl_secs: Some(300),
                 labels: Some(vec![l("health")]),
             },
+            Channel::App,
         )
         .await
         .expect("approve");
+    assert_eq!(d.channel, Some(Channel::App));
     let gid = d.grant_id.expect("grant");
     {
         let v = f.door.vault().read().await;
@@ -84,7 +86,11 @@ async fn approve_is_one_owner_entry_and_takes_effect_at_once() {
         assert!(pending(&v, &f.door.space()).await.expect("p").is_empty());
         assert_eq!(decided(&v, &f.door.space()).await.expect("d").len(), 1);
     }
-    assert!(f.door.owner_decide(id, OwnerDecision::Deny).await.is_err());
+    assert!(f
+        .door
+        .owner_decide(id, OwnerDecision::Deny, Channel::Cli)
+        .await
+        .is_err());
     let r = call(&f, &f.bob, "search_context", json!({"query": "penicillin"})).await;
     assert_eq!(ids_in(&r), vec![f.health.to_string()], "{r:?}");
     let owner = owner_entries(&f).await;
@@ -107,9 +113,10 @@ async fn deny_grant_revoke_remember_forget_are_owner_entries() {
     .await;
     let d = f
         .door
-        .owner_decide(rid(&r), OwnerDecision::Deny)
+        .owner_decide(rid(&r), OwnerDecision::Deny, Channel::Cli)
         .await
         .expect("deny");
+    assert_eq!(d.channel, Some(Channel::Cli));
     assert!(!d.approved && d.grant_id.is_none());
     denied(
         &call(&f, &f.bob, "search_context", json!({"query": "x"})).await,

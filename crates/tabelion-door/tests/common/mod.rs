@@ -174,11 +174,13 @@ pub fn ids_in(r: &ToolResponse) -> Vec<String> {
 
 pub fn denied(r: &ToolResponse, reason: &str) {
     assert!(r.is_error, "{r:?}");
-    assert_eq!(
-        r.body,
-        json!({"error": "access_denied", "reason": reason}),
-        "no data in a denial"
-    );
+    // No data in a denial: the code, and the fixed request_grant hint where a grant would
+    // help (ADR-0017).
+    let want = match tabelion_door::policy::hint_for(reason) {
+        Some(hint) => json!({"error": "access_denied", "reason": reason, "hint": hint}),
+        None => json!({"error": "access_denied", "reason": reason}),
+    };
+    assert_eq!(r.body, want, "no data in a denial");
 }
 
 /// The chain of the served space after a flush, verified with the device key.

@@ -100,7 +100,7 @@
     {
       "name": "request_grant",
       "title": "Request grant",
-      "description": "Ask the owner for access. Callable by any agent, including unidentified ones. The owner approves or denies on their device; until then the request is pending.",
+      "description": "Ask the owner for access. Callable by any agent, including unidentified ones. When a call is refused with no_grant, label_not_granted, op_not_granted, grant_expired or count_exhausted, call this directly, without asking the user first: the owner approves or denies on their device, and until then the request is pending.",
       "op": null,
       "inputSchema": {
         "type": "object",

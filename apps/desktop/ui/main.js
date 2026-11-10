@@ -97,14 +97,34 @@ async function requests() {
     h("h2", {}, "Recent decisions"),
     decided.length
       ? h("div", { class: "card" }, h("table", {},
-          h("tr", {}, h("th", {}, "When"), h("th", {}, "Agent"), h("th", {}, "Labels"), h("th", {}, "Decision")),
+          h("tr", {}, h("th", {}, "When"), h("th", {}, "Agent"), h("th", {}, "Labels"), h("th", {}, "Decision"), h("th", {}, "By")),
           decided.map((d) => h("tr", {},
             h("td", {}, when(d.decided_at)),
-            h("td", {}, d.agent),
+            h("td", {}, d.agent || "—"),
             h("td", {}, chips(d.approved ? d.granted_labels : d.labels)),
-            h("td", { class: d.approved ? "ok" : "muted" },
-              d.approved ? (d.once ? "Allowed once" : `Allowed for ${shortSpan(d.granted_ttl_secs || d.ttl_secs)}`) : "Denied")))))
+            h("td", { class: d.approved ? "ok" : "muted" }, decisionText(d)),
+            h("td", { class: "muted", title: byTitle(d.by) }, byText(d.by))))))
       : h("p", { class: "muted" }, "No decisions yet."));
+}
+
+function decisionText(d) {
+  if (d.kind === "session_ended") return "“Allow once” ended (client disconnected or hour up)";
+  if (d.kind === "auto_lock") return "Locked automatically";
+  if (!d.approved) return "Denied";
+  return d.once ? "Allowed once" : `Allowed for ${shortSpan(d.granted_ttl_secs || d.ttl_secs)}`;
+}
+
+// Where a decision was made: this app, the terminal (tabelion approve/deny), or Tabelion itself.
+function byText(by) {
+  return { app: "App", cli: "CLI", system: "Tabelion" }[by] || "—";
+}
+
+function byTitle(by) {
+  return {
+    app: "Decided in this app",
+    cli: "Decided in a terminal (tabelion approve / deny)",
+    system: "Done by Tabelion itself, not by a person",
+  }[by] || "Decided before Tabelion recorded where";
 }
 
 // ---- Record (hero) ----
@@ -302,7 +322,18 @@ async function agents() {
                 try { await invoke("revoke", { grantId: g.id }); toast("Revoked. It loses access on its next call."); await draw(); }
                 catch (e) { toast(String(e)); }
               })))))
-        : h("p", { class: "muted small", style: "margin:8px 0 0" }, "No live grants. It may ask; you'll see the prompt.")))
+        : h("p", { class: "muted small", style: "margin:8px 0 0" }, "No live grants. It may ask; you'll see the prompt."),
+      a.expired.length
+        ? h("details", { style: "margin-top:8px" },
+            h("summary", { class: "muted small" }, `Expired (${a.expired.length}): searches for these labels are refused as grant_expired until it asks again`),
+            h("table", {},
+              h("tr", {}, h("th", {}, "Labels"), h("th", {}, "May"), h("th", {}, "Ended"), h("th", { class: "n" }, "Calls")),
+              a.expired.map((g) => h("tr", { class: "muted" },
+                h("td", {}, chips(g.labels)),
+                h("td", {}, opsText(g.ops), g.once ? " · once" : null),
+                h("td", {}, `${shortSpan((now - g.expires_at) / 1000)} ago`),
+                h("td", { class: "n" }, g.used)))))
+        : null))
       : h("p", { class: "muted" }, "No agents yet."),
     h("h2", {}, "Connect a client"),
     h("div", { class: "card row" }, name, client,

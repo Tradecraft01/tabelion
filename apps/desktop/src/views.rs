@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use tabelion_core::projection::GrantStatus;
 use tabelion_core::{
-    import::is_near_duplicate, AgentId, Grant, GrantScope, Label, Limits, Memory, MemoryStatus,
-    Ops, SpaceId, SpaceState, SqliteStore, Vault,
+    import::is_near_duplicate, AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory,
+    MemoryStatus, Ops, SpaceId, SpaceState, SqliteStore, Vault,
 };
-use tabelion_door::{DecidedRequest, DoorConfig, NS_LEDGER};
+use tabelion_door::{Channel, DecidedRequest, DoorConfig, NS_LEDGER};
 use tabelion_ledger::{ActorKind, LedgerEntry, Op};
 
 use crate::Error;
@@ -69,6 +69,11 @@ pub struct DecidedView {
     pub once: bool,
     /// When decided (unix ms).
     pub decided_at: i64,
+    /// Who or where: `app`, `cli`, `system`; `None` for decisions recorded before SPEC-07.1.
+    pub by: Option<&'static str>,
+    /// `request` (a decided request), `session_ended` (an "allow once" grant ended by
+    /// Tabelion), `auto_lock` (Tabelion locked itself).
+    pub kind: &'static str,
 }
 
 impl From<&DecidedRequest> for DecidedView {
@@ -87,20 +92,77 @@ impl From<&DecidedRequest> for DecidedView {
             granted_ttl_secs: d.ttl_secs,
             once: d.scope == GrantScope::Session,
             decided_at: d.decided_at,
+            by: d.channel.map(|c| match c {
+                Channel::App => "app",
+                Channel::Cli => "cli",
+                Channel::System => "system",
+            }),
+            kind: "request",
         }
     }
 }
 
-/// The most recent decisions, newest first.
+/// What Tabelion decided itself, from the record (actor `System`): "allow once" grants ended
+/// and automatic locks. Never memory text: the grant's agent and labels only.
+fn system_decisions(
+    entries: &[LedgerEntry],
+    st: &SpaceState,
+    names: &BTreeMap<AgentId, String>,
+) -> Vec<DecidedView> {
+    let row = |e: &LedgerEntry, kind: &'static str| DecidedView {
+        request_id: uuid::Uuid::nil(),
+        agent: String::new(),
+        labels: Vec::new(),
+        ops: Ops::default(),
+        ttl_secs: 0,
+        at: e.ts,
+        approved: false,
+        granted_labels: None,
+        granted_ttl_secs: None,
+        once: false,
+        decided_at: e.ts,
+        by: Some("system"),
+        kind,
+    };
+    entries
+        .iter()
+        .filter(|e| e.actor.kind == ActorKind::System)
+        .filter_map(|e| match e.op {
+            Op::Locked => Some(row(e, "auto_lock")),
+            Op::GrantRevoked => {
+                let gid = e.object_ids.first()?;
+                let g = st
+                    .grants
+                    .get(&GrantId::from_uuid(uuid::Uuid::from_bytes(*gid)))?;
+                Some(DecidedView {
+                    agent: agent_name(names, &g.agent_id),
+                    labels: g.labels.clone(),
+                    ops: g.ops,
+                    ttl_secs: g.ttl_secs,
+                    once: g.scope == GrantScope::Session,
+                    ..row(e, "session_ended")
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The most recent decisions, newest first: the owner's (app or CLI) and, from the record
+/// `entries`, Tabelion's own (SPEC-07.1).
 pub async fn decided(
     v: &Vault<SqliteStore>,
     cfg: &DoorConfig,
+    entries: &[LedgerEntry],
     limit: usize,
 ) -> Result<Vec<DecidedView>, Error> {
     let sp = space(cfg, v);
-    let mut d = tabelion_door::requests::decided(v, &sp).await?;
-    d.truncate(limit);
-    Ok(d.iter().map(DecidedView::from).collect())
+    let d = tabelion_door::requests::decided(v, &sp).await?;
+    let mut out: Vec<DecidedView> = d.iter().map(DecidedView::from).collect();
+    out.extend(system_decisions(entries, state(v, &sp)?, &agent_names(cfg)));
+    out.sort_by_key(|d| std::cmp::Reverse(d.decided_at));
+    out.truncate(limit);
+    Ok(out)
 }
 
 // ---- Record ----
@@ -540,7 +602,12 @@ pub struct AgentView {
     pub created_at: Option<i64>,
     /// Live grants, soonest to expire first.
     pub grants: Vec<GrantView>,
+    /// Grants that ran out (not revoked) in the last 30 days, most recent first (SPEC-07.1).
+    pub expired: Vec<GrantView>,
 }
+
+/// How far back the Agents screen lists expired grants.
+pub const EXPIRED_SHOWN_MS: i64 = 30 * 86_400_000;
 
 async fn used(v: &Vault<SqliteStore>, g: &Grant) -> u64 {
     use tabelion_core::KeyStore as _;
@@ -563,11 +630,17 @@ pub async fn agents(
     let st = state(v, &space(cfg, v))?;
     let mut out = Vec::new();
     for a in &cfg.agents {
-        let mut grants = Vec::new();
-        for g in st.grants.values().filter(|g| {
-            g.agent_id == a.agent_id && g.status == GrantStatus::Active && g.is_live(now)
-        }) {
-            grants.push(GrantView {
+        let (mut grants, mut expired) = (Vec::new(), Vec::new());
+        for g in st
+            .grants
+            .values()
+            .filter(|g| g.agent_id == a.agent_id && g.status == GrantStatus::Active)
+        {
+            let live = g.is_live(now);
+            if !live && g.expires_at < now - EXPIRED_SHOWN_MS {
+                continue;
+            }
+            let view = GrantView {
                 id: g.id.to_string(),
                 labels: g.labels.clone(),
                 ops: g.ops,
@@ -576,14 +649,21 @@ pub async fn agents(
                 expires_at: g.expires_at,
                 limits: g.limits,
                 used: used(v, g).await,
-            });
+            };
+            if live {
+                grants.push(view);
+            } else {
+                expired.push(view);
+            }
         }
         grants.sort_by_key(|g| g.expires_at);
+        expired.sort_by_key(|g| std::cmp::Reverse(g.expires_at));
         out.push(AgentView {
             name: a.name.clone(),
             agent_id: a.agent_id.to_string(),
             created_at: a.created_at,
             grants,
+            expired,
         });
     }
     Ok(out)
@@ -609,6 +689,62 @@ pub fn redaction(v: &Vault<SqliteStore>, cfg: &DoorConfig) -> Result<Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tabelion_ledger::ActorId;
+
+    fn entry(kind: ActorKind, op: Op, ts: i64, ids: Vec<[u8; 16]>) -> LedgerEntry {
+        LedgerEntry {
+            seq: 1,
+            ts,
+            actor: ActorId { kind, id: [0; 16] },
+            op,
+            object_ids: ids,
+            content_hash: [0; 32],
+            prev_hash: [0; 32],
+            sig: [0; 64],
+        }
+    }
+
+    /// SPEC-07.1: Tabelion's own decisions (session grant ended, auto-lock) appear as
+    /// `system` rows; the owner's locks and revocations don't (they're in the record).
+    #[test]
+    fn system_decisions_from_the_record() {
+        let agent = AgentId::new();
+        let gid = GrantId::new();
+        let g: Grant = serde_json::from_value(serde_json::json!({
+            "id": gid, "agent_id": agent, "space_id": SpaceId::new(), "labels": ["health"],
+            "ops": {"read": true, "write": false, "act": false}, "ttl_secs": 3600,
+            "expires_at": 10, "limits": {}, "issued_by": tabelion_core::MemberId::new(),
+            "status": "revoked", "issued_at": 0, "revoked_at": 5, "scope": "session",
+        }))
+        .expect("grant");
+        let mut st = SpaceState::new(SpaceId::new());
+        st.grants.insert(gid, g);
+        let names: BTreeMap<AgentId, String> = [(agent, "claude".to_owned())].into();
+        let entries = vec![
+            entry(
+                ActorKind::System,
+                Op::GrantRevoked,
+                5,
+                vec![*gid.as_bytes()],
+            ),
+            entry(ActorKind::System, Op::Locked, 7, vec![]),
+            entry(ActorKind::Member, Op::Locked, 8, vec![]),
+            entry(
+                ActorKind::Member,
+                Op::GrantRevoked,
+                9,
+                vec![*gid.as_bytes()],
+            ),
+        ];
+        let d = system_decisions(&entries, &st, &names);
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            (d[0].kind, d[0].by, d[0].agent.as_str(), d[0].once),
+            ("session_ended", Some("system"), "claude", true)
+        );
+        assert_eq!(d[0].labels, vec![Label::new("health").expect("l")]);
+        assert_eq!((d[1].kind, d[1].by), ("auto_lock", Some("system")));
+    }
 
     #[test]
     fn civil_days() {
