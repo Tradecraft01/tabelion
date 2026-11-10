@@ -38,7 +38,7 @@ Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer th
 | `attribution_set` | `decisions[]` (≤ 1000): `{origin, tag: me\|other\|roleplay, name?}` (`name` only with `other`, ≤ 64 chars) | `{saved}` | SPEC-05b review (ADR-0016 §5) |
 | `clear_attribution` | — | `{cleared}` | SPEC-05b review (ADR-0016 §5) |
 | `relabel` | `memory_id, labels[]` (≥ 1) | `{memory_id}` (the new one) | SPEC-07 (ADR-0014) |
-| `set_redaction` | `flagged[]` (≤ 256 strings, 1–256 chars) | `{flagged}` | SPEC-07 (ADR-0014) |
+| `set_redaction` | `flagged[]` (≤ 256 strings, 1–256 chars), `shown_in[]?` (labels whose emails/phones are shown; protected labels refused) | `{flagged}` | SPEC-07 (ADR-0014); `shown_in` SPEC-07.2 (ADR-0020) |
 | `lock` / `unlock` | — | `{locked}` | SPEC-07 (ADR-0014) |
 | `flush` | — | `{ledger_seq}` | SPEC-06b |
 | `status` | — | `{pid, version, protocol, uptime_secs, connections, idle_timeout_secs, ledger_seq, locked}` (`locked` since SPEC-07) | SPEC-06b |
@@ -48,7 +48,7 @@ Owner `hello`: `{"role": "owner", "client"?: "cli" | "app"}` (`client` additive 
 
 `DecidedRequest` = `{request, approved, grant_id?, ttl_secs?, labels?, scope, decided_at, channel?}`. `channel` (SPEC-07.1, additive) is where it was decided: `app` (an `app` connection's `decide`), `cli` (an `owner` connection), `system`; absent in records decided before.
 
-- `Request = {request_id, agent, labels[], ops, ttl_secs, limits{rate_per_min?,count?,budget?}, reason?, at}`. `reason` is the agent's text: untrusted.
+- `Request = {request_id, agent, labels[], ops, ttl_secs, limits{rate_per_min?,count?,budget?}, reason?, at, contacts_hidden}`. `reason` is the agent's text (or, for a request the door raised itself, "<agent> wants to read <labels>"): untrusted. `contacts_hidden` (SPEC-07.2, additive): a grant for these labels would hide emails and phone numbers (ADR-0020). `pending` lists only requests within their own TTL; a request superseded by a newer one from the same agent is announced as `decided` with `approved: false` (ADR-0019).
 - `Decision = {"allow":{"ttl_secs"?,"labels"?}} | {"allow_once":{"labels"?}} | "deny"`. TTL can only shorten and labels can only narrow (a non-empty subset). `allow_once` is accepted only while the requesting door connection is open. It issues a session grant for `min(requested, 3600 s)` with the labels decided (ADR-0012, ADR-0014 §6).
 
 ## Events (app role)

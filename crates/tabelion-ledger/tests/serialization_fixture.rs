@@ -159,6 +159,12 @@ fn key_rotation_fixture_extends_v1_and_matches() {
         "{GUARD}"
     );
     assert_eq!(Op::from_code(23), Op::AttributionCleared, "{GUARD}");
+    assert_eq!(Op::RequestSuperseded.code(), 24, "{GUARD}");
+    assert_eq!(
+        Op::RequestSuperseded.name(),
+        "request_superseded",
+        "{GUARD}"
+    );
     assert_eq!(&VIA_APP_ID, b"tabelion:via-app", "{GUARD}");
     assert_eq!(&VIA_CLI_ID, b"tabelion:via-cli", "{GUARD}");
     assert_eq!(&ATTRIBUTION_ME_ID, b"tabelion:attr-me", "{GUARD}");

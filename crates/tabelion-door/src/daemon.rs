@@ -208,6 +208,25 @@ where
         started: Instant::now(),
         opts,
     });
+    // A superseded request's prompt closes in the app (SPEC-07.2 §4).
+    {
+        let mut rx = door.subscribe_outcomes();
+        let app_events = shared.app_events.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(crate::door::RequestOutcome::Superseded { old, .. }) => {
+                        let _ = app_events.send(Event::Decided {
+                            request_id: old,
+                            approved: false,
+                        });
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+    }
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).map_err(io)?;
     let mut int = signal(SignalKind::interrupt()).map_err(io)?;
@@ -412,7 +431,7 @@ where
                     },
                     ev = events.recv() => match ev {
                         Ok(req) if req.agent_id.is_some() => {
-                            let e = Event::Request { request: RequestMsg::from(&req) };
+                            let e = Event::Request { request: shared.door.request_msg(&req).await };
                             write_line(&mut w, &e).await?;
                         }
                         Ok(_) => {}
@@ -789,7 +808,7 @@ where
                 .await
                 .map(|m| json!({"memory_id": m}))
         }
-        OpCall::SetRedaction { flagged } => {
+        OpCall::SetRedaction { flagged, shown_in } => {
             let bad = flagged.len() > 256
                 || flagged
                     .iter()
@@ -801,18 +820,27 @@ where
                     "at most 256 non-empty strings of ≤ 256 chars",
                 );
             }
-            door.owner_set_redaction(flagged)
+            door.owner_set_redaction(flagged, shown_in)
                 .await
                 .map(|n| json!({"flagged": n}))
         }
         OpCall::Lock => set_lock(shared, true, channel).await,
         OpCall::Unlock => set_lock(shared, false, channel).await,
         OpCall::Pending => {
-            let v = door.vault().read().await;
-            requests::pending(&v, &door.space()).await.map(|p| {
-                let msgs: Vec<RequestMsg> = p.iter().map(RequestMsg::from).collect();
-                json!({"requests": msgs})
-            })
+            let listed = {
+                let v = door.vault().read().await;
+                requests::pending_live(&v, &door.space(), door.clock.now_millis()).await
+            };
+            match listed {
+                Ok(p) => {
+                    let mut msgs: Vec<RequestMsg> = Vec::with_capacity(p.len());
+                    for r in &p {
+                        msgs.push(door.request_msg(r).await);
+                    }
+                    Ok(json!({"requests": msgs}))
+                }
+                Err(e) => Err(e),
+            }
         }
         OpCall::Flush => door.flush().await.map(|h| json!({"ledger_seq": h.seq})),
         OpCall::Status => door.flush().await.map(|h| {

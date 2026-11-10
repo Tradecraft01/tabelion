@@ -44,6 +44,7 @@ p { margin: 0 0 8px; }
 .small { font-size: 12px; }
 .mono { font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace; }
 .hidden { display: none !important; }
+.row.wrap { flex-wrap: wrap; gap: 6px 14px; }
 
 button {
   font: inherit; color: var(--text); background: var(--surface);

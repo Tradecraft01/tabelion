@@ -91,6 +91,7 @@ function render(list) {
   renderTtl();
   const lim = limitsText(current.limits);
   $("ttl").textContent = lim || "";
+  $("hidden-note").classList.toggle("hidden", !current.contacts_hidden);
   renderButtons();
 }
 

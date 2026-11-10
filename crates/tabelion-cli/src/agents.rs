@@ -8,7 +8,7 @@ use serde_json::json;
 use tabelion_core::projection::GrantStatus;
 use tabelion_core::{AgentId, Grant, Label, Limits, Ops, SqliteStore, Vault};
 use tabelion_door::ipc::RequestMsg;
-use tabelion_door::requests::{decided, pending};
+use tabelion_door::requests::decided;
 use tabelion_door::{DecidedRequest, DoorConfig, NS_LEDGER};
 
 use crate::args::{tilde, usage, Args};
@@ -397,7 +397,8 @@ pub async fn requests(dir: &Path, a: &Args) -> Result<()> {
     let v = open_vault(dir).await?;
     let sp = space(&cfg, &v);
     let now = now_ms();
-    let p = pending(&v, &sp).await?;
+    // Requests past their own TTL are no longer waiting (SPEC-07.2 §4).
+    let p = tabelion_door::requests::pending_live(&v, &sp, now).await?;
     if p.is_empty() {
         println!("No grant requests waiting.");
     } else {

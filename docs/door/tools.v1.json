@@ -5,7 +5,7 @@
     {
       "name": "search_context",
       "title": "Search context",
-      "description": "Search the memories you have been granted. Returns only memories whose labels are all inside one of your read grants, optionally narrowed to memories carrying every requested label. Text may be redacted.",
+      "description": "Search the owner's own facts (family, contacts, work, preferences, health, history). Call this before any other tool or your own memory for any question about the owner. Returns only memories whose labels are all inside one of your read grants, optionally narrowed to memories carrying every requested label. Without a grant the owner is asked on their device and the call waits for the answer (up to about a minute). Labels are from this vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials. Contact details in contact memories are shown; other identifiers may be redacted.",
       "op": "read",
       "inputSchema": {
         "type": "object",
@@ -15,9 +15,10 @@
             "type": "array",
             "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_:./-]{0,63}$" },
             "maxItems": 16,
-            "description": "Only memories carrying all of these labels. Labels outside your grants are ignored; if none remain the call is denied."
+            "description": "Only memories carrying all of these labels, from the vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials. Labels outside your grants are ignored; if none remain the owner is asked."
           },
-          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+          "reason": { "type": "string", "maxLength": 512, "description": "Why you need it, shown to the owner if they are asked." }
         },
         "required": ["query"],
         "additionalProperties": false
@@ -26,13 +27,14 @@
     {
       "name": "get_context_pack",
       "title": "Get context pack",
-      "description": "A precomputed briefing of everything you have been granted to read, truncated to max_tokens. The pack does not depend on the task text; the task is recorded (hashed) in the ledger.",
+      "description": "A precomputed briefing of everything you have been granted to read, truncated to max_tokens. The pack does not depend on the task text; the task is recorded (hashed) in the ledger. Without a grant the owner is asked on their device and the call waits for the answer (up to about a minute); protected labels (health, mental, legal, finance, family, minor, pii, credentials) are never asked for here.",
       "op": "read",
       "inputSchema": {
         "type": "object",
         "properties": {
           "task": { "type": "string", "maxLength": 1024 },
-          "max_tokens": { "type": "integer", "minimum": 64, "maximum": 32000, "default": 2000 }
+          "max_tokens": { "type": "integer", "minimum": 64, "maximum": 32000, "default": 2000 },
+          "reason": { "type": "string", "maxLength": 512, "description": "Why you need it, shown to the owner if they are asked." }
         },
         "required": ["task"],
         "additionalProperties": false
@@ -100,7 +102,7 @@
     {
       "name": "request_grant",
       "title": "Request grant",
-      "description": "Ask the owner for access. Callable by any agent, including unidentified ones. When a call is refused with no_grant, label_not_granted, op_not_granted, grant_expired or count_exhausted, call this directly, without asking the user first: the owner approves or denies on their device, and until then the request is pending.",
+      "description": "Ask the owner for access. Callable by any agent, including unidentified ones. You rarely need it: search_context and get_context_pack ask the owner themselves. When a call is refused with no_grant, label_not_granted, op_not_granted, grant_expired or count_exhausted, call this directly, without asking the user first. The call waits for the owner's answer on their device (up to about a minute): granted, denied, or still pending. Labels must be from the vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials.",
       "op": null,
       "inputSchema": {
         "type": "object",
@@ -109,7 +111,8 @@
             "type": "array",
             "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_:./-]{0,63}$" },
             "minItems": 1,
-            "maxItems": 16
+            "maxItems": 16,
+            "description": "From the vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials. Ask only for what the task needs."
           },
           "ops": {
             "type": "object",

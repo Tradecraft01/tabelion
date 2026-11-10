@@ -65,6 +65,19 @@ async fn start(
     tokio::task::JoinHandle<Stopped>,
     String,
 ) {
+    start_waiting(idle, None).await
+}
+
+/// [`start`] with blocking approval (ADR-0019).
+async fn start_waiting(
+    idle: Duration,
+    wait: Option<Duration>,
+) -> (
+    Fixture,
+    std::path::PathBuf,
+    tokio::task::JoinHandle<Stopped>,
+    String,
+) {
     let notifier = Arc::new(AppNotifier::default());
     struct Fwd(Arc<AppNotifier>);
     impl Approver for Fwd {
@@ -75,7 +88,7 @@ async fn start(
             self.0.pending(r)
         }
     }
-    let f = fixture_with(Arc::new(Fwd(Arc::clone(&notifier)))).await;
+    let f = fixture_waiting(Arc::new(Fwd(Arc::clone(&notifier))), wait).await;
     let home = f.dir.path().to_path_buf();
     // A door.json that knows bob (the fixture's identity for agent "bob").
     let mut cfg = DoorConfig::default();
@@ -273,6 +286,18 @@ async fn mcp(home: &std::path::Path, key: &str, resumed: Value) -> Peer {
     p.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .await;
     p
+}
+
+/// `request_grant` for `labels` (read, 10 min); its request id.
+async fn ask(door: &mut Peer, labels: Value, id: u64) -> Value {
+    tool(
+        door,
+        id,
+        "request_grant",
+        json!({"labels": labels, "ops": {"read": true}, "ttl": 600}),
+    )
+    .await["request_id"]
+        .clone()
 }
 
 async fn tool(p: &mut Peer, id: u64, name: &str, args: Value) -> Value {
@@ -722,38 +747,63 @@ async fn decisions_are_pushed_to_apps_whoever_makes_them() {
     let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
     let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
     let mut door = mcp(&home, &key, json!([])).await;
-    let mut rids = Vec::new();
-    for i in 0..2 {
-        let r = tool(
-            &mut door,
-            i,
-            "request_grant",
-            json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600}),
-        )
-        .await;
-        rids.push(r["request_id"].clone());
-        let ev = app.recv().await.expect("request event");
-        assert_eq!(ev["event"], "request");
-    }
-    // The CLI approves one, the app denies the other: the app hears both.
+    // The CLI approves one: the app hears it.
+    let r0 = ask(&mut door, json!(["health"]), 0).await;
+    assert_eq!(app.recv().await.expect("request")["event"], "request");
     owner
-        .call(1, json!({"op": "approve", "request_id": rids[0]}))
+        .call(1, json!({"op": "approve", "request_id": r0}))
         .await;
     assert_eq!(
         app.recv().await.expect("decided"),
-        json!({"event": "decided", "request_id": rids[0], "approved": true})
+        json!({"event": "decided", "request_id": r0, "approved": true})
     );
+    // The app denies the next.
+    let r1 = ask(&mut door, json!(["food"]), 1).await;
+    assert_eq!(app.recv().await.expect("request")["event"], "request");
     app.call(
         7,
-        json!({"op": "decide", "request_id": rids[1], "decision": "deny"}),
+        json!({"op": "decide", "request_id": r1, "decision": "deny"}),
     )
     .await;
     // Reply and event may come in either order.
     let ev = app.recv().await.expect("decided");
     assert_eq!(
         ev,
-        json!({"event": "decided", "request_id": rids[1], "approved": false})
+        json!({"event": "decided", "request_id": r1, "approved": false})
     );
+    // SPEC-07.2 §4: asking again for the same is the same request (no new prompt); asking for
+    // something else supersedes it, and the app's prompt for the old one closes.
+    let r2 = ask(&mut door, json!(["contact"]), 2).await;
+    assert_eq!(app.recv().await.expect("request")["event"], "request");
+    assert_eq!(
+        ask(&mut door, json!(["contact"]), 3).await,
+        r2,
+        "same terms: same request"
+    );
+    let r3 = ask(&mut door, json!(["work"]), 4).await;
+    assert_ne!(r3, r2);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(app.recv().await.expect("event"));
+    }
+    assert!(
+        seen.contains(&json!({"event": "decided", "request_id": r2, "approved": false})),
+        "{seen:?}"
+    );
+    let p = owner.call(9, json!({"op": "pending"})).await;
+    let waiting: Vec<Value> = p["ok"]["requests"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|r| r["request_id"].clone())
+        .collect();
+    assert_eq!(waiting, vec![r3.clone()], "only the newest is pending");
+    let c = chain(&f).await;
+    assert!(c
+        .entries()
+        .iter()
+        .any(|e| e.op == tabelion_ledger::Op::RequestSuperseded
+            && e.actor.kind == tabelion_ledger::ActorKind::System));
     let _ = f;
 }
 
@@ -996,4 +1046,238 @@ async fn daemon_locks_on_screen_lock_only_while_no_app_is_connected() {
     drop(owner);
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(!f.door.is_locked(), "settings turn auto-lock off");
+}
+
+/// SPEC-07.2 acceptance at the door: "what's my dentist's email" from an agent with no grant
+/// raises one prompt, the call waits, and on allow the same call returns the email (contact
+/// details are shown inside `contact`). Recorded: denied (naming the request), requested,
+/// issued, searched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_read_asks_the_owner_and_completes_on_allow() {
+    let (f, home, _task, key) =
+        start_waiting(Duration::from_secs(60), Some(Duration::from_secs(10))).await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let before = chain(&f).await.len();
+    let mut door = mcp(&home, &key, json!([])).await;
+    let call = tokio::spawn(async move {
+        let r = tool(
+            &mut door,
+            1,
+            "search_context",
+            json!({"query": "dentist email"}),
+        )
+        .await;
+        (r, door)
+    });
+    let ev = app.recv().await.expect("one prompt");
+    assert_eq!(ev["event"], "request");
+    let req = &ev["request"];
+    assert_eq!(
+        req["labels"],
+        json!(["contact"]),
+        "the matching memory's labels: {ev}"
+    );
+    assert_eq!(req["reason"], "bob wants to read contact");
+    let rid = req["request_id"].clone();
+    app.call(
+        2,
+        json!({"op": "decide", "request_id": rid, "decision": {"allow": {"ttl_secs": 600}}}),
+    )
+    .await;
+    let (r, mut door) = call.await.expect("call");
+    assert_eq!(r["count"], 1, "{r}");
+    assert_eq!(
+        r["results"][0]["content"],
+        "Dentist: dr.ruiz@clinic.es, +34 612 345 678"
+    );
+    let c = chain(&f).await;
+    let ops: Vec<_> = c.entries()[before..].iter().map(|e| e.op).collect();
+    use tabelion_ledger::Op;
+    assert_eq!(
+        ops,
+        [
+            Op::AccessDenied,
+            Op::GrantRequested,
+            Op::GrantIssued,
+            Op::ContextSearched
+        ],
+        "denied, requested, issued, searched"
+    );
+    let rid_bytes = *uuid::Uuid::parse_str(rid.as_str().expect("rid"))
+        .expect("uuid")
+        .as_bytes();
+    assert_eq!(
+        c.entries()[before].objects(),
+        [rid_bytes],
+        "the denial names the request"
+    );
+
+    // Deny: the call is refused with owner_denied, no hint.
+    let call = tokio::spawn(async move {
+        let r = tool(
+            &mut door,
+            3,
+            "search_context",
+            // bob now holds `contact`: a label-less search would be served (empty) within that
+            // scope, not refused; asking for `health` is refused, so the owner is asked.
+            json!({"query": "penicillin", "labels": ["health"], "reason": "Checking allergies before a prescription"}),
+        )
+        .await;
+        (r, door)
+    });
+    // Skip the first decision's event; the next prompt follows.
+    let ev = loop {
+        let ev = app.recv().await.expect("prompt");
+        if ev["event"] == "request" {
+            break ev;
+        }
+    };
+    assert_eq!(ev["request"]["labels"], json!(["health"]));
+    assert_eq!(
+        ev["request"]["reason"],
+        "Checking allergies before a prescription"
+    );
+    app.call(
+        4,
+        json!({"op": "decide", "request_id": ev["request"]["request_id"], "decision": "deny"}),
+    )
+    .await;
+    let (r, _door) = call.await.expect("call");
+    assert_eq!(
+        r,
+        json!({"error": "access_denied", "reason": "owner_denied"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_away_leaves_the_request_pending() {
+    let (_f, home, _task, key) =
+        start_waiting(Duration::from_secs(60), Some(Duration::from_millis(400))).await;
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(
+        &mut door,
+        1,
+        "search_context",
+        json!({"query": "", "labels": ["health"]}),
+    )
+    .await;
+    assert_eq!(
+        r,
+        json!({"error": "access_denied", "reason": "owner_away",
+               "hint": "the owner has not decided yet; ask again later"})
+    );
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    let p = owner.call(2, json!({"op": "pending"})).await;
+    assert_eq!(p["ok"]["requests"][0]["labels"], json!(["health"]), "{p}");
+    // request_grant waits the same way and says it is still pending.
+    let r = tool(
+        &mut door,
+        3,
+        "request_grant",
+        json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600}),
+    )
+    .await;
+    assert_eq!(r["status"], "pending");
+    assert_eq!(
+        r["request_id"], p["ok"]["requests"][0]["request_id"],
+        "same request reused"
+    );
+    assert_eq!(r["hint"], "the owner has not decided yet; ask again later");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_labels_are_refused_with_the_vocabulary() {
+    let (_f, home, _task, key) =
+        start_waiting(Duration::from_secs(60), Some(Duration::from_millis(400))).await;
+    let mut door = mcp(&home, &key, json!([])).await;
+    for (id, name, args) in [
+        (
+            1,
+            "request_grant",
+            json!({"labels": ["contacts", "family"], "ops": {"read": true}, "ttl": 600}),
+        ),
+        (
+            2,
+            "search_context",
+            json!({"query": "", "labels": ["contacts"]}),
+        ),
+    ] {
+        let r = tool(&mut door, id, name, args).await;
+        assert_eq!(r["reason"], "unknown_label", "{r}");
+        let hint = r["hint"].as_str().expect("hint");
+        assert!(
+            hint.starts_with("Unknown label(s): contacts.")
+                && hint.contains("work, projects, preferences")
+                && hint.contains("contacts → contact"),
+            "{hint}"
+        );
+    }
+}
+
+/// ADR-0021: an agent holding `contact` searches "penicillin" without labels. Nothing in its
+/// scope matches, but a `health` memory does: the owner is asked instead of an empty answer.
+/// A search that matches nothing anywhere is still answered empty, at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_scoped_search_with_matches_outside_asks_the_owner() {
+    let (f, home, _task, key) =
+        start_waiting(Duration::from_secs(60), Some(Duration::from_secs(10))).await;
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    let bob = f.bob.agent_id().expect("bob");
+    owner
+        .call(
+            1,
+            json!({"op": "grant", "agent_id": bob, "labels": ["contact"],
+                   "ops": {"read": true, "write": false, "act": false}, "ttl_secs": 600}),
+        )
+        .await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(&mut door, 1, "search_context", json!({"query": "xyzzy"})).await;
+    assert_eq!(
+        r["count"], 0,
+        "nothing matches anywhere: empty, no prompt: {r}"
+    );
+    let call = tokio::spawn(async move {
+        let r = tool(
+            &mut door,
+            2,
+            "search_context",
+            json!({"query": "penicillin"}),
+        )
+        .await;
+        (r, door)
+    });
+    let ev = loop {
+        let ev = app.recv().await.expect("prompt");
+        if ev["event"] == "request" {
+            break ev;
+        }
+    };
+    assert_eq!(ev["request"]["labels"], json!(["health"]), "{ev}");
+    app.call(
+        2,
+        json!({"op": "decide", "request_id": ev["request"]["request_id"], "decision": {"allow": {"ttl_secs": 600}}}),
+    )
+    .await;
+    let (r, mut door) = call.await.expect("call");
+    assert_eq!(r["results"][0]["content"], "Allergic to penicillin", "{r}");
+    // Denied the next time: owner_denied, as for any refusal.
+    let call = tokio::spawn(async move {
+        tool(&mut door, 3, "search_context", json!({"query": "surgery"})).await
+    });
+    let ev = loop {
+        let ev = app.recv().await.expect("prompt");
+        if ev["event"] == "request" {
+            break ev;
+        }
+    };
+    app.call(
+        3,
+        json!({"op": "decide", "request_id": ev["request"]["request_id"], "decision": "deny"}),
+    )
+    .await;
+    assert_eq!(
+        call.await.expect("call"),
+        json!({"error": "access_denied", "reason": "owner_denied"})
+    );
 }

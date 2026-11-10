@@ -2,7 +2,7 @@ name: desktop-macos
 # macOS first (SPEC-07): the app and its headless acceptance tests on the platform it ships on.
 # Its own workflow, so that macOS runner availability never colours `ci` (f2403a8: the job was
 # cancelled after 15 min in the queue, with no runner and no step run, and main showed red).
-# A run cancelled before any step started is re-run up to twice by retry-queued.yml; a failing
+# A run cancelled before any step started is re-run once by retry-queued.yml; a failing
 # step is never retried.
 on:
   push:

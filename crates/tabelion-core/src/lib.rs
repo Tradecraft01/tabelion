@@ -21,6 +21,7 @@ pub mod model;
 pub mod projection;
 pub mod store;
 pub mod vault;
+pub mod vocabulary;
 
 pub use envelope::Encrypted;
 pub use error::{CoreError, CryptoError, ProjectionError, Result};

@@ -14,12 +14,15 @@ To check another client, replay the same calls through it against `tabelion door
 | C6 | Agent with a read grant calls `search_context` | `isError: false`; `structuredContent.results[*]` carry `memory_id, content, labels, memory_type, confidence, provenance, accepted_at`; every result's labels ⊆ the grant's labels; the text content is the same JSON |
 | C7 | Arguments violating the schema (missing required, unknown property, out of range) | `isError: true`, `{"error":"invalid_request","reason":"invalid_arguments"}` |
 | C8 | Unknown tool name | `isError: true`, `{"error":"invalid_request","reason":"unknown_tool"}` (a tool result, not a JSON-RPC error) |
-| C9 | Every `tools/call` above | exactly one new ledger entry (refusals as `access_denied`), chain verifies with the device key |
+| C9 | Every `tools/call` above | exactly one new ledger entry (refusals as `access_denied`), chain verifies with the device key. A call that waits for the owner (ADR-0019) records its refusal (naming the request), the request, and its outcome |
+| C10 | `request_grant` with a label outside the vocabulary | `{"error":"access_denied","reason":"unknown_label","hint":…}`; the hint lists the canonical vocabulary (never the owner's labels); `search_context` and `request_grant` descriptions list it |
 
 Refusal reasons (stable codes): `unknown_agent`, `no_grant`, `op_not_granted`,
 `label_not_granted`, `not_in_scope`, `rate_limited`, `count_exhausted`, `invalid_arguments`,
 `unknown_tool`, `internal_error`, `ledger_unavailable`, `daemon_restarted` (added by ADR-0012:
 sent by the door proxy for calls in flight when the daemon was lost). `locked` (added by ADR-0014: the owner locked Tabelion; every call is refused before identity, grants or arguments are looked at, and recorded). `grant_expired` (added by ADR-0017: the agent has no live grant but an expired one, or the requested labels are only in expired grants).
+
+`owner_away`, `owner_denied`, `unknown_label` (added by ADR-0019: blocking approval. A read refused for lack of access asks the owner and waits; `owner_away` when the wait ends, with the hint "the owner has not decided yet; ask again later"; `owner_denied` with no hint; `unknown_label` with the vocabulary as hint).
 
 Hint (ADR-0017, additive): refusals with `unknown_agent`, `no_grant`, `op_not_granted`,
 `label_not_granted`, `grant_expired` or `count_exhausted` also carry `"hint"`, the fixed

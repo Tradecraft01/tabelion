@@ -177,13 +177,17 @@ mod cases {
             s.search(&sp, &[], "TEA morning", 10).await.expect("q"),
             vec![tea]
         );
-        assert!(
-            s.search(&sp, &[], "tea sunday", 10)
-                .await
-                .expect("q")
-                .is_empty(),
-            "terms are AND-ed"
-        );
+        // Terms are OR-ed (SPEC-07.2) and ranked by bm25: either term matches.
+        let mut either = s.search(&sp, &[], "tea sundays", 10).await.expect("q");
+        either.sort();
+        let mut want_either = vec![tea, run];
+        want_either.sort();
+        assert_eq!(either, want_either, "either term matches");
+        assert!(s
+            .search(&sp, &[], "dentist", 10)
+            .await
+            .expect("q")
+            .is_empty());
         let mut food = s.search(&sp, &[l("food")], "", 10).await.expect("q");
         food.sort();
         let mut want = vec![tea, coffee];
@@ -223,11 +227,8 @@ mod cases {
                 .await
                 .expect("hostile query must not error");
         }
-        assert!(s
-            .search(&sp, &[], "tea OR coffee", 10)
-            .await
-            .expect("q")
-            .is_empty());
+        // A literal "OR" or "NEAR" is a word, not syntax (terms are OR-ed by us, SPEC-07.2).
+        assert!(s.search(&sp, &[], "OR", 10).await.expect("q").is_empty());
 
         // Upsert replaces text and labels; remove drops it.
         s.apply_index(&sp, 5, &[up(tea, &["drink"], "Prefers oolong")])

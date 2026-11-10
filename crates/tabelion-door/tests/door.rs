@@ -147,8 +147,25 @@ async fn search_response_hash_is_in_the_ledger() {
 #[tokio::test]
 async fn redaction_unless_pii_granted() {
     let f = fixture().await;
+    // A `contact` memory's email and phone are served by default (ADR-0020).
+    let r = call(&f, &f.alice, "search_context", json!({"query": "dentist"})).await;
+    assert_eq!(
+        r.body["results"][0]["content"],
+        "Dentist: dr.ruiz@clinic.es, +34 612 345 678"
+    );
+    // The owner turns that off for `contact`: redacted again.
+    f.door
+        .owner_set_redaction(Vec::new(), Some(Vec::new()))
+        .await
+        .expect("policy");
     let r = call(&f, &f.alice, "search_context", json!({"query": "dentist"})).await;
     assert_eq!(r.body["results"][0]["content"], "Dentist: [email], [phone]");
+    // A protected label can't be exempted.
+    assert!(f
+        .door
+        .owner_set_redaction(Vec::new(), Some(vec![l("health")]))
+        .await
+        .is_err());
 
     // A grant that includes `pii` sees the text as stored.
     let carol = agent("carol");
@@ -596,8 +613,8 @@ async fn context_pack_is_precomputed_scoped_and_invalidated() {
     assert!(pack.starts_with("# Context pack\nScope: contact, food\nMemories: 2\n"));
     assert!(pack.contains("Prefers green tea"));
     assert!(
-        pack.contains("[email]") && !pack.contains("clinic.es"),
-        "redacted"
+        pack.contains("dr.ruiz@clinic.es"),
+        "a contact memory's email is shown by default (ADR-0020)"
     );
     assert!(
         !pack.contains("penicillin") && !pack.contains("Low-salt"),

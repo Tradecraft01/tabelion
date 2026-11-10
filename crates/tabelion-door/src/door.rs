@@ -108,6 +108,10 @@ pub struct DoorOptions {
     pub approver: Arc<dyn Approver>,
     /// Context-pack builder.
     pub pack_builder: Arc<dyn PackBuilder>,
+    /// Blocking approval (ADR-0019): how long a read refused for lack of a grant, or a
+    /// `request_grant`, waits for the owner's decision. `None`: no waiting (the request stays
+    /// pending and the call returns at once).
+    pub approval_wait: Option<std::time::Duration>,
 }
 
 impl Default for DoorOptions {
@@ -117,13 +121,49 @@ impl Default for DoorOptions {
             clock: Arc::new(SystemClock),
             approver: Arc::new(DeferToOwner),
             pack_builder: Arc::new(TemplatePackBuilder),
+            approval_wait: None,
         }
     }
+}
+
+/// Default wait for the owner (ADR-0019): under Claude Desktop's ~60 s MCP tool-call limit.
+pub const DEFAULT_APPROVAL_WAIT_SECS: u64 = 50;
+/// TTL asked for when the door raises the request itself (the prompt suggests shorter).
+pub const ASKED_TTL_SECS: u64 = 3600;
+/// Matching memories whose labels a label-less search asks for.
+const ASK_FROM_MATCHES: usize = 5;
+
+/// What became of a request (decisions from any owner channel, supersessions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// The owner decided.
+    Decided {
+        /// Request.
+        request_id: uuid::Uuid,
+        /// A grant was issued.
+        approved: bool,
+    },
+    /// A newer request from the same agent replaced it.
+    Superseded {
+        /// The replaced request.
+        old: uuid::Uuid,
+        /// The new one.
+        new: uuid::Uuid,
+    },
+}
+
+/// How a wait for the owner ended.
+enum Waited {
+    Approved,
+    Denied,
+    Away,
 }
 
 /// Why a handler did not serve.
 enum Fail {
     Refused(DenyReason, Vec<Id>),
+    /// Labels outside the canonical vocabulary (`unknown_label`, with the vocabulary as hint).
+    UnknownLabels(Vec<String>),
     Internal,
 }
 
@@ -231,19 +271,26 @@ fn build_pack(
 }
 
 fn redactor_for(state: &SpaceState) -> Redactor {
-    let flagged: Vec<String> = state
+    let policy = state
         .space
         .as_ref()
-        .and_then(|s| s.policies.get("redaction"))
-        .and_then(|p| p.get("flagged"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    Redactor::new(&flagged)
+        .and_then(|s| s.policies.get("redaction"));
+    let strings = |key: &str| -> Option<Vec<String>> {
+        policy
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+    };
+    let r = Redactor::new(&strings("flagged").unwrap_or_default());
+    // Absent: the default (`contact`); present, even empty: the owner's choice (ADR-0020).
+    match strings("shown_in") {
+        Some(shown) => r.with_shown_in(&shown),
+        None => r,
+    }
 }
 
 fn auto_accept(state: &SpaceState) -> bool {
@@ -271,6 +318,8 @@ pub struct Door<S: Store + KeyStore> {
     pending: Mutex<Vec<GrantRequest>>,
     /// The owner locked Tabelion: every tool call is refused with `locked` (ADR-0014).
     locked: AtomicBool,
+    approval_wait: Option<std::time::Duration>,
+    outcomes: tokio::sync::broadcast::Sender<RequestOutcome>,
 }
 
 impl<S: Store + KeyStore> std::fmt::Debug for Door<S> {
@@ -311,6 +360,8 @@ where
             redactor: Mutex::new((u64::MAX, Arc::new(Redactor::default()))),
             pending: Mutex::new(Vec::new()),
             locked: AtomicBool::new(false),
+            approval_wait: opts.approval_wait,
+            outcomes: tokio::sync::broadcast::channel(256).0,
         });
         door.precompute_packs().await;
         Ok(door)
@@ -353,6 +404,38 @@ where
     /// Is the door locked?
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::SeqCst)
+    }
+
+    /// Would a grant for `labels` hide emails and phone numbers (ADR-0020)? Not when it
+    /// includes `pii` or every label shows contact details.
+    pub async fn contacts_hidden(&self, labels: &[Label]) -> bool {
+        if labels.iter().any(|l| l.as_str() == PII_LABEL) {
+            return false;
+        }
+        let v = self.vault.read().await;
+        let Some(state) = v.state(&self.space) else {
+            return true;
+        };
+        !self
+            .redactor(state)
+            .shows_contacts(labels.iter().map(Label::as_str))
+    }
+
+    /// The request as the owner's app shows it.
+    pub async fn request_msg(&self, req: &GrantRequest) -> crate::ipc::RequestMsg {
+        let mut m = crate::ipc::RequestMsg::from(req);
+        m.contacts_hidden = self.contacts_hidden(&req.labels).await;
+        m
+    }
+
+    /// Outcomes of requests as they happen (the daemon tells apps about supersessions).
+    pub fn subscribe_outcomes(&self) -> tokio::sync::broadcast::Receiver<RequestOutcome> {
+        self.outcomes.subscribe()
+    }
+
+    /// Tell waiting calls what became of a request.
+    pub(crate) fn notify_outcome(&self, o: RequestOutcome) {
+        let _ = self.outcomes.send(o);
     }
 
     /// Calls charged so far to a grant.
@@ -452,19 +535,24 @@ where
         }
         let args = args.unwrap_or_default();
         let t = std::time::Instant::now();
-        let result = match tool {
-            "search_context" => self.search_context(who, &args).await,
-            "get_context_pack" => self.get_context_pack(who, &args).await,
-            "remember" => self.remember(who, &args).await,
-            "forget" => self.forget(who, &args).await,
-            "log_action" => self.log_action(who, &args).await,
-            "request_grant" => self.request_grant(who, session, &args).await,
-            _ => Err(DenyReason::UnknownTool.into()),
-        };
+        let result = self.dispatch(who, session, tool, &args).await;
         let response = match result {
-            Ok(r) => r,
-            Err(Fail::Refused(reason, ids)) => self.refuse(who, tool, reason.code(), ids),
-            Err(Fail::Internal) => self.refuse(who, tool, "internal_error", Vec::new()),
+            // Blocking approval (ADR-0019): a read refused for lack of access asks the owner
+            // and completes when they decide.
+            Err(Fail::Refused(reason, _))
+                if self.approval_wait.is_some()
+                    && matches!(tool, "search_context" | "get_context_pack")
+                    && matches!(
+                        reason,
+                        DenyReason::NoGrant
+                            | DenyReason::LabelNotGranted
+                            | DenyReason::GrantExpired
+                            | DenyReason::OpNotGranted
+                    ) =>
+            {
+                self.ask_owner(who, session, tool, &args, reason).await
+            }
+            other => self.respond(who, tool, other),
         };
         tracing::debug!(
             tool,
@@ -473,6 +561,42 @@ where
             "door call"
         );
         response
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        who: &Identity,
+        session: Option<uuid::Uuid>,
+        tool: &str,
+        args: &JsonObject,
+    ) -> Handled {
+        match tool {
+            "search_context" => self.search_context(who, args).await,
+            "get_context_pack" => self.get_context_pack(who, args).await,
+            "remember" => self.remember(who, args).await,
+            "forget" => self.forget(who, args).await,
+            "log_action" => self.log_action(who, args).await,
+            "request_grant" => self.request_grant(who, session, args).await,
+            _ => Err(DenyReason::UnknownTool.into()),
+        }
+    }
+
+    fn respond(&self, who: &Identity, tool: &str, result: Handled) -> ToolResponse {
+        match result {
+            Ok(r) => r,
+            Err(Fail::Refused(reason, ids)) => self.refuse(who, tool, reason.code(), ids),
+            Err(Fail::UnknownLabels(unknown)) => {
+                let hint = unknown_label_hint(&unknown);
+                self.refuse_hinted(
+                    who,
+                    tool,
+                    DenyReason::UnknownLabel.code(),
+                    Vec::new(),
+                    Some(hint),
+                )
+            }
+            Err(Fail::Internal) => self.refuse(who, tool, "internal_error", Vec::new()),
+        }
     }
 
     pub(crate) fn record_raw(&self, r: Record) -> Result<u64, DoorError> {
@@ -520,6 +644,19 @@ where
 
     /// Refusal: an `AccessDenied` ledger entry and a body with no data.
     fn refuse(&self, who: &Identity, tool: &str, code: &str, object_ids: Vec<Id>) -> ToolResponse {
+        let hint = crate::policy::hint_for(code).map(str::to_owned);
+        self.refuse_hinted(who, tool, code, object_ids, hint)
+    }
+
+    /// [`Door::refuse`] with an explicit hint (fixed text or the canonical vocabulary).
+    fn refuse_hinted(
+        &self,
+        who: &Identity,
+        tool: &str,
+        code: &str,
+        object_ids: Vec<Id>,
+        hint: Option<String>,
+    ) -> ToolResponse {
         let recorded = self.ledger.record(Record {
             ts: self.clock.now_millis(),
             actor: actor(who),
@@ -541,7 +678,7 @@ where
         ToolResponse {
             is_error: true,
             body: if recorded.is_ok() {
-                match crate::policy::hint_for(code) {
+                match hint {
                     Some(hint) => json!({"error": error, "reason": code, "hint": hint}),
                     None => json!({"error": error, "reason": code}),
                 }
@@ -553,7 +690,11 @@ where
 
     async fn search_context(&self, who: &Identity, args: &JsonObject) -> Handled {
         let a: SearchArgs = parse(args)?;
-        check(chars(&a.query) <= 512 && (1..=50).contains(&a.limit))?;
+        check(
+            chars(&a.query) <= 512
+                && (1..=50).contains(&a.limit)
+                && a.reason.as_deref().map_or(0, chars) <= 512,
+        )?;
         let requested = labels_arg(&a.labels, 16)?;
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
         let now = self.clock.now_millis();
@@ -593,6 +734,19 @@ where
             }
             window *= 8;
         };
+        // ADR-0021: nothing in scope, but memories outside the agent's grants match its words.
+        // With blocking approval, ask the owner (as a refusal would) instead of answering an
+        // empty list; without anything outside, the empty answer stands.
+        if hits.is_empty()
+            && a.labels.is_empty()
+            && self.approval_wait.is_some()
+            && !v
+                .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
+                .await?
+                .is_empty()
+        {
+            return Err(DenyReason::LabelNotGranted.into());
+        }
         self.limiter.try_charge(&grants, now)?;
         let redactor = self.redactor(state);
         let results: Vec<Value> = hits
@@ -601,7 +755,7 @@ where
                 let text = m.content.as_deref().unwrap_or_default();
                 json!({
                     "memory_id": m.id,
-                    "content": if *pii { text.to_owned() } else { redactor.redact(text) },
+                    "content": redactor.serve(text, m.labels.iter().map(Label::as_str), *pii),
                     "labels": m.labels,
                     "memory_type": m.memory_type,
                     "confidence": m.confidence,
@@ -625,7 +779,11 @@ where
 
     async fn get_context_pack(&self, who: &Identity, args: &JsonObject) -> Handled {
         let a: PackArgs = parse(args)?;
-        check(chars(&a.task) <= 1024 && (64..=32_000).contains(&a.max_tokens))?;
+        check(
+            chars(&a.task) <= 1024
+                && (64..=32_000).contains(&a.max_tokens)
+                && a.reason.as_deref().map_or(0, chars) <= 512,
+        )?;
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
         let now = self.clock.now_millis();
         let v = self.vault.read().await;
@@ -867,6 +1025,16 @@ where
                 && a.limits.budget != Some(0)
                 && a.reason.as_deref().map_or(0, chars) <= 512,
         )?;
+        // Only the canonical vocabulary can be asked for (ADR-0019): no answer depends on
+        // which labels the owner uses.
+        let unknown: Vec<String> = labels
+            .iter()
+            .filter(|l| !tabelion_core::vocabulary::is_canonical(l.as_str()))
+            .map(|l| l.as_str().to_owned())
+            .collect();
+        if !unknown.is_empty() {
+            return Err(Fail::UnknownLabels(unknown));
+        }
         let now = self.clock.now_millis();
         let req = GrantRequest {
             request_id: uuid::Uuid::new_v4(),
@@ -891,9 +1059,7 @@ where
             at: now,
             session: session.filter(|_| who.agent_id().is_some()),
         };
-        let content_hash = hash_json(&json!({
-            "labels": req.labels, "ops": req.ops, "ttl": req.ttl_secs, "limits": req.limits,
-        }));
+        let content_hash = request_hash(&req);
         let decision = match req.agent_id {
             // An unidentified caller can't hold a grant: it waits until the owner configures it.
             None => Decision::Pending,
@@ -953,19 +1119,7 @@ where
                 Vec::new(),
                 json!({"status": "denied", "request_id": request_id}),
             ),
-            _ => {
-                if req.agent_id.is_some() {
-                    // Outlives this process so the owner's CLI / tray can decide it.
-                    let v = self.vault.read().await;
-                    match crate::requests::store_pending(&v, &self.space, &req).await {
-                        Ok(true) => self.approver.pending(&req),
-                        Ok(false) => return Err(DenyReason::RateLimited.into()),
-                        Err(e) => {
-                            tracing::error!(error = %e, "cannot persist grant request");
-                            return Err(Fail::Internal);
-                        }
-                    }
-                }
+            (_, None) => {
                 self.pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -979,6 +1133,354 @@ where
                     json!({"status": "pending", "request_id": request_id}),
                 )
             }
+            (_, Some(_)) => {
+                let mut rx = self.outcomes.subscribe();
+                let rid = match self.prepare_request(&req).await? {
+                    Some(existing) => existing,
+                    None => {
+                        self.store_request(who, req).await?;
+                        request_id
+                    }
+                };
+                let (status, hint) = match self.wait_for(rid, &mut rx).await {
+                    Some(Waited::Approved) => ("granted", None),
+                    Some(Waited::Denied) => ("denied", None),
+                    Some(Waited::Away) => ("pending", Some(crate::policy::OWNER_AWAY_HINT)),
+                    None => ("pending", None),
+                };
+                let mut body = json!({"status": status, "request_id": rid});
+                if status == "granted" {
+                    if let Some((gid, exp)) = self.granted_by(rid).await {
+                        body["grant_id"] = json!(gid);
+                        body["expires_at"] = json!(exp);
+                    }
+                }
+                if let Some(h) = hint {
+                    body["hint"] = json!(h);
+                }
+                // The request itself is the call's ledger entry (recorded when stored).
+                Ok(ToolResponse {
+                    is_error: false,
+                    body,
+                })
+            }
         }
     }
+
+    /// The grant issued for a decided request, and when it expires.
+    async fn granted_by(&self, rid: uuid::Uuid) -> Option<(GrantId, Option<i64>)> {
+        let v = self.vault.read().await;
+        let d = crate::requests::decided(&v, &self.space).await.ok()?;
+        let gid = d.iter().find(|d| d.request.request_id == rid)?.grant_id?;
+        let exp = v
+            .state(&self.space)
+            .and_then(|s| s.grants.get(&gid))
+            .map(|g| g.expires_at);
+        Some((gid, exp))
+    }
+
+    /// Before storing `req` (SPEC-07.2 §4): drop this agent's expired requests; reuse a
+    /// pending one with the same labels and operations (`Some(its id)`); supersede the
+    /// others (op 24, actor `System`; waiting calls follow the new request).
+    async fn prepare_request(&self, req: &GrantRequest) -> Result<Option<uuid::Uuid>, Fail> {
+        let now = self.clock.now_millis();
+        let v = self.vault.read().await;
+        let mine: Vec<GrantRequest> = crate::requests::pending(&v, &self.space)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "cannot list grant requests");
+                Fail::Internal
+            })?
+            .into_iter()
+            .filter(|r| r.agent_id == req.agent_id)
+            .collect();
+        let (expired, live): (Vec<GrantRequest>, Vec<GrantRequest>) = mine
+            .into_iter()
+            .partition(|r| crate::requests::expired(r, now));
+        if let Some(same) = live
+            .iter()
+            .find(|r| r.labels == req.labels && r.ops == req.ops)
+        {
+            return Ok(Some(same.request_id));
+        }
+        let gone: Vec<uuid::Uuid> = expired
+            .iter()
+            .chain(live.iter())
+            .map(|r| r.request_id)
+            .collect();
+        crate::requests::withdraw(&v, &gone).await.map_err(|e| {
+            tracing::error!(error = %e, "cannot withdraw grant requests");
+            Fail::Internal
+        })?;
+        drop(v);
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|r| !gone.contains(&r.request_id));
+        for old in &live {
+            self.record(Record {
+                ts: self.clock.now_millis(),
+                actor: ActorId {
+                    kind: ActorKind::System,
+                    id: [0; 16],
+                },
+                op: Op::RequestSuperseded,
+                object_ids: vec![*old.request_id.as_bytes(), *req.request_id.as_bytes()],
+                content_hash: hash(
+                    format!("tabelion.v1/request-superseded/{}", old.request_id).as_bytes(),
+                ),
+                charged: Vec::new(),
+            })?;
+            self.notify_outcome(RequestOutcome::Superseded {
+                old: old.request_id,
+                new: req.request_id,
+            });
+        }
+        Ok(None)
+    }
+
+    /// Persist an identified agent's request, record it (`GrantRequested` by the agent) and
+    /// tell the owner's app.
+    async fn store_request(&self, who: &Identity, req: GrantRequest) -> Result<(), Fail> {
+        {
+            let v = self.vault.read().await;
+            match crate::requests::store_pending(&v, &self.space, &req).await {
+                Ok(true) => {}
+                Ok(false) => return Err(DenyReason::RateLimited.into()),
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot persist grant request");
+                    return Err(Fail::Internal);
+                }
+            }
+        }
+        self.record(Record {
+            ts: self.clock.now_millis(),
+            actor: actor(who),
+            op: Op::GrantRequested,
+            object_ids: vec![*req.request_id.as_bytes()],
+            content_hash: request_hash(&req),
+            charged: Vec::new(),
+        })?;
+        self.approver.pending(&req);
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req);
+        Ok(())
+    }
+
+    /// Wait for the owner's decision on `rid` (following supersessions), up to the
+    /// configured wait. `None` when the door doesn't wait.
+    async fn wait_for(
+        &self,
+        rid: uuid::Uuid,
+        rx: &mut tokio::sync::broadcast::Receiver<RequestOutcome>,
+    ) -> Option<Waited> {
+        let wait = self.approval_wait?;
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut current = rid;
+        // Decided before we started listening?
+        if let Some(w) = self.stored_outcome(current).await {
+            return Some(w);
+        }
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Err(_) => return Some(Waited::Away),
+                Ok(Ok(RequestOutcome::Decided {
+                    request_id,
+                    approved,
+                })) if request_id == current => {
+                    return Some(if approved {
+                        Waited::Approved
+                    } else {
+                        Waited::Denied
+                    });
+                }
+                Ok(Ok(RequestOutcome::Superseded { old, new })) if old == current => current = new,
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if let Some(w) = self.stored_outcome(current).await {
+                        return Some(w);
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return Some(Waited::Away)
+                }
+            }
+        }
+    }
+
+    /// The decision on `rid` as stored, if decided.
+    async fn stored_outcome(&self, rid: uuid::Uuid) -> Option<Waited> {
+        let v = self.vault.read().await;
+        let d = crate::requests::decided(&v, &self.space).await.ok()?;
+        d.iter().find(|d| d.request.request_id == rid).map(|d| {
+            if d.approved {
+                Waited::Approved
+            } else {
+                Waited::Denied
+            }
+        })
+    }
+
+    /// Blocking approval (ADR-0019): `tool` was refused with `first` for lack of access. Ask
+    /// the owner for the labels it needs, wait, and complete the call: results on allow, a
+    /// refusal on deny (`owner_denied`) or after the wait (`owner_away`; the request stays
+    /// pending). Recorded: the refusal (naming the request), the request, then the outcome.
+    async fn ask_owner(
+        self: &Arc<Self>,
+        who: &Identity,
+        session: Option<uuid::Uuid>,
+        tool: &str,
+        args: &JsonObject,
+        first: DenyReason,
+    ) -> ToolResponse {
+        let (labels, reason) = match self.labels_to_ask(who, tool, args).await {
+            Ok(Some(x)) => x,
+            Ok(None) => return self.refuse(who, tool, first.code(), Vec::new()),
+            Err(f) => return self.respond(who, tool, Err(f)),
+        };
+        let name = match who {
+            Identity::Known { name, .. } => name.clone(),
+            Identity::Unknown => return self.refuse(who, tool, first.code(), Vec::new()),
+        };
+        let reason = reason.unwrap_or_else(|| {
+            let l: Vec<&str> = labels.iter().map(Label::as_str).collect();
+            format!("{name} wants to read {}", l.join(", "))
+        });
+        let req = GrantRequest {
+            request_id: uuid::Uuid::new_v4(),
+            agent_id: who.agent_id(),
+            agent_name: Some(name),
+            labels,
+            ops: Ops {
+                read: true,
+                write: false,
+                act: false,
+            },
+            ttl_secs: ASKED_TTL_SECS,
+            limits: Limits::default(),
+            reason: Some(reason),
+            at: self.clock.now_millis(),
+            session,
+        };
+        let mut rx = self.outcomes.subscribe();
+        let (rid, new) = match self.prepare_request(&req).await {
+            Ok(Some(existing)) => (existing, None),
+            Ok(None) => (req.request_id, Some(req)),
+            Err(f) => return self.respond(who, tool, Err(f)),
+        };
+        let _ = self.refuse(who, tool, first.code(), vec![*rid.as_bytes()]);
+        if let Some(req) = new {
+            if let Err(f) = self.store_request(who, req).await {
+                return self.respond(who, tool, Err(f));
+            }
+        }
+        match self.wait_for(rid, &mut rx).await {
+            Some(Waited::Approved) => {
+                let r = self.dispatch(who, session, tool, args).await;
+                self.respond(who, tool, r)
+            }
+            Some(Waited::Denied) => self.refuse(
+                who,
+                tool,
+                DenyReason::OwnerDenied.code(),
+                vec![*rid.as_bytes()],
+            ),
+            _ => self.refuse(
+                who,
+                tool,
+                DenyReason::OwnerAway.code(),
+                vec![*rid.as_bytes()],
+            ),
+        }
+    }
+
+    /// What to ask the owner for when `tool` was refused: the search's labels (canonical
+    /// ones, or ones the agent already holds), else the labels of the memories matching its
+    /// query; for a pack, the non-protected labels in use. `None`: nothing to ask for.
+    async fn labels_to_ask(
+        &self,
+        who: &Identity,
+        tool: &str,
+        args: &JsonObject,
+    ) -> Result<Option<(Vec<Label>, Option<String>)>, Fail> {
+        let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
+        let now = self.clock.now_millis();
+        let v = self.vault.read().await;
+        let state = v.state(&self.space).ok_or(Fail::Internal)?;
+        let mut labels: Vec<Label> = Vec::new();
+        let reason;
+        if tool == "search_context" {
+            let a: SearchArgs = parse(args)?;
+            reason = a.reason;
+            let requested = labels_arg(&a.labels, 16)?;
+            if !requested.is_empty() {
+                let held = |l: &Label| {
+                    state
+                        .grants
+                        .values()
+                        .any(|g| g.agent_id == agent && g.is_live(now) && g.labels.contains(l))
+                };
+                let unknown: Vec<String> = requested
+                    .iter()
+                    .filter(|l| !tabelion_core::vocabulary::is_canonical(l.as_str()) && !held(l))
+                    .map(|l| l.as_str().to_owned())
+                    .collect();
+                if !unknown.is_empty() {
+                    return Err(Fail::UnknownLabels(unknown));
+                }
+                labels = requested;
+            } else if !a.query.trim().is_empty() {
+                // Shown to the owner only; the agent learns nothing until they decide.
+                for m in v
+                    .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
+                    .await?
+                {
+                    labels.extend(m.labels.iter().cloned());
+                }
+            }
+        } else {
+            let a: PackArgs = parse(args)?;
+            reason = a.reason;
+            for m in state.accepted_memories() {
+                labels.extend(
+                    m.labels
+                        .iter()
+                        .filter(|l| !tabelion_core::vocabulary::is_protected(l.as_str()))
+                        .cloned(),
+                );
+            }
+        }
+        labels.sort();
+        labels.dedup();
+        labels.truncate(16);
+        Ok((!labels.is_empty()).then_some((labels, reason)))
+    }
+}
+
+/// A request's terms, hashed into the ledger (never the reason text).
+fn request_hash(req: &GrantRequest) -> Hash {
+    hash_json(&json!({
+        "labels": req.labels, "ops": req.ops, "ttl": req.ttl_secs, "limits": req.limits,
+    }))
+}
+
+/// The hint of an `unknown_label` refusal: the labels refused (the agent's own), the
+/// canonical vocabulary, and a guess. Never which labels the owner uses.
+fn unknown_label_hint(unknown: &[String]) -> String {
+    let guesses: Vec<String> = unknown
+        .iter()
+        .filter_map(|u| tabelion_core::vocabulary::suggest(u).map(|s| format!("{u} → {s}")))
+        .collect();
+    format!(
+        "Unknown label(s): {}. Use labels from this vocabulary: {}.{}",
+        unknown.join(", "),
+        tabelion_core::vocabulary::CANONICAL.join(", "),
+        if guesses.is_empty() {
+            String::new()
+        } else {
+            format!(" Did you mean: {}?", guesses.join(", "))
+        }
+    )
 }
