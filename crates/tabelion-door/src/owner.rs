@@ -11,6 +11,7 @@ use tabelion_core::{
 };
 use tabelion_ledger::{ActorId, ActorKind, Hash, Id, Op};
 
+use crate::attribution;
 use crate::door::Door;
 use crate::ledger::Record;
 use crate::requests::{self, DecidedRequest, OwnerDecision};
@@ -556,6 +557,52 @@ where
         )?;
         Ok(n)
     }
+
+    /// Stored attribution decisions for these import origins (SPEC-05b review).
+    pub async fn owner_attribution_get(
+        self: &Arc<Self>,
+        origins: &[String],
+    ) -> Result<std::collections::BTreeMap<String, attribution::Attribution>, DoorError> {
+        check_origins(origins.iter().map(String::as_str))?;
+        let v = self.vault().read().await;
+        attribution::lookup(&v, &self.space(), origins).await
+    }
+
+    /// Save attribution decisions (replacing earlier ones for the same origins).
+    pub async fn owner_attribution_set(
+        self: &Arc<Self>,
+        decisions: Vec<(String, attribution::Attribution)>,
+    ) -> Result<usize, DoorError> {
+        check_origins(decisions.iter().map(|(o, _)| o.as_str()))?;
+        if decisions.iter().any(|(_, d)| !d.valid()) {
+            return Err(DoorError::Config(
+                "a name (≤ 64 characters) only with tag other".into(),
+            ));
+        }
+        let v = self.vault().write().await;
+        attribution::save(&v, &self.space(), &decisions, self.clock.now_millis()).await
+    }
+
+    /// Forget every attribution decision (`tabelion review clear-attribution`). Returns how many.
+    pub async fn owner_clear_attribution(self: &Arc<Self>) -> Result<usize, DoorError> {
+        let v = self.vault().write().await;
+        attribution::clear(&v, &self.space()).await
+    }
+}
+
+fn check_origins<'a>(mut it: impl ExactSizeIterator<Item = &'a str>) -> Result<(), DoorError> {
+    if it.len() > attribution::MAX_PER_CALL {
+        return Err(DoorError::Config(format!(
+            "at most {} origins per call",
+            attribution::MAX_PER_CALL
+        )));
+    }
+    if it.any(|o| !attribution::origin_ok(o)) {
+        return Err(DoorError::Config(
+            "an origin is 1–256 characters without control characters".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// One imported candidate, as the owner's CLI sends it (SPEC-05).

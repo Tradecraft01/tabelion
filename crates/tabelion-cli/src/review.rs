@@ -50,7 +50,7 @@ pub(crate) fn label_flag(a: &Args) -> Result<Option<Label>> {
 
 /// `tabelion review [--label X] [--from SOURCE]`: on a terminal the interactive session
 /// ([`crate::review_session`]), otherwise the list; plus `list`, `session`, `accept`, `reject`,
-/// `accept-all`, `clear-rejected`.
+/// `accept-all`, `clear-rejected`, `clear-attribution`.
 pub async fn review(dir: &Path, a: &Args) -> Result<()> {
     match a.arg(1) {
         None if crate::review_session::on_terminal() => {
@@ -64,8 +64,9 @@ pub async fn review(dir: &Path, a: &Args) -> Result<()> {
         Some("accept-all") => bulk(dir, a, true).await,
         Some("reject-all") => bulk(dir, a, false).await,
         Some("clear-rejected") => clear_rejected(dir, a).await,
+        Some("clear-attribution") => clear_attribution(dir, a).await,
         Some(other) => Err(usage(format!(
-            "unknown review action {other:?}: use list, session, accept, reject, accept-all, reject-all or clear-rejected"
+            "unknown review action {other:?}: use list, session, accept, reject, accept-all, reject-all, clear-rejected or clear-attribution"
         ))),
     }
 }
@@ -269,6 +270,24 @@ async fn bulk(dir: &Path, a: &Args, accept: bool) -> Result<()> {
         if accept { "Accepted" } else { "Rejected" },
         ids.len(),
         label.as_str()
+    );
+    Ok(())
+}
+
+/// `review clear-attribution`: forget whose each import source is (SPEC-05b review); the next
+/// import asks again about flagged conversations.
+async fn clear_attribution(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["yes"], 2)?;
+    if !a.has("yes") && !std::io::stdin().is_terminal() {
+        bail!("the next import will ask again whose each flagged conversation is; add --yes to confirm");
+    }
+    let r = Owner::open(dir)
+        .await?
+        .call(json!({"op": "clear_attribution"}))
+        .await?;
+    println!(
+        "Cleared {} attribution decisions; the next import asks again.",
+        r["cleared"]
     );
     Ok(())
 }

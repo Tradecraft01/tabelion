@@ -70,6 +70,7 @@ Bring in what other assistants learned
   tabelion review reject <id>
   tabelion review accept-all|reject-all --label X [--yes]
   tabelion review clear-rejected [--yes]         let imports propose rejected texts again
+  tabelion review clear-attribution [--yes]      ask again whose each imported conversation is
 
 AI clients (agents)
   tabelion agent add <name> [--install claude-desktop|cursor | --print]

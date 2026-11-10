@@ -4,7 +4,9 @@
 Run: python3 -I make_fixture.py   (deterministic: fixed zip timestamps, sorted entries)
 
 Output:
-  export/manifest.json + 8 part zips (the 7 kinds; conversations in two parts)
+  export/manifest.json (the real shape: instructions, created_at, total_files, data_files[
+    {batch_index, export_url, category, part, filename}]) + 8 part zips named
+    <category>-<part:03d>.zip (the 7 categories; conversations in two parts)
   claude_v2_export.zip   the same files in one zip (nested part zips)
   expected_memories.json the atomic facts of the memories file (acceptance: >= 90 % found)
 
@@ -12,7 +14,6 @@ No real data: the people, ids and texts are invented. Parts other than conversat
 memories carry the sentinel "Secret Corp", which no candidate may ever contain (those parts
 are not read).
 """
-import hashlib
 import io
 import json
 import os
@@ -123,30 +124,47 @@ def j(v):
 
 
 SECRET = "SENTINEL: I work at Secret Corp and I am a spy."
-PARTS = {
-    "light_metadata.zip": {"users.json": j([{"uuid": "acc-0001", "full_name": "Alex Doe", "email_address": "alex.doe@example.com", "note": SECRET}])},
-    "projects.zip": {"projects/p-1.json": j({"uuid": "p-1", "name": "Robot", "docs": [{"content": SECRET}]})},
-    "conversations-001.zip": {"conversations.json": j([C_WORK, C_DRAFT, C_SLEEP])},
-    "conversations-002.zip": {
+# (category, part, entries). File name: "<category>-<part:03d>.zip", as in the real export
+# ("conversations-000.zip"); conversations span two parts.
+PARTS = [
+    ("light_metadata", 0, {"users.json": j([{"uuid": "acc-0001", "full_name": "Alex Doe", "email_address": "alex.doe@example.com", "note": SECRET}])}),
+    ("projects", 0, {"projects/p-1.json": j({"uuid": "p-1", "name": "Robot", "docs": [{"content": SECRET}]})}),
+    ("conversations", 0, {"conversations.json": j([C_WORK, C_DRAFT, C_SLEEP])}),
+    ("conversations", 1, {
         f"conversations/{c['uuid']}.json": j(c) for c in [C_MIXED, C_ROLEPLAY]
-    },
-    "memories.zip": {f"memories/{MEMORY_ID}.json": j({"conversations_memory": PROSE})},
-    "design_chats.zip": {"design_chats.json": j([conv("d-1", "Logo", [("human", SECRET)])])},
-    "claude_code_cloud.zip": {"sessions/s-1.json": j({"messages": [{"role": "user", "text": SECRET}]})},
-    "feedback.zip": {"feedback.json": j([{"comment": SECRET}])},
-}
+    }),
+    ("memories", 0, {f"memories/{MEMORY_ID}.json": j({"conversations_memory": PROSE})}),
+    ("design_chats", 0, {"design_chats.json": j([conv("d-1", "Logo", [("human", SECRET)])])}),
+    ("claude_code_cloud", 0, {"sessions/s-1.json": j({"messages": [{"role": "user", "text": SECRET}]})}),
+    ("feedback", 0, {"feedback.json": j([{"comment": SECRET}])}),
+]
+
+
+def filename(category, part):
+    return f"{category}-{part:03d}.zip"
 
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    blobs = {name: zbytes(entries) for name, entries in PARTS.items()}
+    for old in os.listdir(OUT):
+        if old.endswith(".zip"):
+            os.remove(os.path.join(OUT, old))
+    blobs = {filename(c, p): zbytes(entries) for c, p, entries in PARTS}
+    # The real manifest's shape (verified 2026-11-05); the URLs are placeholders and are
+    # never fetched.
     manifest = {
-        "export_format": "claude-data-export",
-        "version": 2,
+        "instructions": "Download each file in data_files. Synthetic test export; no real data.",
         "created_at": "2026-10-30T12:00:00Z",
-        "files": [
-            {"name": n, "bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
-            for n, b in sorted(blobs.items())
+        "total_files": len(PARTS),
+        "data_files": [
+            {
+                "batch_index": i,
+                "export_url": f"https://example.invalid/export/{filename(c, p)}?signature=test",
+                "category": c,
+                "part": p,
+                "filename": filename(c, p),
+            }
+            for i, (c, p, _) in enumerate(PARTS)
         ],
     }
     for n, b in blobs.items():

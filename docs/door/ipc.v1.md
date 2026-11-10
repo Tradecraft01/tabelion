@@ -34,6 +34,9 @@ Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer th
 | `accept` | `memory_id, labels?` | `{memory_id}` | SPEC-05 |
 | `reject` | `memory_id` | `{}` | SPEC-05 |
 | `clear_rejected` | — | `{cleared}` | SPEC-05 |
+| `attribution_get` | `origins[]` (≤ 1000; 1–256 chars, no control chars) | `{decisions: {origin: {tag, name?}}}` (stored ones only) | SPEC-05b review (ADR-0016 §5) |
+| `attribution_set` | `decisions[]` (≤ 1000): `{origin, tag: me\|other\|roleplay, name?}` (`name` only with `other`, ≤ 64 chars) | `{saved}` | SPEC-05b review (ADR-0016 §5) |
+| `clear_attribution` | — | `{cleared}` | SPEC-05b review (ADR-0016 §5) |
 | `relabel` | `memory_id, labels[]` (≥ 1) | `{memory_id}` (the new one) | SPEC-07 (ADR-0014) |
 | `set_redaction` | `flagged[]` (≤ 256 strings, 1–256 chars) | `{flagged}` | SPEC-07 (ADR-0014) |
 | `lock` / `unlock` | — | `{locked}` | SPEC-07 (ADR-0014) |

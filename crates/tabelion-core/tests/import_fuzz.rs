@@ -239,9 +239,9 @@ fn fuzz_v2_zips() {
     let dir = tempfile::tempdir().expect("tmp");
     let p = dir.path().join("e.zip");
     let seeds = [
-        seed("claude_v2/export/memories.zip"),
+        seed("claude_v2/export/memories-000.zip"),
+        seed("claude_v2/export/conversations-000.zip"),
         seed("claude_v2/export/conversations-001.zip"),
-        seed("claude_v2/export/conversations-002.zip"),
         seed("claude_v2/claude_v2_export.zip"),
     ];
     let mut rng = Rng(4242);

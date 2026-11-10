@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used)]
 #![warn(missing_docs)]
 
+pub mod attribution;
 pub mod clock;
 pub mod config;
 pub mod daemon;
@@ -21,6 +22,7 @@ pub mod redact;
 pub mod requests;
 pub mod schema;
 
+pub use attribution::{Attribution, AttributionTag, NS_ATTRIBUTION};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{AgentEntry, DoorConfig, Identity};
 pub use daemon::{AppNotifier, DaemonOptions, Stopped};

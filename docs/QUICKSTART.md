@@ -161,7 +161,7 @@ tabelion list --pending
 
 ## 6b. Bring in what ChatGPT or Claude learned
 
-Download your data export (ChatGPT: *Settings → Data controls → Export data*; Claude: *Settings → Privacy → Export data*). ChatGPT sends one `.zip`. Claude sends a `manifest.json` and several zips (`memories`, `conversations-001`, …); keep them in one folder. Then:
+Download your data export (ChatGPT: *Settings → Data controls → Export data*; Claude: *Settings → Privacy → Export data*). ChatGPT sends one `.zip`. Claude sends a `manifest.json` and several zips (`memories-000`, `conversations-000`, …); keep them in one folder. Then:
 
 ```sh
 tabelion import ~/Downloads/chatgpt-export.zip
@@ -169,9 +169,15 @@ tabelion import ~/Downloads/claude-export          # the folder (or its manifest
 tabelion review
 ```
 
-Tabelion reads the export on your Mac and proposes facts about you with suggested labels. From Claude it reads **Claude's own summary of you** (the memories file) and splits it into one fact per memory; your conversations are read only if you add `--conversations`, and then only lasting facts you stated about yourself (not "I'm uploading…", today's workout, or text you drafted for someone else). If a local model is running (`ollama serve`) it does the splitting; otherwise a simpler sentence splitter does, and it tells you. Nothing leaves your Mac either way, and nothing reaches any agent until you accept it.
+Tabelion reads the export on your Mac and proposes facts about you with suggested labels. By default it reads only what the assistant saved about you: from Claude, **Claude's own summary of you** (the memories file), split into one fact per memory; from ChatGPT, its **saved memories**. Your conversations, from either, are read only if you add `--conversations`, and then only lasting facts you stated about yourself (not "I'm uploading…", today's workout, or text you drafted for someone else):
 
-**Shared accounts.** If a conversation contradicts the rest (another job, another profession), Tabelion asks whose it is: **m** me, **o** another person, **p** role-play, **d** decide later. Only yours are proposed; the others are not imported. Off a terminal they are held back and listed; decide with `--tag c0000004=me` (or `=other:Jordan`, `=roleplay`) and import again.
+```sh
+tabelion import ~/Downloads/chatgpt-export.zip --conversations
+```
+
+An older Claude export (a single zip with `conversations.json`) has no memories file, so it needs `--conversations`. If a local model is running (`ollama serve`) it does the splitting; otherwise a simpler sentence splitter does, and it tells you. Nothing leaves your Mac either way, and nothing reaches any agent until you accept it.
+
+**Shared accounts.** If a conversation contradicts the rest (another job, another profession), Tabelion asks whose it is: **m** me, **o** another person, **p** role-play, **d** decide later. Only yours are proposed; the others are not imported. Off a terminal they are held back and listed; decide with `--tag c0000004=me` (or `=other:Jordan`, `=roleplay`) and import again. Tabelion remembers each decision (sealed on your Mac, keyed by a hash of the conversation id), so importing the same export again doesn't ask again; the summary still says how many facts were left out and whose. To be asked again: `tabelion review clear-attribution --yes`.
 
 **Sensitive facts** get the labels `pii` (email, phone, address, ID numbers, date of birth), `health`, `finance`, `family` or `contact`, so only an agent granted all of a memory's labels can read it.
 

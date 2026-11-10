@@ -386,3 +386,92 @@ async fn import_review_accept_relabel_reject() {
         ]
     );
 }
+
+/// SPEC-05b review: attribution decisions are kept sealed, keyed by an origin hash, replaced
+/// on save, and cleared on request.
+#[tokio::test]
+async fn attribution_decisions_are_sealed_and_cleared() {
+    let f = fixture().await;
+    let conv = "c0000004-0000-4000-8000-000000000004".to_owned();
+    let other = Attribution {
+        tag: AttributionTag::Other,
+        name: Some("Jordan".into()),
+    };
+    let me = Attribution {
+        tag: AttributionTag::Me,
+        name: None,
+    };
+    assert!(f
+        .door
+        .owner_attribution_get(std::slice::from_ref(&conv))
+        .await
+        .expect("get")
+        .is_empty());
+    let n = f
+        .door
+        .owner_attribution_set(vec![
+            (conv.clone(), other.clone()),
+            ("memories/m-1".into(), me.clone()),
+        ])
+        .await
+        .expect("set");
+    assert_eq!(n, 2);
+    let got = f
+        .door
+        .owner_attribution_get(&[conv.clone(), "memories/m-1".into(), "unknown".into()])
+        .await
+        .expect("get");
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[&conv], other);
+    assert_eq!(got["memories/m-1"], me);
+    {
+        // Neither the origin nor the name is readable in the store.
+        let v = f.door.vault().read().await;
+        let raw = v.store().kv_list(NS_ATTRIBUTION, "").await.expect("list");
+        assert_eq!(raw.len(), 2);
+        for (k, val) in &raw {
+            let text = String::from_utf8_lossy(val);
+            assert!(!k.contains("c0000004") && !k.contains("memories"), "{k}");
+            assert!(!text.contains("Jordan") && !text.contains("other"));
+        }
+    }
+    // Replaced, not duplicated.
+    f.door
+        .owner_attribution_set(vec![(conv.clone(), me.clone())])
+        .await
+        .expect("replace");
+    assert_eq!(
+        f.door
+            .owner_attribution_get(std::slice::from_ref(&conv))
+            .await
+            .expect("get")[&conv],
+        me
+    );
+    // Bad input refused as a whole.
+    let bad_name = Attribution {
+        tag: AttributionTag::Roleplay,
+        name: Some("x".into()),
+    };
+    assert!(f
+        .door
+        .owner_attribution_set(vec![(conv.clone(), bad_name)])
+        .await
+        .is_err());
+    assert!(f
+        .door
+        .owner_attribution_set(vec![(String::new(), me.clone())])
+        .await
+        .is_err());
+    assert!(f
+        .door
+        .owner_attribution_get(&vec!["x".to_owned(); 1001])
+        .await
+        .is_err());
+    assert_eq!(f.door.owner_clear_attribution().await.expect("clear"), 2);
+    assert!(f
+        .door
+        .owner_attribution_get(&[conv])
+        .await
+        .expect("get")
+        .is_empty());
+}

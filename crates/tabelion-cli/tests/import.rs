@@ -27,7 +27,7 @@ fn id_of(review: &str, needle: &str) -> String {
 fn import_review_and_what_agents_see() {
     let e = Env::new();
     e.init();
-    let out = e.ok(&["import", &fixture("chatgpt_export.zip")]);
+    let out = e.ok(&["import", &fixture("chatgpt_export.zip"), "--conversations"]);
     assert!(
         out.contains("ChatGPT export: 3 conversations, 5 of your messages, 3 saved memories"),
         "{out}"
@@ -122,6 +122,7 @@ fn import_review_and_what_agents_see() {
         &fixture("chatgpt_conversations.json"),
         "--from",
         "chatgpt",
+        "--conversations",
     ]);
     assert!(
         out.contains("0 candidate memories proposed") && out.contains("1 rejected before"),
@@ -140,6 +141,7 @@ fn import_review_and_what_agents_see() {
         &fixture("chatgpt_conversations.json"),
         "--from",
         "chatgpt",
+        "--conversations",
     ]);
     assert!(out.contains("1 candidate memories proposed"), "{out}");
     assert!(e.ok(&["review"]).contains("4 waiting"));
@@ -153,11 +155,45 @@ fn import_review_and_what_agents_see() {
     assert!(!tail.contains("dentist"));
 }
 
+/// SPEC-05b review: by default a v1 export gives only its memory section; conversations are
+/// not read.
+#[test]
+fn v1_default_is_the_memory_section_only() {
+    let e = Env::new();
+    e.init();
+    let out = e.ok(&["import", &fixture("chatgpt_export.zip")]);
+    assert!(
+        out.contains("Read a ChatGPT export: 3 saved memories.")
+            && out.contains("Conversations were not read"),
+        "{out}"
+    );
+    assert!(out.contains("3 candidate memories proposed"), "{out}");
+    let r = e.ok(&["review", "list"]);
+    assert!(r.contains("3 waiting"), "{r}");
+    assert!(
+        !r.contains("I prefer green tea"),
+        "a conversation sentence: {r}"
+    );
+}
+
 #[test]
 fn claude_import_and_bad_files() {
     let e = Env::new();
     e.init();
+    // v1 conversations are read only with --conversations (SPEC-05b review); a v1 Claude
+    // export has no memory section, so by default nothing is read.
     let out = e.ok(&["import", &fixture("claude_conversations.json")]);
+    assert!(
+        out.contains("Read a Claude export: no saved memories.")
+            && out.contains("Conversations were not read")
+            && out.contains("nothing was added"),
+        "{out}"
+    );
+    let out = e.ok(&[
+        "import",
+        &fixture("claude_conversations.json"),
+        "--conversations",
+    ]);
     assert!(
         out.contains("Claude export: 2 conversations") && out.contains("5 candidate"),
         "{out}"
@@ -185,7 +221,11 @@ fn review_session_decides_a_batch_with_one_unlock() {
     use std::io::Write as _;
     let e = Env::new();
     e.init();
-    e.ok(&["import", &fixture("claude_conversations.json")]);
+    e.ok(&[
+        "import",
+        &fixture("claude_conversations.json"),
+        "--conversations",
+    ]);
     assert!(e.ok(&["review", "list"]).contains("5 waiting"));
     let mut child = e
         .cmd()
@@ -339,6 +379,38 @@ fn import_v2_memories_attribution_and_sensitivity() {
         !r.contains("I'm a nurse") && !r.contains("tea to coffee"),
         "{r}"
     );
+    // The decision is remembered: importing again drops it without asking or holding back,
+    // and the summary still names whose it is.
+    let out = e.ok(&[
+        "import",
+        &v2("export"),
+        "--conversations",
+        "--extractor",
+        "heuristic",
+    ]);
+    assert!(
+        out.contains("Not yours, so not imported: 3 about Jordan")
+            && !out.contains("held back")
+            && out.contains("decided in an earlier import"),
+        "{out}"
+    );
+    assert!(!pending_texts(&e).contains("I'm a nurse"));
+    // Cleared: asked (held back) again.
+    e.fails(&["review", "clear-attribution"], 1); // needs --yes off a TTY
+    assert!(e
+        .ok(&["review", "clear-attribution", "--yes"])
+        .contains("Cleared 1 attribution"));
+    let out = e.ok(&[
+        "import",
+        &v2("export"),
+        "--conversations",
+        "--extractor",
+        "heuristic",
+    ]);
+    assert!(
+        out.contains("held back") && !out.contains("about Jordan"),
+        "{out}"
+    );
     e.fails(
         &[
             "import",
@@ -400,8 +472,16 @@ fn review_tags_a_conversation_as_someone_elses() {
         "{out}"
     );
     assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
-    // Bulk by group, non-interactive.
+    // Remembered: a re-import (even after clearing rejections) drops the file as Sam's.
     e.ok(&["review", "clear-rejected", "--yes"]);
+    let out = e.ok(&["import", &v2("export"), "--extractor", "heuristic"]);
+    assert!(
+        out.contains("Not yours, so not imported: 20 about Sam")
+            && out.contains("0 candidate memories proposed"),
+        "{out}"
+    );
+    // Bulk by group, non-interactive.
+    e.ok(&["review", "clear-attribution", "--yes"]);
     e.ok(&["import", &v2("export"), "--extractor", "heuristic"]);
     e.fails(&["review", "reject-all", "--label", "pii"], 1);
     let out = e.ok(&["review", "reject-all", "--label", "pii", "--yes"]);

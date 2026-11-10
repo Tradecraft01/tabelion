@@ -734,6 +734,31 @@ where
             .owner_clear_rejected()
             .await
             .map(|n| json!({"cleared": n})),
+        OpCall::AttributionGet { origins } => door
+            .owner_attribution_get(&origins)
+            .await
+            .map(|m| json!({"decisions": m})),
+        OpCall::AttributionSet { decisions } => door
+            .owner_attribution_set(
+                decisions
+                    .into_iter()
+                    .map(|d| {
+                        (
+                            d.origin,
+                            crate::attribution::Attribution {
+                                tag: d.tag,
+                                name: d.name,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+            .await
+            .map(|n| json!({"saved": n})),
+        OpCall::ClearAttribution => door
+            .owner_clear_attribution()
+            .await
+            .map(|n| json!({"cleared": n})),
         OpCall::Relabel { memory_id, labels } => {
             if labels.is_empty() {
                 return err(id, "invalid", "at least one label");

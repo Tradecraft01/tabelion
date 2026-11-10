@@ -13,6 +13,8 @@ SPEC-05 assumed one zip with `conversations.json`. The owner's Claude export (20
 ### 1. Input
 `tabelion import <manifest.json | folder | zip>`:
 - a manifest (any JSON object listing the part zips, by name or path, relative to the manifest);
+
+  **Real manifest schema (verified 2026-11-05, review):** `{"instructions", "created_at", "total_files", "data_files": [{"batch_index", "export_url", "category", "part", "filename"}]}`. Categories seen: `light_metadata`, `projects`, `conversations`, `memories`, `design_chats`, `claude_code_cloud`, `feedback`; file names like `conversations-000.zip`. `manifest_parts()` reads `data_files[].filename` (other list keys and entry shapes stay accepted); the part kind comes from the file name; `export_url` is never fetched (the parts are read from beside the manifest). The fixture generator emits exactly this shape, with parts named `<category>-<part:03d>.zip` (only the `conversations-000.zip` form was seen; the others are assumed alike, and bare `memories.zip` still classifies);
 - a folder holding the manifest and/or the part zips;
 - a zip holding them (nested zips), a single part zip, or a v1 export (`conversations.json`, ChatGPT or Claude; unchanged).
 

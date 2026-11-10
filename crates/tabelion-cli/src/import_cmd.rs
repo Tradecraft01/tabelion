@@ -2,8 +2,8 @@
 //! labelling and attribution run here, on the device (a model, if any, is a local one); nothing
 //! is written by this process. Proposals go to the daemon, the single writer.
 //!
-//! v2 (Claude manifest exports): the memories file is the primary source; conversations are
-//! read only with `--conversations`. Candidates are grouped by origin; groups that look like
+//! Memory sections (the v2 memories file, ChatGPT's saved memories) are the primary source;
+//! conversations, in every export, are read only with `--conversations` (SPEC-05b review). Candidates are grouped by origin; groups that look like
 //! another person ("possibly more than one person") are asked about on a terminal or held back
 //! (`--tag REF=me|other:NAME|roleplay` decides them); only groups that are the owner's are sent.
 
@@ -171,9 +171,15 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
         })
         .collect();
     let flags = detect(&groups);
-    let mut decided: HashMap<String, Tag> = HashMap::new();
+    // Decisions made in an earlier import (or review `t`) apply without asking again.
+    let mut owner = Owner::open(dir).await?;
+    let mut decided: HashMap<String, Tag> = stored_decisions(&mut owner, &order).await?;
+    let remembered = decided.len();
+    let mut fresh: Vec<(String, Tag)> = Vec::new();
     for (r, t) in &tags {
-        decided.insert(resolve(r, &order)?.clone(), t.clone());
+        let o = resolve(r, &order)?.clone();
+        decided.insert(o.clone(), t.clone());
+        fresh.push((o, t.clone()));
     }
     let undecided: Vec<&Flag> = flags
         .iter()
@@ -183,10 +189,12 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
         let mut input = stdin_input();
         for f in &undecided {
             if let Some(t) = ask(f, &by[&f.origin], &cands, input.as_mut())? {
-                decided.insert(f.origin.clone(), t);
+                decided.insert(f.origin.clone(), t.clone());
+                fresh.push((f.origin.clone(), t));
             }
         }
     }
+    save_decisions(&mut owner, &fresh).await?;
     let flagged: std::collections::HashSet<&str> =
         flags.iter().map(|f| f.origin.as_str()).collect();
     let (mut send, mut held, mut others, mut roleplay) =
@@ -204,7 +212,6 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
     let mut proposed_labels: Vec<String> = Vec::new();
     let (mut proposed, mut known, mut rejected) = (0usize, 0usize, 0usize);
     if !send.is_empty() {
-        let mut owner = Owner::open(dir).await?;
         for chunk in send.chunks(BATCH) {
             let items: Vec<ImportItem> = chunk
                 .iter()
@@ -233,6 +240,14 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
         "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
     );
     summary(&flags, &held, &others, roleplay, &by, &path, want_conv);
+    if remembered > 0 {
+        println!(
+            "{}",
+            dim(&format!(
+                "{remembered} source(s) decided in an earlier import were not asked about again (ask again: tabelion review clear-attribution --yes)."
+            ))
+        );
+    }
     if proposed > 0 {
         let mut count: BTreeMap<(usize, String), usize> = BTreeMap::new();
         for g in proposed_labels {
@@ -254,6 +269,49 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Attribution decisions stored for these origins (SPEC-05b review).
+async fn stored_decisions(owner: &mut Owner, origins: &[String]) -> Result<HashMap<String, Tag>> {
+    let mut out = HashMap::new();
+    for chunk in origins.chunks(BATCH) {
+        let r = owner
+            .call(json!({"op": "attribution_get", "origins": chunk}))
+            .await?;
+        let Some(m) = r["decisions"].as_object() else {
+            continue;
+        };
+        for (o, d) in m {
+            let tag = match d["tag"].as_str() {
+                Some("me") => Tag::Me,
+                Some("roleplay") => Tag::RolePlay,
+                Some("other") => Tag::Other(d["name"].as_str().unwrap_or_default().to_owned()),
+                _ => continue,
+            };
+            out.insert(o.clone(), tag);
+        }
+    }
+    Ok(out)
+}
+
+/// The wire form of a decision.
+pub(crate) fn decision_json(origin: &str, t: &Tag) -> serde_json::Value {
+    match t {
+        Tag::Me => json!({"origin": origin, "tag": "me"}),
+        Tag::RolePlay => json!({"origin": origin, "tag": "roleplay"}),
+        Tag::Other(name) => json!({"origin": origin, "tag": "other", "name": name}),
+    }
+}
+
+/// Persist decisions so a re-import doesn't ask again.
+pub(crate) async fn save_decisions(owner: &mut Owner, d: &[(String, Tag)]) -> Result<()> {
+    for chunk in d.chunks(BATCH) {
+        let v: Vec<serde_json::Value> = chunk.iter().map(|(o, t)| decision_json(o, t)).collect();
+        owner
+            .call(json!({"op": "attribution_set", "decisions": v}))
+            .await?;
+    }
+    Ok(())
+}
+
 fn describe_read(read: &import::ReadAll, want_conv: bool) {
     match &read.layout {
         Layout::V1 => {
@@ -262,16 +320,25 @@ fn describe_read(read: &import::ReadAll, want_conv: bool) {
                 Source::Claude => "Claude",
             };
             let st = &read.stats;
-            println!(
-                "Read a {vendor} export: {} conversations, {} of your messages{}.",
-                st.conversations,
-                st.user_messages,
-                if st.memory_entries > 0 {
-                    format!(", {} saved memories", st.memory_entries)
-                } else {
-                    String::new()
-                }
-            );
+            let mut parts = Vec::new();
+            if want_conv {
+                parts.push(format!(
+                    "{} conversations, {} of your messages",
+                    st.conversations, st.user_messages
+                ));
+            }
+            if st.memory_entries > 0 {
+                parts.push(format!("{} saved memories", st.memory_entries));
+            } else if !want_conv {
+                parts.push("no saved memories".into());
+            }
+            println!("Read a {vendor} export: {}.", parts.join(", "));
+            if !want_conv {
+                println!(
+                    "{}",
+                    dim("Conversations were not read (secondary source; add --conversations).")
+                );
+            }
         }
         Layout::V2(st) => {
             println!(

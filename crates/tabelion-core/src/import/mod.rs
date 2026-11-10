@@ -200,6 +200,18 @@ pub fn parse(bytes: &[u8], source: Source) -> Result<Vec<Conversation>, ImportEr
 pub fn read_export(
     path: &Path,
     source: Option<Source>,
+    each: impl FnMut(Source, Conversation) -> Result<(), ImportError>,
+) -> Result<(Source, Vec<String>, Stats), ImportError> {
+    read_export_with(path, source, true, each)
+}
+
+/// [`read_export`], with conversations streamed only when `conversations` is true (SPEC-05b
+/// review: conversation mining is opt-in for every export). Without it, only the head of
+/// `conversations.json` is read, to tell the vendor apart, and the memory section is read.
+pub fn read_export_with(
+    path: &Path,
+    source: Option<Source>,
+    conversations: bool,
     mut each: impl FnMut(Source, Conversation) -> Result<(), ImportError>,
 ) -> Result<(Source, Vec<String>, Stats), ImportError> {
     let mut f = std::fs::File::open(path)?;
@@ -214,6 +226,9 @@ pub fn read_export(
             Some(s) => s,
             None => sniff(head).ok_or(ImportError::Unknown)?,
         };
+        if !conversations {
+            return Ok(src);
+        }
         parse_each(r, src, |c| {
             stats.conversations += 1;
             stats.user_messages += c.messages.iter().filter(|m| m.role == Role::User).count();
@@ -280,9 +295,10 @@ pub struct ReadAll {
 }
 
 /// Read any supported export at `path` (SPEC-05b §1): a v2 manifest, a folder, a zip of parts,
-/// a single part zip, or a v1 zip / `conversations.json`. `conversations = false` skips v2
-/// conversation parts (they are secondary, SPEC-05b §3); v1 conversations are always streamed.
-/// `each_conversation` gets `v2 = true` for conversations from a v2 part.
+/// a single part zip, or a v1 zip / `conversations.json`. `conversations = false` skips
+/// conversations in every layout (they are secondary, SPEC-05b §3; v1 too since the SPEC-05b
+/// review): only memory sections are read. `each_conversation` gets `v2 = true` for
+/// conversations from a v2 part.
 pub fn read_any(
     path: &Path,
     source: Option<Source>,
@@ -332,7 +348,9 @@ pub fn read_any(
         path.to_path_buf()
     };
     let (source, v1_memories, stats) =
-        read_export(&v1_path, source, |s, c| each_conversation(s, c, false))?;
+        read_export_with(&v1_path, source, conversations, |s, c| {
+            each_conversation(s, c, false)
+        })?;
     Ok(ReadAll {
         source,
         layout: Layout::V1,

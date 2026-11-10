@@ -103,21 +103,35 @@ pub struct PartsRead {
     pub memory_files: usize,
 }
 
-/// Is this JSON a v2 manifest? Returns the part names it lists.
+/// Is this JSON a v2 manifest? Returns the part file names it lists.
+///
+/// The real manifest (verified 2026-11-05) is `{"instructions", "created_at", "total_files",
+/// "data_files": [{"batch_index", "export_url", "category", "part", "filename"}]}`, with
+/// categories `light_metadata`, `projects`, `conversations`, `memories`, `design_chats`,
+/// `claude_code_cloud`, `feedback` and file names like `conversations-000.zip`. Only
+/// `filename` is used: `export_url` is never fetched (parts are read from beside the
+/// manifest). Other list keys and entry shapes are still accepted (tolerant).
 pub fn manifest_parts(bytes: &[u8]) -> Option<Vec<String>> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let list = match &v {
         serde_json::Value::Array(a) => a,
-        serde_json::Value::Object(o) => ["files", "parts", "archives", "zips", "exports"]
-            .iter()
-            .find_map(|k| o.get(*k).and_then(|x| x.as_array()))?,
+        serde_json::Value::Object(o) => [
+            "data_files",
+            "files",
+            "parts",
+            "archives",
+            "zips",
+            "exports",
+        ]
+        .iter()
+        .find_map(|k| o.get(*k).and_then(|x| x.as_array()))?,
         _ => return None,
     };
     let names: Vec<String> = list
         .iter()
         .filter_map(|e| match e {
             serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Object(o) => ["name", "file", "filename", "path"]
+            serde_json::Value::Object(o) => ["filename", "name", "file", "path"]
                 .iter()
                 .find_map(|k| o.get(*k).and_then(|x| x.as_str()).map(str::to_owned)),
             _ => None,
@@ -395,6 +409,21 @@ mod tests {
         assert_eq!(
             manifest_parts(br#"{"files":[{"name":"memories.zip","size":3},"conversations-001.zip","readme.txt"]}"#),
             Some(vec!["memories.zip".into(), "conversations-001.zip".into()])
+        );
+        // The real shape (2026-11-05): `data_files`, `filename`; the URL is ignored.
+        assert_eq!(
+            manifest_parts(
+                br#"{"instructions":"Download each file.","created_at":"2026-11-05T10:00:00Z","total_files":2,
+                "data_files":[
+                  {"batch_index":0,"export_url":"https://example.invalid/a?sig=x","category":"conversations","part":0,"filename":"conversations-000.zip"},
+                  {"batch_index":1,"export_url":"https://example.invalid/b?sig=y","category":"memories","part":0,"filename":"memories-000.zip"}]}"#
+            ),
+            Some(vec!["conversations-000.zip".into(), "memories-000.zip".into()])
+        );
+        assert_eq!(PartKind::of("memories-000.zip"), PartKind::Memories);
+        assert_eq!(
+            PartKind::of("conversations-000.zip"),
+            PartKind::Conversations(0)
         );
         assert_eq!(
             manifest_parts(br#"[{"uuid":"x","chat_messages":[]}]"#),

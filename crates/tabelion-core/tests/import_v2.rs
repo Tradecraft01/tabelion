@@ -75,7 +75,7 @@ fn every_layout_reads_the_same_parts() {
     let Layout::V2(st) = r.layout else { panic!() };
     assert_eq!((st.opened, st.conversations), (1, 0));
     // A single part zip works too.
-    let r = read(dir().join("export/memories.zip"), false);
+    let r = read(dir().join("export/memories-000.zip"), false);
     assert_eq!(r.memories.len(), 1);
 }
 

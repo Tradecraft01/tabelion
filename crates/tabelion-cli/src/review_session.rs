@@ -15,6 +15,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use serde_json::json;
+use tabelion_core::import::attribution::Tag;
 use tabelion_core::import::is_near_duplicate;
 use tabelion_core::import::sensitivity::{group_of, group_rank};
 use tabelion_core::{Label, MemoryId, MemoryStatus};
@@ -306,7 +307,7 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
                     same.len()
                 );
                 flush()?;
-                let who = match input.key()? {
+                let (who, tag) = match input.key()? {
                     Some(b'm' | b'M') => {
                         println!("me");
                         continue;
@@ -314,16 +315,18 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
                     Some(b'o' | b'O') => {
                         print!("o\nTheir name (optional): ");
                         flush()?;
-                        let name = input.line()?.unwrap_or_default();
-                        if name.is_empty() {
+                        let name: String =
+                            input.line()?.unwrap_or_default().chars().take(64).collect();
+                        let who = if name.is_empty() {
                             "another person".to_owned()
                         } else {
                             clean(&name)
-                        }
+                        };
+                        (who, Tag::Other(name))
                     }
                     Some(b'p' | b'P') => {
                         println!("p");
-                        "a role-play".to_owned()
+                        ("a role-play".to_owned(), Tag::RolePlay)
                     }
                     _ => {
                         println!();
@@ -345,6 +348,12 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
                         items[j].done = true;
                         t.rejected += 1;
                     }
+                }
+                // Remembered, so a re-import drops this conversation without asking.
+                if let Err(e) =
+                    crate::import_cmd::save_decisions(owner, &[(origin.clone(), tag)]).await
+                {
+                    println!("{} {e:#}", yellow("not remembered for re-imports:"));
                 }
                 println!(
                     "{}",
