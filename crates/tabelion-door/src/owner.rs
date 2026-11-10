@@ -209,6 +209,10 @@ where
         let owner = v.owner();
         let d = requests::decide(&mut v, &space, request_id, decision, now, channel).await?;
         drop(v);
+        self.notify_outcome(crate::door::RequestOutcome::Decided {
+            request_id,
+            approved: d.approved,
+        });
         let r = &d.request;
         let ch = match d.scope {
             GrantScope::Standing => terms_hash(&r.labels, &r.ops, r.ttl_secs, &r.limits),
@@ -513,10 +517,23 @@ where
     /// Replace the redaction policy's flagged strings (`PolicySet "redaction"`; ledger
     /// `PolicySet` by the owner, hashing the policy, which the ledger never carries). Other
     /// keys of the policy are kept. Returns how many strings are flagged.
+    /// `shown_in` (ADR-0020): labels whose emails and phone numbers are served as written;
+    /// `None` keeps the current choice. Protected labels are refused.
     pub async fn owner_set_redaction(
         self: &Arc<Self>,
         flagged: Vec<String>,
+        shown_in: Option<Vec<Label>>,
     ) -> Result<usize, DoorError> {
+        if let Some(p) = shown_in
+            .iter()
+            .flatten()
+            .find(|l| tabelion_core::vocabulary::is_protected(l.as_str()))
+        {
+            return Err(DoorError::Config(format!(
+                "{} is a protected label: its emails and phone numbers stay hidden unless pii is granted",
+                p.as_str()
+            )));
+        }
         let space = self.space();
         let mut v = self.vault().write().await;
         let owner = v.owner();
@@ -531,6 +548,11 @@ where
             .filter(serde_json::Value::is_object)
             .unwrap_or_else(|| json!({}));
         policy["flagged"] = json!(flagged);
+        if let Some(mut shown) = shown_in {
+            shown.sort();
+            shown.dedup();
+            policy["shown_in"] = json!(shown);
+        }
         let ch = hash(&serde_json::to_vec(&policy).unwrap_or_default());
         v.set_policy(&space, "redaction", policy).await?;
         drop(v);

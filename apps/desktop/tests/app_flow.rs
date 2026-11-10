@@ -462,6 +462,13 @@ async fn context_and_agents_screens() {
     assert_eq!(c.labels[0].label.as_str(), "contact");
     assert_eq!(c.review.len(), 1);
     assert_eq!(c.review[0].actor, "claude-desktop");
+    // Contact details per label (ADR-0020): `contact` by default; protected labels never offered.
+    let shown = views::shown_in(&v, &cfg).expect("shown_in");
+    assert_eq!(shown.shown, ["contact"]);
+    assert!(
+        shown.choices.contains(&"work".to_owned()) && shown.choices.contains(&"contact".to_owned())
+    );
+    assert!(!shown.choices.iter().any(|c| c == "health" || c == "pii"));
     let a = views::agents(&v, &cfg, now).await.expect("agents");
     assert_eq!(a[0].grants.len(), 1);
     assert_eq!(a[0].grants[0].id, g["grant_id"].as_str().expect("gid"));

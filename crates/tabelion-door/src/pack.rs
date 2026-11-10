@@ -86,11 +86,8 @@ impl PackBuilder for TemplatePackBuilder {
             .into_iter()
             .filter_map(|p| {
                 let text = p.memory.content.as_deref()?;
-                let text = if p.redact {
-                    redactor.redact(text)
-                } else {
-                    text.to_owned()
-                };
+                let text =
+                    redactor.serve(text, p.memory.labels.iter().map(Label::as_str), !p.redact);
                 let labels: Vec<&str> = p.memory.labels.iter().map(Label::as_str).collect();
                 let kind = serde_json::to_value(p.memory.memory_type)
                     .ok()
@@ -193,12 +190,16 @@ mod tests {
             Label::new("contact").expect("l"),
             Label::new("food").expect("l"),
         ];
-        let p1 = TemplatePackBuilder.build(&scope, &inputs, &Redactor::default());
+        // The owner turned contact details off for `contact` (ADR-0020): redacted.
+        let strict = Redactor::default().with_shown_in(&[]);
+        let p1 = TemplatePackBuilder.build(&scope, &inputs, &strict);
         let rev = [inputs[1], inputs[0]];
-        assert_eq!(
-            p1,
-            TemplatePackBuilder.build(&scope, &rev, &Redactor::default())
-        );
+        assert_eq!(p1, TemplatePackBuilder.build(&scope, &rev, &strict));
+        // By default a `contact` memory's email is served.
+        let (shown, _) = TemplatePackBuilder
+            .build(&scope, &inputs, &Redactor::default())
+            .render(10_000);
+        assert!(shown.contains("Email me at a@b.io"), "{shown}");
         let (text, ids) = p1.render(10_000);
         assert!(text.starts_with("# Context pack\nScope: contact, food\n"));
         assert!(text.contains("- [contact] (fact) Email me at [email]\n"));

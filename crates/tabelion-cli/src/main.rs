@@ -280,6 +280,16 @@ async fn serve(dir: &Path, a: &Args) -> Result<()> {
         DoorOptions {
             space: cfg.space,
             approver: Arc::clone(&notifier) as Arc<dyn tabelion_door::Approver>,
+            approval_wait: match std::env::var("TABELION_APPROVAL_WAIT").ok() {
+                // Tests and headless runs: seconds, 0 = don't wait (ADR-0019).
+                Some(v) => match v.parse::<u64>().map_err(|_| {
+                    usage("TABELION_APPROVAL_WAIT must be a whole number of seconds")
+                })? {
+                    0 => None,
+                    s => Some(std::time::Duration::from_secs(s.min(600))),
+                },
+                None => cfg.approval_wait(),
+            },
             ..DoorOptions::default()
         },
     )

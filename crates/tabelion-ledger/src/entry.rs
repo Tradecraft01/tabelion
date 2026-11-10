@@ -214,6 +214,9 @@ ops! {
     AttributionSet = 22, "attribution_set";
     /// The owner cleared every attribution decision (ADR-0018).
     AttributionCleared = 23, "attribution_cleared";
+    /// A newer request from the same agent replaced a pending one (ADR-0019): actor
+    /// `System`, `object_ids = [old request, new request]`.
+    RequestSuperseded = 24, "request_superseded";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.

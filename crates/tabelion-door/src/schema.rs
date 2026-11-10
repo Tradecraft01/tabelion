@@ -108,6 +108,9 @@ pub struct SearchArgs {
     /// Max results (1–50).
     #[serde(default = "default_limit")]
     pub limit: u32,
+    /// Why, shown to the owner if they are asked (SPEC-07.2; additive).
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// `get_context_pack` arguments.
@@ -119,6 +122,9 @@ pub struct PackArgs {
     /// Token budget (64–32000).
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// Why, shown to the owner if they are asked (SPEC-07.2; additive).
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// `remember` provenance.

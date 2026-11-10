@@ -1,0 +1,25 @@
+# ADR 0019 — Door v1, additive: blocking approval, label vocabulary, superseded requests
+Date: 2026-11-10 · Status: accepted (SPEC-07.2) · Touches: NEVER-BREAK §5 (door contract: additive only; amends ADR-0009 §5 and ADR-0017), §3 (ledger: op 24 added, add-only)
+
+## Context
+First real end-to-end test (Claude Desktop, ledger rows 205–212): for "find my dentist's email" the owner saw two client tool prompts, one Tabelion prompt, had to type "allowed" to wake Claude after approving, then a third client prompt. Claude asked for `contacts/family/health` (misspelled, over-asked), never called Tabelion unprompted, and the email in a `contact` memory came back redacted (ADR-0020). A refusal returns at once, so after the owner approves nothing resumes the agent's turn.
+
+## Decision
+1. **Blocking approval.** When `search_context` or `get_context_pack` is refused for `no_grant`, `label_not_granted`, `grant_expired` or `op_not_granted`, the door raises the owner prompt itself, waits, and completes **the same call**: results on allow (re-run under the new grant), `owner_denied` on deny, `owner_away` (hint "the owner has not decided yet; ask again later") when the wait ends; the request stays pending. `request_grant` waits the same way and answers `granted`, `denied` or `pending` (+ hint).
+   - **What is asked:** the search's labels; without labels, the labels of the (≤ 5) memories matching its query, shown to the owner only; for a pack, the non-protected labels in use. Nothing to ask → the original refusal. Read only, TTL 3600 s (the prompt suggests 10 min).
+   - **Reason shown:** the agent's new optional `reason` argument on both read tools, else "<agent> wants to read <labels>".
+   - **Wait:** default **50 s**, `door.json` `approval_wait_secs` (0 = off, ≤ 600), env `TABELION_APPROVAL_WAIT`. Not 90 s: Claude Desktop cancels MCP tool calls at about 60 s (the MCP TypeScript SDK's default request timeout), ignores `MCP_TOOL_TIMEOUT` and the config, and does not reset on progress notifications (anthropics/claude-code issues 63379, 58687, 22542; the MCP spec leaves timeouts to clients). A wait past the client's timeout loses the answer, so the default stays under it with margin. Clients with longer timeouts can raise it.
+   - **Record:** the first refusal (`access_denied`, naming the request), `grant_requested`, the owner's `grant_issued` or `grant_denied`, then the outcome (`context_searched`, or `access_denied` with `owner_denied`/`owner_away`). C9's "one entry per call" holds for calls that don't wait.
+2. **Label vocabulary.** The canonical label names (`tabelion_core::vocabulary::CANONICAL`: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials) are listed in the server instructions and tool descriptions. `request_grant` refuses any other label with `unknown_label`; the hint lists the vocabulary and a guess ("contacts → contact"). A search's labels are refused the same way unless the agent already holds them. Only the vocabulary is accepted, not the owner's custom labels, so no answer depends on which labels the owner uses; custom labels are granted from the app or CLI.
+3. **New reasons** (stable codes, additive): `owner_away`, `owner_denied`, `unknown_label`.
+4. **One request per agent.** A new request from the same agent with the same labels and operations reuses the pending one; with other terms it **supersedes** it: removed, ledger op **24 `request_superseded`** (actor `System`, `object_ids = [old, new]`), the app's prompt for it closes, and calls waiting on it follow the new one. Requests expire after their own TTL: no longer listed, decided or reused.
+5. **Instructions** start: "Tabelion holds the owner's own facts. For any question about the owner (family, contacts, work, preferences, health, history) call search_context before any other tool or your own memory. A past refusal is not current; the owner decides each time."
+6. **Search terms are OR-ed** (store, both backends' contract unchanged: SQLite FTS5 ranks by bm25): words split at non-letters, without stop words (EN/ES) and words under 3 characters unless nothing else remains. "what's my dentist's email" finds "Dentist: …". Scope is still enforced by grants.
+
+## Consequences
+- A refusal for lack of access now takes up to the wait before it returns; the owner sees one prompt per question and the agent continues without being re-prompted.
+- **Existence signal:** for a registered agent with no grant, a label-less search that matches nothing returns at once, while one that matches waits for the owner. Only identified agents (whose key the owner installed) can observe it; unidentified callers never reach the search. Recorded in SECURITY.md.
+- Agents that compared refusal bodies exactly see new reasons; agents that read `reason` keep working.
+
+## Migration path
+None: additive within `tabelion.v1` (optional arguments, new reasons, description text) and an add-only ledger code. With `approval_wait_secs: 0` the door behaves as before except for the vocabulary check and request supersession.

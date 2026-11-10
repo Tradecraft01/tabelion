@@ -43,6 +43,25 @@ pub struct DoorConfig {
     /// Daemon idle timeout in seconds (ADR-0011; default 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_idle_secs: Option<u64>,
+    /// How long a call waits for the owner's decision (ADR-0019; default 50, at most 600;
+    /// 0: never wait). Keep it under the MCP client's own tool-call timeout (~60 s in
+    /// Claude Desktop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_wait_secs: Option<u64>,
+}
+
+impl DoorConfig {
+    /// The wait for the owner (ADR-0019), `None` when turned off.
+    pub fn approval_wait(&self) -> Option<std::time::Duration> {
+        match self
+            .approval_wait_secs
+            .unwrap_or(crate::door::DEFAULT_APPROVAL_WAIT_SECS)
+            .min(600)
+        {
+            0 => None,
+            s => Some(std::time::Duration::from_secs(s)),
+        }
+    }
 }
 
 /// Who is calling.

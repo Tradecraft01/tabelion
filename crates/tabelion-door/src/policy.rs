@@ -49,6 +49,13 @@ pub enum DenyReason {
     /// The grant that would have allowed this has expired (ADR-0017): no live grant at all,
     /// or the requested labels are only in expired grants.
     GrantExpired,
+    /// The owner was asked and hasn't decided within the wait (ADR-0019); the request stays
+    /// pending.
+    OwnerAway,
+    /// The owner was asked and said no (ADR-0019).
+    OwnerDenied,
+    /// A label outside the canonical vocabulary (ADR-0019); the hint lists the vocabulary.
+    UnknownLabel,
 }
 
 impl DenyReason {
@@ -66,12 +73,18 @@ impl DenyReason {
             DenyReason::UnknownTool => "unknown_tool",
             DenyReason::Locked => "locked",
             DenyReason::GrantExpired => "grant_expired",
+            DenyReason::OwnerAway => "owner_away",
+            DenyReason::OwnerDenied => "owner_denied",
+            DenyReason::UnknownLabel => "unknown_label",
         }
     }
 }
 
 /// Refusal codes that asking the owner can fix: their body carries [`REQUEST_HINT`] (ADR-0017).
 pub fn hint_for(code: &str) -> Option<&'static str> {
+    if code == "owner_away" {
+        return Some(OWNER_AWAY_HINT);
+    }
     matches!(
         code,
         "unknown_agent"
@@ -83,6 +96,9 @@ pub fn hint_for(code: &str) -> Option<&'static str> {
     )
     .then_some(REQUEST_HINT)
 }
+
+/// The hint when the owner hasn't decided within the wait (ADR-0019).
+pub const OWNER_AWAY_HINT: &str = "the owner has not decided yet; ask again later";
 
 /// The fixed hint on refusals a grant would fix. Never data.
 pub const REQUEST_HINT: &str = "Call request_grant now with the labels and operations you need; \

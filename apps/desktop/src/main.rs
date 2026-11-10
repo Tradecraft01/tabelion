@@ -524,13 +524,21 @@ async fn revoke(core: State<'_, Core>, grant_id: String) -> Res<Value> {
 }
 
 #[tauri::command]
-async fn set_redaction(core: State<'_, Core>, flagged: Vec<String>) -> Res<Value> {
+async fn set_redaction(
+    core: State<'_, Core>,
+    flagged: Vec<String>,
+    shown_in: Option<Vec<String>>,
+) -> Res<Value> {
     let flagged: Vec<String> = flagged
         .into_iter()
         .map(|f| f.trim().to_owned())
         .filter(|f| !f.is_empty())
         .collect();
-    owner(&core, json!({"op": "set_redaction", "flagged": flagged})).await
+    let mut op = json!({"op": "set_redaction", "flagged": flagged});
+    if let Some(shown) = shown_in {
+        op["shown_in"] = json!(shown);
+    }
+    owner(&core, op).await
 }
 
 #[tauri::command]
@@ -615,18 +623,27 @@ async fn check_recovery(core: State<'_, Core>, words: String) -> Res<bool> {
 
 #[tauri::command]
 async fn settings(core: State<'_, Core>) -> Res<Value> {
-    let redaction = match reader(&core).await {
-        Ok(v) => home::door_config(&core.home)
-            .and_then(|cfg| views::redaction(&v, &cfg))
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let (redaction, shown_in) = match reader(&core).await {
+        Ok(v) => {
+            let cfg = home::door_config(&core.home);
+            (
+                cfg.as_ref()
+                    .ok()
+                    .and_then(|cfg| views::redaction(&v, cfg).ok())
+                    .unwrap_or_default(),
+                cfg.ok().and_then(|cfg| views::shown_in(&v, &cfg).ok()),
+            )
+        }
+        Err(_) => (Vec::new(), None),
     };
     let user_home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
     let mut s = m(&core.settings).clone();
     s.launch_at_login = login::is_set(&user_home);
-    Ok(json!({"settings": s, "redaction": redaction, "home": core.home.display().to_string()}))
+    Ok(
+        json!({"settings": s, "redaction": redaction, "shown_in": shown_in, "home": core.home.display().to_string()}),
+    )
 }
 
 #[tauri::command]

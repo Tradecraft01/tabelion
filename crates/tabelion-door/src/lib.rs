@@ -27,7 +27,8 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{AgentEntry, DoorConfig, Identity};
 pub use daemon::{AppNotifier, DaemonOptions, Stopped};
 pub use door::{
-    Approver, Decision, DeferToOwner, Door, DoorOptions, GrantRequest, JsonObject, ToolResponse,
+    Approver, Decision, DeferToOwner, Door, DoorOptions, GrantRequest, JsonObject, RequestOutcome,
+    ToolResponse, DEFAULT_APPROVAL_WAIT_SECS,
 };
 pub use error::DoorError;
 pub use ledger::{load_chain, DoorLedger, LedgerHead, NS_LEDGER};

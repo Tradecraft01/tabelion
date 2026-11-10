@@ -98,17 +98,49 @@ fn env_u8(v: i64) -> Result<u8, StoreError> {
     u8::try_from(v).map_err(|_| StoreError::Corrupt("envelope header"))
 }
 
-/// Quote each whitespace-separated term as an FTS5 string so user text is never parsed as
-/// query syntax. Terms are implicitly AND-ed.
+/// Words too common to search on (EN/ES); a query made only of them keeps them.
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "are", "was", "what", "whats", "who", "whom", "where", "when", "which",
+    "how", "does", "did", "have", "has", "had", "you", "your", "our", "with", "this", "that",
+    "from", "about", "can", "could", "would", "should", "tell", "please", "find", "know", "any",
+    "que", "qué", "cual", "cuál", "como", "cómo", "donde", "dónde", "cuando", "cuándo", "del",
+    "los", "las", "una", "unos", "unas", "por", "para", "con", "mis", "tus", "sus", "esta", "este",
+    "eso", "dime", "busca",
+];
+
+/// The search terms of `text`: words split at anything that isn't a letter or digit
+/// ("dentist's" → "dentist"), without words under 3 characters or too common to search on,
+/// unless nothing else is left.
+fn terms(text: &str) -> Vec<String> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let useful: Vec<String> = words
+        .iter()
+        .filter(|w| w.chars().count() >= 3 && !STOP_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    if useful.is_empty() {
+        words
+    } else {
+        useful
+    }
+}
+
+/// Quote each term as an FTS5 string so user text is never parsed as query syntax. Terms are
+/// OR-ed and results ranked by bm25, so a natural question ("what's my dentist's email")
+/// finds the memory that has only some of its words (SPEC-07.2).
 fn fts_query(text: &str) -> Option<String> {
-    let terms: Vec<String> = text
-        .split_whitespace()
+    let terms: Vec<String> = terms(text)
+        .into_iter()
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
     if terms.is_empty() {
         None
     } else {
-        Some(terms.join(" "))
+        Some(terms.join(" OR "))
     }
 }
 
@@ -953,9 +985,22 @@ mod tests {
         assert_eq!(fts_query("  "), None);
         assert_eq!(
             fts_query("tea OR NEAR(x)"),
-            Some("\"tea\" \"OR\" \"NEAR(x)\"".into())
+            Some("\"tea\" OR \"near\"".into()),
+            "no query syntax survives"
         );
-        assert_eq!(fts_query("a\"b"), Some("\"a\"\"b\"".into()));
+        assert_eq!(
+            fts_query("what's my dentist's email?"),
+            Some("\"dentist\" OR \"email\"".into())
+        );
+        assert_eq!(
+            fts_query("¿Cuál es el email de mi dentista?"),
+            Some("\"email\" OR \"dentista\"".into())
+        );
+        assert_eq!(
+            fts_query("my"),
+            Some("\"my\"".into()),
+            "only short words: kept"
+        );
     }
 
     #[test]

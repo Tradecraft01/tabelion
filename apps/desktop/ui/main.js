@@ -89,10 +89,19 @@ async function requests() {
       ? h("div", { class: "card list" }, pending.map((r) =>
           h("div", { class: "item spread" },
             h("div", {},
-              h("div", {}, h("b", {}, r.agent), ` · ${opsText(r.ops)} · ${span(r.ttl_secs)}`),
+              h("div", {}, h("b", {}, r.agent), ` · ${opsText(r.ops)} · asked for ${span(r.ttl_secs)}`),
               h("div", {}, chips(r.labels)),
               r.reason ? h("div", { class: "muted small" }, `“${r.reason}”`) : null),
-            h("button", { class: "primary", onclick: () => invoke("show_requests") }, "Answer…"))))
+            h("div", { class: "row" },
+              twoTap(h("button", {}), "Deny", "Deny now", async () => {
+                try { await invoke("decide", { requestId: r.request_id, decision: "deny" }); toast("Denied."); await draw(); }
+                catch (e) { toast(String(e)); }
+              }),
+              twoTap(h("button", { class: "primary" }), `Allow ${shortSpan(Math.min(600, r.ttl_secs))}`, "Allow now", async () => {
+                try { await invoke("decide", { requestId: r.request_id, decision: { allow: { ttl_secs: Math.min(600, r.ttl_secs) } } }); toast("Allowed."); await draw(); }
+                catch (e) { toast(String(e)); }
+              }),
+              h("button", { onclick: () => invoke("show_requests") }, "Open prompt…")))))
       : h("p", { class: "muted" }, "Nothing is waiting."),
     h("h2", {}, "Recent decisions"),
     decided.length
@@ -345,6 +354,12 @@ async function agents() {
 
 // ---- Settings ----
 
+function shownBox(label, on) {
+  const b = h("input", { type: "checkbox", "data-shown": label });
+  b.checked = on;
+  return b;
+}
+
 async function settings() {
   const s = await invoke("settings");
   const cfg = s.settings;
@@ -371,10 +386,17 @@ async function settings() {
     h("div", { class: "card" }, check("launch_at_login", "Open Tabelion at login")),
     h("h2", {}, "Redaction"),
     h("div", { class: "card" },
-      h("p", { class: "muted small" }, "These strings are replaced in everything served to agents, as emails, phone numbers and IBANs already are, unless a grant includes the pii label."),
+      s.shown_in ? [
+        h("p", { class: "muted small" }, "Show emails and phone numbers to agents in memories labelled:"),
+        h("div", { class: "row wrap" }, s.shown_in.choices.map((l) => h("label", { class: "row" },
+          shownBox(l, s.shown_in.shown.includes(l)), l))),
+        h("p", { class: "muted small", style: "margin:6px 0 10px" }, "Protected labels (health, mental, legal, finance, family, minor, pii, credentials) always hide them unless a grant includes pii. IBANs are always hidden."),
+      ] : null,
+      h("p", { class: "muted small" }, "These strings are replaced in everything served to agents, as IBANs are, unless a grant includes the pii label."),
       redaction,
       h("div", { class: "row", style: "margin-top:8px" }, h("button", { onclick: async () => {
-        try { await invoke("set_redaction", { flagged: redaction.value.split("\n") }); toast("Redaction saved."); }
+        const shown = s.shown_in ? [...document.querySelectorAll("input[data-shown]")].filter((b) => b.checked).map((b) => b.dataset.shown) : null;
+        try { await invoke("set_redaction", { flagged: redaction.value.split("\n"), shownIn: shown }); toast("Redaction saved."); }
         catch (e) { toast(String(e)); }
       } }, "Save"))),
     h("h2", {}, "Your data"),

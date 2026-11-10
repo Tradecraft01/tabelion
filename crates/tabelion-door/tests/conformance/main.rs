@@ -57,7 +57,11 @@ async fn c1_c2_initialize_and_tools_list() {
     assert!(info
         .instructions
         .as_deref()
-        .is_some_and(|i| i.contains("default-deny")));
+        .is_some_and(|i| i.contains("default-deny")
+            // SPEC-07.2 §5: the first thing a client reads.
+            && i.starts_with("Tabelion holds the owner's own facts. For any question about the owner")
+            && i.contains("call search_context before any other tool or your own memory")
+            && i.contains("A past refusal is not current")));
 
     let listed = c.list_all_tools().await.expect("tools/list");
     let contract: Value = serde_json::from_str(tabelion_door::schema::TOOLS_V1_JSON).expect("json");
@@ -161,5 +165,43 @@ async fn c7_c8_c9_invalid_calls_and_ledger() {
     let after = chain(&f).await;
     assert_eq!(after.len(), before + 5, "one entry per call");
     assert!(tabelion_ledger::verify(after.entries(), &[f.door.ledger().public_key()]).ok);
+    c.cancel().await.expect("close");
+}
+
+/// C10 (ADR-0019): labels outside the canonical vocabulary are refused with `unknown_label`
+/// and the vocabulary (never the owner's labels) as hint; the tool descriptions list it.
+#[tokio::test]
+async fn c10_label_vocabulary() {
+    let f = fixture().await;
+    let c = connect(&f, f.bob.clone()).await;
+    let r = tool(
+        &c,
+        "request_grant",
+        json!({"labels": ["contacts", "family", "health"], "ops": {"read": true}, "ttl": 600}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    let s = structured(&r);
+    assert_eq!(
+        (s["error"].as_str(), s["reason"].as_str()),
+        (Some("access_denied"), Some("unknown_label"))
+    );
+    let hint = s["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains(&tabelion_core::vocabulary::CANONICAL.join(", ")),
+        "{hint}"
+    );
+    assert!(hint.contains("contacts → contact"), "{hint}");
+    let tools = c.list_tools(None).await.expect("tools");
+    for name in ["search_context", "request_grant"] {
+        let t = tools.tools.iter().find(|t| t.name == name).expect("tool");
+        assert!(
+            t.description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("work, projects, preferences, food, travel, contact"),
+            "{name} lists the vocabulary"
+        );
+    }
     c.cancel().await.expect("close");
 }

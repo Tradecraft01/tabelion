@@ -15,9 +15,14 @@ use crate::config::Identity;
 use crate::door::{Door, ToolResponse};
 use crate::schema::NAMESPACE;
 
-const INSTRUCTIONS: &str = "Tabelion is the door to the user's context and the record of what \
-agents do with it. Everything is default-deny: call request_grant to ask for access to labels, \
-directly when a call is refused (the owner decides on their device). Every call, including refused ones, is written to the user's signed ledger.";
+const INSTRUCTIONS: &str = "Tabelion holds the owner's own facts. For any question about the \
+owner (family, contacts, work, preferences, health, history) call search_context before any \
+other tool or your own memory. A past refusal is not current; the owner decides each time. \
+Without a grant, search_context and get_context_pack ask the owner on their device and wait for \
+the answer (up to about a minute); you don't need to ask the user first. Labels come from this \
+vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, \
+family, minor, pii, credentials; ask only for what the task needs. Everything is default-deny, \
+and every call, including refused ones, is written to the owner's signed ledger.";
 
 /// MCP server for one client.
 pub struct DoorServer<S: Store + KeyStore> {

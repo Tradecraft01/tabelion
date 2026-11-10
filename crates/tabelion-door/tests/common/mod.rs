@@ -103,6 +103,14 @@ pub async fn fixture() -> Fixture {
 }
 
 pub async fn fixture_with(approver: Arc<dyn Approver>) -> Fixture {
+    fixture_waiting(approver, None).await
+}
+
+/// [`fixture_with`], with blocking approval (ADR-0019) waiting up to `wait`.
+pub async fn fixture_waiting(
+    approver: Arc<dyn Approver>,
+    wait: Option<std::time::Duration>,
+) -> Fixture {
     let dir = tempfile::tempdir().expect("tmp");
     let setup = Setup::with_master_key(master()).expect("setup");
     let mut v = Vault::init(file_store(dir.path()), &setup)
@@ -132,6 +140,7 @@ pub async fn fixture_with(approver: Arc<dyn Approver>) -> Fixture {
         DoorOptions {
             clock: Arc::new(clock.clone()),
             approver,
+            approval_wait: wait,
             ..DoorOptions::default()
         },
     )

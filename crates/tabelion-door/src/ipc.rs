@@ -247,6 +247,10 @@ pub enum OpCall {
     SetRedaction {
         /// Strings replaced in every served memory unless a grant carries `pii`.
         flagged: Vec<String>,
+        /// Labels whose emails and phone numbers are shown (ADR-0020; additive). Absent:
+        /// unchanged. Protected labels are refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown_in: Option<Vec<Label>>,
     },
     /// Lock: every door call is refused with `locked` until `unlock` (ADR-0014).
     Lock,
@@ -318,6 +322,10 @@ pub struct RequestMsg {
     pub reason: Option<String>,
     /// Unix ms.
     pub at: i64,
+    /// Emails and phone numbers in what this grant would show are hidden (ADR-0020); the
+    /// prompt says so. Additive.
+    #[serde(default)]
+    pub contacts_hidden: bool,
 }
 
 impl From<&GrantRequest> for RequestMsg {
@@ -331,6 +339,7 @@ impl From<&GrantRequest> for RequestMsg {
             limits: r.limits,
             reason: r.reason.clone(),
             at: r.at,
+            contacts_hidden: false,
         }
     }
 }
@@ -485,6 +494,7 @@ mod tests {
                 limits: Limits::default(),
                 reason: None,
                 at: 0,
+                contacts_hidden: true,
             },
         })
         .expect("event");

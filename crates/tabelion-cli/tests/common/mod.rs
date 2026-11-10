@@ -51,6 +51,8 @@ impl Env {
             .env("TABELION_NO_KEYCHAIN", "1")
             .env("TABELION_NO_AUTO_LOCK", "1")
             .env("TABELION_IDLE_TIMEOUT", "3")
+            // Don't wait for an owner who isn't there (ADR-0019); tests that do set it.
+            .env("TABELION_APPROVAL_WAIT", "0")
             // No real /Applications/Tabelion.app may change what `--install` writes.
             .env("TABELION_APPS_DIR", self.tmp.path().join("Applications"))
             .env("PATH", path)

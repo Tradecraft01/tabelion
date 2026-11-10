@@ -212,16 +212,30 @@ async fn unidentified_requests_are_not_stored_and_apps_hear_of_the_rest() {
 
 #[tokio::test]
 async fn pending_requests_per_agent_are_capped() {
+    // SPEC-07.2 §4: the same request again is the same request; a different one supersedes
+    // it. An agent has at most one waiting (the KeyStore cap stays as a backstop).
     let f = fixture().await;
     let req = json!({"labels": ["health"], "ops": {"read": true}, "ttl": 600});
-    for _ in 0..MAX_PENDING_PER_AGENT {
+    let first = call(&f, &f.bob, "request_grant", req.clone()).await;
+    for _ in 0..MAX_PENDING_PER_AGENT + 1 {
         let r = call(&f, &f.bob, "request_grant", req.clone()).await;
         assert_eq!(r.body["status"], "pending");
+        assert_eq!(r.body["request_id"], first.body["request_id"], "reused");
     }
-    denied(
-        &call(&f, &f.bob, "request_grant", req.clone()).await,
-        "rate_limited",
-    );
+    let other = call(
+        &f,
+        &f.bob,
+        "request_grant",
+        json!({"labels": ["food"], "ops": {"read": true}, "ttl": 600}),
+    )
+    .await;
+    assert_ne!(other.body["request_id"], first.body["request_id"]);
+    {
+        let v = f.door.vault().read().await;
+        let p = pending(&v, &f.door.space()).await.expect("pending");
+        assert_eq!(p.len(), 1, "superseded");
+        assert_eq!(p[0].labels, vec![l("food")]);
+    }
     let r = call(&f, &f.alice, "request_grant", req).await;
     assert_eq!(r.body["status"], "pending");
 }

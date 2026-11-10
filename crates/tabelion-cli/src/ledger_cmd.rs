@@ -145,9 +145,33 @@ fn actor(cfg: &DoorConfig, e: &LedgerEntry) -> String {
     }
 }
 
-/// Labels involved in an entry: distinct labels of the memories and grants it names, as
-/// currently known (forgotten memories have none). Counted, never shown.
-fn label_count(v: &Vault<SqliteStore>, sp: &tabelion_core::SpaceId, e: &LedgerEntry) -> usize {
+/// Labels of every grant request on record (pending and decided), by request id, so entries
+/// that name a request (`grant_requested`, a refusal that asked the owner) count its labels.
+async fn request_labels(
+    v: &Vault<SqliteStore>,
+    sp: &tabelion_core::SpaceId,
+) -> std::collections::HashMap<uuid::Uuid, Vec<Label>> {
+    let mut m = std::collections::HashMap::new();
+    if let Ok(p) = tabelion_door::requests::pending(v, sp).await {
+        m.extend(p.into_iter().map(|r| (r.request_id, r.labels)));
+    }
+    if let Ok(d) = tabelion_door::requests::decided(v, sp).await {
+        m.extend(
+            d.into_iter()
+                .map(|d| (d.request.request_id, d.request.labels)),
+        );
+    }
+    m
+}
+
+/// Labels involved in an entry: distinct labels of the memories, grants and grant requests it
+/// names, as currently known (forgotten memories have none). Counted, never shown.
+fn label_count(
+    v: &Vault<SqliteStore>,
+    sp: &tabelion_core::SpaceId,
+    requests: &std::collections::HashMap<uuid::Uuid, Vec<Label>>,
+    e: &LedgerEntry,
+) -> usize {
     let Some(st) = v.state(sp) else { return 0 };
     let mut labels: BTreeSet<&Label> = BTreeSet::new();
     for id in e.objects() {
@@ -157,6 +181,9 @@ fn label_count(v: &Vault<SqliteStore>, sp: &tabelion_core::SpaceId, e: &LedgerEn
         }
         if let Some(g) = st.grants.get(&GrantId::from_uuid(u)) {
             labels.extend(g.labels.iter());
+        }
+        if let Some(r) = requests.get(&u) {
+            labels.extend(r.iter());
         }
     }
     labels.len()
@@ -171,6 +198,7 @@ pub async fn tail(dir: &Path, a: &Args) -> Result<()> {
     }
     let (cfg, v, chain, _) = stored_chain(dir).await?;
     let sp = space(&cfg, &v);
+    let requests = request_labels(&v, &sp).await;
     let entries = chain.entries();
     let rows: Vec<Vec<String>> = entries[entries.len().saturating_sub(n)..]
         .iter()
@@ -181,7 +209,7 @@ pub async fn tail(dir: &Path, a: &Args) -> Result<()> {
                 actor(&cfg, e),
                 e.op.name(),
                 e.objects().len().to_string(),
-                label_count(&v, &sp, e).to_string(),
+                label_count(&v, &sp, &requests, e).to_string(),
             ]
         })
         .collect();

@@ -174,6 +174,42 @@ pub async fn pending<S: Store + KeyStore>(
     Ok(v)
 }
 
+/// Has `r` run past its own TTL at `now` (SPEC-07.2 §4)?
+pub fn expired(r: &GrantRequest, now: i64) -> bool {
+    r.at.saturating_add((r.ttl_secs as i64).saturating_mul(1000)) <= now
+}
+
+/// Requests still waiting at `now` (expired ones are left out), oldest first.
+pub async fn pending_live<S: Store + KeyStore>(
+    vault: &Vault<S>,
+    space: &SpaceId,
+    now: i64,
+) -> Result<Vec<GrantRequest>, DoorError> {
+    let mut v = pending(vault, space).await?;
+    v.retain(|r| !expired(r, now));
+    Ok(v)
+}
+
+/// Remove pending requests (superseded or expired) in one KeyStore batch.
+pub async fn withdraw<S>(vault: &Vault<S>, ids: &[uuid::Uuid]) -> Result<(), DoorError>
+where
+    S: Store + KeyStore + Clone,
+{
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let ops = ids
+        .iter()
+        .map(|id| KvOp::Delete {
+            ns: NS_REQUESTS.into(),
+            key: pending_key(id),
+        })
+        .collect();
+    let mut store = vault.store().clone();
+    store.kv_batch(ops).await?;
+    Ok(())
+}
+
 /// Decided requests, most recent first.
 pub async fn decided<S: Store + KeyStore>(
     vault: &Vault<S>,
@@ -206,6 +242,11 @@ where
         .await?
         .ok_or_else(|| DoorError::Config(format!("no pending request {request_id}")))?;
     let request: GrantRequest = open(vault, space, &pkey, &raw)?;
+    if expired(&request, now) {
+        return Err(DoorError::Config(format!(
+            "request {request_id} has expired (it lasted its own TTL); the agent can ask again"
+        )));
+    }
     let agent_id = request
         .agent_id
         .ok_or_else(|| DoorError::Config("request has no agent".into()))?;

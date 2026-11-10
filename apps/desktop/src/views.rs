@@ -694,6 +694,54 @@ pub fn redaction(v: &Vault<SqliteStore>, cfg: &DoorConfig) -> Result<Vec<String>
         .unwrap_or_default())
 }
 
+/// Contact details per label (ADR-0020): the labels whose emails and phone numbers agents see,
+/// and the labels that can be chosen (canonical non-protected ones and those in use).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ShownIn {
+    /// Chosen (default `contact`).
+    pub shown: Vec<String>,
+    /// Can be chosen (protected labels never).
+    pub choices: Vec<String>,
+}
+
+/// The Settings view of [`ShownIn`].
+pub fn shown_in(v: &Vault<SqliteStore>, cfg: &DoorConfig) -> Result<ShownIn, Error> {
+    use tabelion_core::vocabulary::{is_protected, CANONICAL};
+    let st = state(v, &space(cfg, v))?;
+    let shown: Vec<String> = st
+        .space
+        .as_ref()
+        .and_then(|s| s.policies.get("redaction"))
+        .and_then(|p| p.get("shown_in"))
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            tabelion_door::redact::DEFAULT_SHOWN_IN
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        });
+    let mut choices: BTreeSet<String> = CANONICAL
+        .iter()
+        .filter(|l| !is_protected(l))
+        .map(|l| (*l).to_owned())
+        .collect();
+    choices.extend(
+        st.accepted_memories()
+            .flat_map(|m| m.labels.iter())
+            .filter(|l| !is_protected(l.as_str()))
+            .map(|l| l.as_str().to_owned()),
+    );
+    Ok(ShownIn {
+        shown: shown.into_iter().filter(|l| !is_protected(l)).collect(),
+        choices: choices.into_iter().collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

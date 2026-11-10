@@ -88,7 +88,7 @@ Reopen Claude Desktop. The `tabelion` tools appear in its tools menu.
 
 You will meet two separate questions, on purpose:
 
-1. **Claude Desktop asks** "Allow Claude to use `search_context` from tabelion?" That is the app's own safety check: may it *call* the tool at all? Answering yes does not show it anything.
+1. **Claude Desktop asks** "Allow Claude to use `search_context` from tabelion?" That is the app's own safety check: may it *call* the tool at all? Answering yes does not show it anything. It asks once per tool: choose **Always allow** for each Tabelion tool the first time. Tabelion is the gate; Claude Desktop's question about the handle only adds clicks.
 2. **Tabelion decides** what the call may *see*. By default the answer is nothing. You give access with a **grant**: which labels, which operations (read / write / act) and for how long. Every decision, yes or no, is recorded.
 
 So "Allow" in Claude Desktop opens the door's handle; your grants decide which rooms are behind it.
@@ -105,7 +105,7 @@ tabelion agents
 In Claude Desktop:
 
 - "Search my Tabelion context for tea." Expect the green-tea memory.
-- "What's my dentist's email?" Expect a refusal: `contact` is not granted. Claude may then *ask* for access: a grant request.
+- "What's my dentist's email?" `contact` is not granted, so Tabelion asks you (one prompt, from the app or `tabelion requests`) and Claude's call waits for your answer, up to 50 seconds. Allow it and Claude answers with the email in the same turn, no follow-up needed. If you don't answer in time, Claude is told you haven't decided yet; ask again later.
 
 **With the Tabelion app** (menu bar, the door icon): the approval prompt opens by itself. It shows who asks, why (in the agent's words), what it could do, the labels and for how long. Tap a label to leave it out, then **Allow for 10 min**, **Allow once** (until Claude disconnects, at most an hour; also with labels left out) or **Deny**. Closing the prompt leaves the request waiting; the menu-bar badge counts what's waiting.
 
@@ -138,7 +138,9 @@ It lists each request with its id, the labels and time asked for, and the reason
 tabelion approve 7c1e --ttl 600
 ```
 
-narrow it to some of the labels asked for with `--labels contact`, allow it only until Claude disconnects (at most an hour) with `--once`, or refuse it with `tabelion deny 7c1e`. Ask Claude again: no restart needed. The email comes back as `[email]`: personal details are masked unless a grant includes the label `pii`.
+narrow it to some of the labels asked for with `--labels contact`, allow it only until Claude disconnects (at most an hour) with `--once`, or refuse it with `tabelion deny 7c1e`. If Claude was waiting, it continues by itself. Emails and phone numbers in `contact` memories are shown; in protected labels (health, mental, legal, finance, family, minor, pii, credentials) they are masked unless a grant includes `pii`, and the prompt says "Emails and phone numbers will be hidden" when that applies. Settings → Redaction chooses which labels show them.
+
+The wait is `approval_wait_secs` in `~/.tabelion/door.json` (default 50, under Claude Desktop's one-minute limit for a tool call; 0 turns waiting off). A new request from the same agent replaces its earlier one, and a request lapses after the time it asked for.
 
 **Lock.** The app's menu has *Lock* (and it locks itself after an hour away, when the Mac sleeps and when the screen locks; Settings). While locked, every agent call is refused and recorded; nothing is served. From Terminal: `tabelion lock`, `tabelion unlock`.
 
