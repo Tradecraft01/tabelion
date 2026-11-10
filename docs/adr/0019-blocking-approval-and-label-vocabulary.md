@@ -18,7 +18,7 @@ First real end-to-end test (Claude Desktop, ledger rows 205–212): for "find my
 
 ## Consequences
 - A refusal for lack of access now takes up to the wait before it returns; the owner sees one prompt per question and the agent continues without being re-prompted.
-- **Existence signal:** for a registered agent with no grant, a label-less search that matches nothing returns at once, while one that matches waits for the owner. Only identified agents (whose key the owner installed) can observe it; unidentified callers never reach the search. Recorded in SECURITY.md.
+- **Existence signal:** for a registered agent with no grant, a label-less search that matches nothing returns at once, while one that matches waits for the owner. Only identified agents (whose key the owner installed) can observe it; unidentified callers never reach the search. Accepted for v0.1, revisit before Teams (SECURITY.md); ADR-0021 extends it to agents with a partial grant.
 - Agents that compared refusal bodies exactly see new reasons; agents that read `reason` keep working.
 
 ## Migration path

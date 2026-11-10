@@ -734,6 +734,19 @@ where
             }
             window *= 8;
         };
+        // ADR-0021: nothing in scope, but memories outside the agent's grants match its words.
+        // With blocking approval, ask the owner (as a refusal would) instead of answering an
+        // empty list; without anything outside, the empty answer stands.
+        if hits.is_empty()
+            && a.labels.is_empty()
+            && self.approval_wait.is_some()
+            && !v
+                .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
+                .await?
+                .is_empty()
+        {
+            return Err(DenyReason::LabelNotGranted.into());
+        }
         self.limiter.try_charge(&grants, now)?;
         let redactor = self.redactor(state);
         let results: Vec<Value> = hits

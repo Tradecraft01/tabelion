@@ -1213,3 +1213,71 @@ async fn unknown_labels_are_refused_with_the_vocabulary() {
         );
     }
 }
+
+/// ADR-0021: an agent holding `contact` searches "penicillin" without labels. Nothing in its
+/// scope matches, but a `health` memory does: the owner is asked instead of an empty answer.
+/// A search that matches nothing anywhere is still answered empty, at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_scoped_search_with_matches_outside_asks_the_owner() {
+    let (f, home, _task, key) =
+        start_waiting(Duration::from_secs(60), Some(Duration::from_secs(10))).await;
+    let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
+    let bob = f.bob.agent_id().expect("bob");
+    owner
+        .call(
+            1,
+            json!({"op": "grant", "agent_id": bob, "labels": ["contact"],
+                   "ops": {"read": true, "write": false, "act": false}, "ttl_secs": 600}),
+        )
+        .await;
+    let (mut app, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "app"}})).await;
+    let mut door = mcp(&home, &key, json!([])).await;
+    let r = tool(&mut door, 1, "search_context", json!({"query": "xyzzy"})).await;
+    assert_eq!(
+        r["count"], 0,
+        "nothing matches anywhere: empty, no prompt: {r}"
+    );
+    let call = tokio::spawn(async move {
+        let r = tool(
+            &mut door,
+            2,
+            "search_context",
+            json!({"query": "penicillin"}),
+        )
+        .await;
+        (r, door)
+    });
+    let ev = loop {
+        let ev = app.recv().await.expect("prompt");
+        if ev["event"] == "request" {
+            break ev;
+        }
+    };
+    assert_eq!(ev["request"]["labels"], json!(["health"]), "{ev}");
+    app.call(
+        2,
+        json!({"op": "decide", "request_id": ev["request"]["request_id"], "decision": {"allow": {"ttl_secs": 600}}}),
+    )
+    .await;
+    let (r, mut door) = call.await.expect("call");
+    assert_eq!(r["results"][0]["content"], "Allergic to penicillin", "{r}");
+    // Denied the next time: owner_denied, as for any refusal.
+    let call = tokio::spawn(async move {
+        tool(&mut door, 3, "search_context", json!({"query": "surgery"})).await
+    });
+    let ev = loop {
+        let ev = app.recv().await.expect("prompt");
+        if ev["event"] == "request" {
+            break ev;
+        }
+    };
+    app.call(
+        3,
+        json!({"op": "decide", "request_id": ev["request"]["request_id"], "decision": "deny"}),
+    )
+    .await;
+    assert_eq!(
+        call.await.expect("call"),
+        json!({"error": "access_denied", "reason": "owner_denied"})
+    );
+}
