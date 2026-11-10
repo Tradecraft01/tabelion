@@ -35,6 +35,46 @@ pub type PublicKey = [u8; 32];
 /// Not an RFC 9562 UUID (byte 8 lacks the variant bits), so no real id collides with it.
 pub const CLOCK_ADJUSTED_ID: Id = *b"tabelion:clk-adj";
 
+/// Reserved object id: the owner's entry was made through the desktop app (ADR-0018). Placed
+/// after the entry's real ids and before [`CLOCK_ADJUSTED_ID`]. Frozen; same non-UUID form.
+pub const VIA_APP_ID: Id = *b"tabelion:via-app";
+/// Reserved object id: the owner's entry was made through the CLI (ADR-0018). Frozen.
+pub const VIA_CLI_ID: Id = *b"tabelion:via-cli";
+
+/// Reserved object ids carrying an `AttributionSet` tag (ADR-0018). Frozen.
+pub const ATTRIBUTION_ME_ID: Id = *b"tabelion:attr-me";
+/// Another person's (the name is never recorded).
+pub const ATTRIBUTION_OTHER_ID: Id = *b"tabelion:attr-ot";
+/// Role-play.
+pub const ATTRIBUTION_ROLEPLAY_ID: Id = *b"tabelion:attr-rp";
+
+/// Where an owner's entry was made (from its channel marker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Via {
+    /// The desktop app.
+    App,
+    /// The CLI.
+    Cli,
+}
+
+impl Via {
+    /// The reserved id that marks it.
+    pub fn marker(self) -> Id {
+        match self {
+            Via::App => VIA_APP_ID,
+            Via::Cli => VIA_CLI_ID,
+        }
+    }
+
+    /// Display name (`app`, `cli`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Via::App => "app",
+            Via::Cli => "cli",
+        }
+    }
+}
+
 /// Kind of actor. Unknown codes are preserved (`Other`) so old verifiers accept new chains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ActorKind {
@@ -169,6 +209,11 @@ ops! {
     Locked = 20, "locked";
     /// The owner unlocked Tabelion (ADR-0014).
     Unlocked = 21, "unlocked";
+    /// The owner decided whose an import origin is (ADR-0018): `content_hash` = the origin
+    /// hash, `object_ids = [ATTRIBUTION_*_ID]` (the tag). Never a name.
+    AttributionSet = 22, "attribution_set";
+    /// The owner cleared every attribution decision (ADR-0018).
+    AttributionCleared = 23, "attribution_cleared";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.
@@ -207,12 +252,32 @@ impl LedgerEntry {
         self.object_ids.last() == Some(&CLOCK_ADJUSTED_ID)
     }
 
-    /// Object ids without the clock-adjusted marker.
-    pub fn objects(&self) -> &[Id] {
+    /// The ids before the clock-adjusted marker.
+    fn before_clock(&self) -> &[Id] {
         if self.clock_adjusted() {
             &self.object_ids[..self.object_ids.len() - 1]
         } else {
             &self.object_ids
+        }
+    }
+
+    /// Where the owner made this entry: its channel marker, the last id before the
+    /// clock-adjusted marker (ADR-0018). `None` for entries without one.
+    pub fn via(&self) -> Option<Via> {
+        match self.before_clock().last() {
+            Some(id) if *id == VIA_APP_ID => Some(Via::App),
+            Some(id) if *id == VIA_CLI_ID => Some(Via::Cli),
+            _ => None,
+        }
+    }
+
+    /// Object ids without the channel and clock-adjusted markers.
+    pub fn objects(&self) -> &[Id] {
+        let ids = self.before_clock();
+        if self.via().is_some() {
+            &ids[..ids.len() - 1]
+        } else {
+            ids
         }
     }
 
@@ -493,6 +558,31 @@ mod tests {
         );
         e.object_ids = vec![CLOCK_ADJUSTED_ID, [3; 16]];
         assert!(!e.clock_adjusted(), "only as the last element");
+    }
+
+    #[test]
+    fn channel_marker() {
+        let mut e = sample();
+        assert_eq!(e.via(), None);
+        e.object_ids = vec![[1; 16], VIA_APP_ID];
+        assert_eq!((e.via(), e.objects()), (Some(Via::App), &[[1; 16]][..]));
+        e.object_ids.push(CLOCK_ADJUSTED_ID);
+        assert_eq!(e.via(), Some(Via::App));
+        assert!(e.clock_adjusted());
+        assert_eq!(e.objects(), &[[1; 16]]);
+        e.object_ids = vec![VIA_CLI_ID];
+        assert_eq!((e.via(), e.objects()), (Some(Via::Cli), &[][..]));
+        e.object_ids = vec![VIA_CLI_ID, [2; 16]];
+        assert_eq!(e.via(), None, "only as the last id before the clock marker");
+        for m in [
+            VIA_APP_ID,
+            VIA_CLI_ID,
+            ATTRIBUTION_ME_ID,
+            ATTRIBUTION_OTHER_ID,
+            ATTRIBUTION_ROLEPLAY_ID,
+        ] {
+            assert_eq!(m[8] & 0xc0, 0x00, "not the RFC 9562 variant");
+        }
     }
 
     #[test]

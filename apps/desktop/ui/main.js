@@ -110,6 +110,9 @@ async function requests() {
 function decisionText(d) {
   if (d.kind === "session_ended") return "“Allow once” ended (client disconnected or hour up)";
   if (d.kind === "auto_lock") return "Locked automatically";
+  if (d.kind === "lock") return "Locked";
+  if (d.kind === "unlock") return "Unlocked";
+  if (d.kind === "revoke") return "Grant revoked";
   if (!d.approved) return "Denied";
   return d.once ? "Allowed once" : `Allowed for ${shortSpan(d.granted_ttl_secs || d.ttl_secs)}`;
 }

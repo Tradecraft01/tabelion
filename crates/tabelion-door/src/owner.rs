@@ -9,12 +9,15 @@ use tabelion_core::{
     AgentId, AtomicStore, GrantId, GrantScope, Label, Limits, MemoryId, MemoryStatus, MemoryType,
     NewGrant, NewMemory, Ops, Provenance,
 };
-use tabelion_ledger::{ActorId, ActorKind, Hash, Id, Op};
+use tabelion_ledger::{
+    ActorId, ActorKind, Hash, Id, Op, Via, ATTRIBUTION_ME_ID, ATTRIBUTION_OTHER_ID,
+    ATTRIBUTION_ROLEPLAY_ID,
+};
 
 use crate::attribution;
 use crate::door::Door;
 use crate::ledger::Record;
-use crate::requests::{self, DecidedRequest, OwnerDecision};
+use crate::requests::{self, Channel, DecidedRequest, OwnerDecision};
 use crate::DoorError;
 
 fn hash(b: &[u8]) -> Hash {
@@ -42,6 +45,17 @@ pub struct OwnerGrant {
     pub ttl_secs: u64,
     /// Limits.
     pub limits: Limits,
+}
+
+/// `ids` with the channel marker of an owner entry appended (ADR-0018). Tabelion's own
+/// (`System`) entries carry none.
+fn via(mut ids: Vec<Id>, channel: Channel) -> Vec<Id> {
+    match channel {
+        Channel::App => ids.push(Via::App.marker()),
+        Channel::Cli => ids.push(Via::Cli.marker()),
+        Channel::System => {}
+    }
+    ids
 }
 
 impl<S> Door<S>
@@ -160,7 +174,12 @@ where
     }
 
     /// Revoke a grant; it stops working on the agent's next call.
-    pub async fn owner_revoke(self: &Arc<Self>, id: GrantId) -> Result<(), DoorError> {
+    /// `channel` (app or CLI) is marked on the ledger entry (ADR-0018).
+    pub async fn owner_revoke(
+        self: &Arc<Self>,
+        id: GrantId,
+        channel: Channel,
+    ) -> Result<(), DoorError> {
         let space = self.space();
         let mut v = self.vault().write().await;
         let owner = v.owner();
@@ -169,7 +188,7 @@ where
         self.owner_record(
             owner,
             Op::GrantRevoked,
-            vec![*id.as_bytes()],
+            via(vec![*id.as_bytes()], channel),
             hash(id.to_string().as_bytes()),
         )?;
         self.refresh_packs_in_background();
@@ -459,13 +478,13 @@ where
         Ok(new)
     }
 
-    /// Record a lock or unlock (ADR-0014; ledger ops 20/21): by the owner, or by the system
-    /// when the daemon auto-locked with no app connected. The lock itself is runtime state, not
-    /// an event.
+    /// Record a lock or unlock (ADR-0014; ledger ops 20/21): by the owner through the app or
+    /// the CLI (marked, ADR-0018), or by the system (`Channel::System`) when the daemon
+    /// auto-locked with no app connected. The lock itself is runtime state, not an event.
     pub async fn record_lock(
         self: &Arc<Self>,
         locked: bool,
-        by_system: bool,
+        channel: Channel,
     ) -> Result<(), DoorError> {
         let (op, what) = if locked {
             (Op::Locked, "locked")
@@ -473,7 +492,7 @@ where
             (Op::Unlocked, "unlocked")
         };
         let content_hash = hash(format!("tabelion.v1/{what}").as_bytes());
-        if by_system {
+        if channel == Channel::System {
             self.record_raw(Record {
                 ts: self.clock.now_millis(),
                 actor: ActorId {
@@ -488,7 +507,7 @@ where
             return Ok(());
         }
         let owner = self.vault().read().await.owner();
-        self.owner_record(owner, op, Vec::new(), content_hash)
+        self.owner_record(owner, op, via(Vec::new(), channel), content_hash)
     }
 
     /// Replace the redaction policy's flagged strings (`PolicySet "redaction"`; ledger
@@ -581,13 +600,39 @@ where
             ));
         }
         let v = self.vault().write().await;
-        attribution::save(&v, &self.space(), &decisions, self.clock.now_millis()).await
+        let owner = v.owner();
+        let n = attribution::save(&v, &self.space(), &decisions, self.clock.now_millis()).await?;
+        drop(v);
+        // One owner entry per decision: the origin hash and the tag, never a name (ADR-0018).
+        for (origin, d) in &decisions {
+            let tag = match d.tag {
+                attribution::AttributionTag::Me => ATTRIBUTION_ME_ID,
+                attribution::AttributionTag::Other => ATTRIBUTION_OTHER_ID,
+                attribution::AttributionTag::Roleplay => ATTRIBUTION_ROLEPLAY_ID,
+            };
+            self.owner_record(
+                owner,
+                Op::AttributionSet,
+                vec![tag],
+                attribution::origin_digest(origin),
+            )?;
+        }
+        Ok(n)
     }
 
     /// Forget every attribution decision (`tabelion review clear-attribution`). Returns how many.
     pub async fn owner_clear_attribution(self: &Arc<Self>) -> Result<usize, DoorError> {
         let v = self.vault().write().await;
-        attribution::clear(&v, &self.space()).await
+        let owner = v.owner();
+        let n = attribution::clear(&v, &self.space()).await?;
+        drop(v);
+        self.owner_record(
+            owner,
+            Op::AttributionCleared,
+            Vec::new(),
+            hash(format!("tabelion.v1/attribution-cleared/{n}").as_bytes()),
+        )?;
+        Ok(n)
     }
 }
 

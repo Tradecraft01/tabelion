@@ -82,9 +82,24 @@ pub enum Role {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resumed: Vec<String>,
     },
-    /// The owner's CLI: request/response operations.
-    Owner,
+    /// The owner's CLI (or the app's short owner connections): request/response operations.
+    Owner {
+        /// Which client this is, recorded as the channel of the owner's entries (ADR-0018;
+        /// additive, default `cli`). Self-declared: informational, not authentication.
+        #[serde(default)]
+        client: Option<OwnerClient>,
+    },
     /// The desktop app (SPEC-07): `request` events and `decide`.
+    App,
+}
+
+/// The client behind an owner connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerClient {
+    /// `tabelion` (the default).
+    Cli,
+    /// The desktop app.
     App,
 }
 
@@ -392,7 +407,16 @@ mod tests {
         );
         let h: Hello =
             serde_json::from_value(json!({"v": 1, "hello": {"role": "owner"}})).expect("owner");
-        assert_eq!(h.hello, Role::Owner);
+        assert_eq!(h.hello, Role::Owner { client: None });
+        let h: Hello =
+            serde_json::from_value(json!({"v": 1, "hello": {"role": "owner", "client": "app"}}))
+                .expect("owner app");
+        assert_eq!(
+            h.hello,
+            Role::Owner {
+                client: Some(OwnerClient::App)
+            }
+        );
         assert!(
             serde_json::from_value::<Hello>(json!({"v": 1, "hello": {"role": "root"}})).is_err()
         );

@@ -13,8 +13,8 @@ Status: on `main` (owner's request in the SPEC-05b review, 2026-11-10). ADR-0017
 - Friction-log rows marked fixed.
 
 ## Deviations (conservative readings)
-1. The owner's own locks and revocations are not rows in "Recent decisions": the ledger records them as the owner (`Member`) without a channel, and the ledger format is frozen. They stay in the record.
+1. ~~The owner's own locks and revocations are not rows in "Recent decisions"~~ — **decided 2026-11-10** (ADR-0018): owner lock, unlock and revoke entries carry a `via-app`/`via-cli` marker (the app's owner connections say `client: app` in their hello), and "Recent decisions" shows them with that channel; older unmarked entries show "—".
 2. Expired grants are listed for 30 days, then dropped from the Agents screen. They remain in the record.
 
 ## Open questions
-1. Should the app's own lock/unlock record a channel, e.g. in a KeyStore side record, so "Recent decisions" can show those too?
+None.

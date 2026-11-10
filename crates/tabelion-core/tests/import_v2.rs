@@ -201,3 +201,52 @@ fn the_mixed_person_conversation_is_flagged_and_noise_is_excluded() {
         "{flags:?}"
     );
 }
+
+/// SPEC-05b review: a part with an unexpected name is reported and still opened (memories
+/// entries; conversations with the flag); one that isn't a zip is skipped, not fatal.
+#[test]
+fn unexpected_part_names_are_warned_and_opened() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let src = dir().join("export");
+    std::fs::copy(
+        src.join("memories-000.zip"),
+        tmp.path().join("mystery-part.zip"),
+    )
+    .expect("cp");
+    std::fs::copy(
+        src.join("conversations-001.zip"),
+        tmp.path().join("chats_2026.zip"),
+    )
+    .expect("cp");
+    std::fs::write(tmp.path().join("garbage.zip"), b"not a zip").expect("w");
+    let manifest = serde_json::json!({
+        "instructions": "x", "created_at": "2026-11-05T00:00:00Z", "total_files": 3,
+        "data_files": [
+            {"batch_index": 0, "export_url": "https://example.invalid/a", "category": "memories", "part": 0, "filename": "mystery-part.zip"},
+            {"batch_index": 1, "export_url": "https://example.invalid/b", "category": "conversations", "part": 0, "filename": "chats_2026.zip"},
+            {"batch_index": 2, "export_url": "https://example.invalid/c", "category": "other", "part": 0, "filename": "garbage.zip"}
+        ]
+    });
+    let m = tmp.path().join("manifest.json");
+    std::fs::write(&m, manifest.to_string()).expect("w");
+
+    let r = read(m.clone(), false);
+    let Layout::V2(st) = &r.layout else {
+        panic!("not v2")
+    };
+    assert_eq!(r.memories.len(), 1, "memories found in an oddly named part");
+    assert!(
+        r.conversations.is_empty(),
+        "no conversations without the flag"
+    );
+    assert_eq!(st.unexpected.len(), 3, "{st:?}");
+    assert!(st.unexpected.contains(&"mystery-part.zip".to_owned()));
+    assert_eq!(st.unreadable, 1);
+
+    let r = read(m, true);
+    assert_eq!(
+        r.conversations.len(),
+        2,
+        "with the flag, its conversations too"
+    );
+}

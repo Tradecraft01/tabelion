@@ -5,8 +5,10 @@
 //! Kept in the KeyStore namespace [`NS_ATTRIBUTION`] under `<space>/<origin hash>`, where the
 //! origin hash is `hex(SHA-256("tabelion/v1/attribution\0" ‖ origin))`: the origin id itself is
 //! not stored. Values are envelopes sealed with [`Vault::seal_record`], bound to their key (the
-//! name given for "another person" is content). No event type, no ledger op: like rejection
-//! fingerprints, these are the owner's import bookkeeping, not domain state.
+//! name given for "another person" is content). No event type: like rejection fingerprints,
+//! these are the owner's import bookkeeping, not domain state. Each save is an owner ledger
+//! entry `AttributionSet` (origin hash + tag, never the name) and a clear is
+//! `AttributionCleared` (ADR-0018).
 
 use std::collections::BTreeMap;
 
@@ -58,12 +60,18 @@ struct Record {
     decided_at: i64,
 }
 
-/// `hex(SHA-256(domain ‖ origin))`.
-pub fn origin_hash(origin: &str) -> String {
+/// `SHA-256(domain ‖ origin)`: the KeyStore key (hex) and the `AttributionSet` ledger
+/// entry's `content_hash` (ADR-0018).
+pub fn origin_digest(origin: &str) -> [u8; 32] {
     let mut b = Vec::with_capacity(DOMAIN.len() + origin.len());
     b.extend_from_slice(DOMAIN);
     b.extend_from_slice(origin.as_bytes());
     sha256::hash(&b)
+}
+
+/// `hex(SHA-256(domain ‖ origin))`.
+pub fn origin_hash(origin: &str) -> String {
+    origin_digest(origin)
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect()

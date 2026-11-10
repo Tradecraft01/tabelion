@@ -35,7 +35,8 @@ pub enum PartKind {
     ClaudeCodeCloud,
     /// `feedback`
     Feedback,
-    /// Anything else.
+    /// Anything else: an unexpected name. Opened anyway (warned), reading only what a
+    /// memories or conversations part would hold.
     Other,
 }
 
@@ -101,7 +102,14 @@ pub struct PartsRead {
     pub user_messages: usize,
     /// Memories files read.
     pub memory_files: usize,
+    /// Parts with an unexpected name, opened anyway (file names, for a warning).
+    pub unexpected: Vec<String>,
+    /// Of those, the ones that could not be opened as a zip (skipped).
+    pub unreadable: usize,
 }
+
+/// Most unexpected part names kept for the warning.
+const MAX_UNEXPECTED_NAMES: usize = 16;
 
 /// Is this JSON a v2 manifest? Returns the part file names it lists.
 ///
@@ -192,46 +200,72 @@ fn read_part<R: Read + Seek>(
     let mut names: Vec<String> = z.file_names().map(str::to_owned).collect();
     names.sort();
     st.opened += 1;
-    match kind {
-        PartKind::Memories => {
-            for n in names.iter().filter(|n| is_memories_entry(n)) {
+    let memories = matches!(kind, PartKind::Memories | PartKind::Other);
+    let conversations =
+        sink.conversations && matches!(kind, PartKind::Conversations(_) | PartKind::Other);
+    if memories {
+        for n in names.iter().filter(|n| is_memories_entry(n)) {
+            let e = z.by_name(n).map_err(|e| ImportError::Zip(e.to_string()))?;
+            if let Some(m) = memory_file(n, Limited::new(e))? {
+                st.memory_files += 1;
+                (sink.each_memory)(m)?;
+            }
+        }
+    }
+    if conversations {
+        let mut count = |c: Conversation, st: &mut PartsRead| {
+            st.conversations += 1;
+            st.user_messages += c.messages.iter().filter(|m| m.role == Role::User).count();
+            (sink.each_conversation)(c)
+        };
+        for n in &names {
+            let base = n.rsplit('/').next().unwrap_or(n);
+            if base == "conversations.json" {
                 let e = z.by_name(n).map_err(|e| ImportError::Zip(e.to_string()))?;
-                if let Some(m) = memory_file(n, Limited::new(e))? {
-                    st.memory_files += 1;
-                    (sink.each_memory)(m)?;
-                }
+                let r = BufReader::with_capacity(64 << 10, Limited::new(e));
+                claude::parse_each(r, |c| count(c, st))?;
+            } else if n.contains("conversations/") && n.ends_with(".json") {
+                let mut buf = Vec::new();
+                z.by_name(n)
+                    .map_err(|e| ImportError::Zip(e.to_string()))?
+                    .take(super::MAX_EXPORT_BYTES)
+                    .read_to_end(&mut buf)?;
+                count(claude::parse_one(&buf)?, st)?;
             }
         }
-        PartKind::Conversations(_) if sink.conversations => {
-            let mut count = |c: Conversation, st: &mut PartsRead| {
-                st.conversations += 1;
-                st.user_messages += c.messages.iter().filter(|m| m.role == Role::User).count();
-                (sink.each_conversation)(c)
-            };
-            for n in &names {
-                let base = n.rsplit('/').next().unwrap_or(n);
-                if base == "conversations.json" {
-                    let e = z.by_name(n).map_err(|e| ImportError::Zip(e.to_string()))?;
-                    let r = BufReader::with_capacity(64 << 10, Limited::new(e));
-                    claude::parse_each(r, |c| count(c, st))?;
-                } else if n.contains("conversations/") && n.ends_with(".json") {
-                    let mut buf = Vec::new();
-                    z.by_name(n)
-                        .map_err(|e| ImportError::Zip(e.to_string()))?
-                        .take(super::MAX_EXPORT_BYTES)
-                        .read_to_end(&mut buf)?;
-                    count(claude::parse_one(&buf)?, st)?;
-                }
-            }
-        }
-        _ => {}
     }
     Ok(())
 }
 
-/// Open this part? Conversations only when asked for (SPEC-05b §3).
+/// Open this part? Conversations only when asked for (SPEC-05b §3); a part with an
+/// unexpected name is opened too (SPEC-05b review), for memories or conversations entries.
 fn wanted(kind: PartKind, sink: &Sink<'_>) -> bool {
-    kind == PartKind::Memories || (sink.conversations && kind.is_read())
+    matches!(kind, PartKind::Memories | PartKind::Other) || (sink.conversations && kind.is_read())
+}
+
+/// Note an unexpected part name.
+fn note_unexpected(st: &mut PartsRead, name: &str) {
+    if st.unexpected.len() < MAX_UNEXPECTED_NAMES {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        st.unexpected.push(base.chars().take(80).collect());
+    }
+}
+
+/// Read a part; one with an unexpected name that isn't a readable zip is skipped (counted),
+/// not fatal.
+fn read_part_or_skip<R: Read + Seek>(
+    zip: R,
+    kind: PartKind,
+    sink: &mut Sink<'_>,
+    st: &mut PartsRead,
+) -> Result<(), ImportError> {
+    match read_part(zip, kind, sink, st) {
+        Err(ImportError::Zip(_)) if kind == PartKind::Other => {
+            st.unreadable += 1;
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 fn is_memories_entry(n: &str) -> bool {
@@ -265,9 +299,12 @@ pub fn read_files(names: &[PathBuf], sink: &mut Sink<'_>) -> Result<PartsRead, I
         }
         parts.push((PartKind::of(&name), Loc::File(p.clone()), name));
     }
-    for (kind, loc, _) in sorted(parts) {
+    for (kind, loc, name) in sorted(parts) {
         if let (true, Loc::File(p)) = (wanted(kind, sink), loc) {
-            read_part(std::fs::File::open(p)?, kind, sink, &mut st)?;
+            if kind == PartKind::Other {
+                note_unexpected(&mut st, &name);
+            }
+            read_part_or_skip(std::fs::File::open(p)?, kind, sink, &mut st)?;
         }
     }
     Ok(st)
@@ -351,6 +388,9 @@ pub fn read_zip<R: Read + Seek>(
             if !wanted(kind, sink) {
                 continue;
             }
+            if kind == PartKind::Other {
+                note_unexpected(&mut st, &n);
+            }
             let e = z.by_name(&n).map_err(|e| ImportError::Zip(e.to_string()))?;
             if e.size() > MAX_NESTED_PART {
                 return Err(ImportError::Zip(format!(
@@ -360,7 +400,7 @@ pub fn read_zip<R: Read + Seek>(
             }
             let mut buf = Vec::with_capacity(e.size() as usize);
             e.take(MAX_NESTED_PART + 1).read_to_end(&mut buf)?;
-            read_part(Cursor::new(buf), kind, sink, &mut st)?;
+            read_part_or_skip(Cursor::new(buf), kind, sink, &mut st)?;
         }
         return Ok(Some(st));
     }

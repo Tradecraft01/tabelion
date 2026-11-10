@@ -26,6 +26,8 @@ Decision:
    The verifier starts with the supplied (trusted) keys as the active set. A rotation must be signed by an active key; from the next seq onward that key is **retired** (never valid again in this chain, even if supplied) and the new key is active. Other active keys are unaffected. A rotation not signed by an active key, malformed, or back to a retired key fails at its own seq. `Chain::rotate_key` appends one; batches can't contain rotations. The addition is pinned by `ledger_v1_key_rotated.{tlc,jsonl}`, whose first 16 entries are byte-identical to `ledger_v1.*` (cross-checked with hashlib and OpenSSL).
 9. **Clock-adjusted marker (added at review).** The reserved object id `CLOCK_ADJUSTED_ID = b"tabelion:clk-adj"`, when it is the last element of `object_ids`, means the writer raised `ts` to keep timestamps non-decreasing (`clock_adjusted = true`). No real object id can collide: ids are RFC 9562 UUIDs, and byte 8 of this value (`0x3a`) does not carry the RFC 9562 variant bits. Old verifiers see an ordinary id.
 
+*(Amended, add-only: ADR-0011 adds op 17, ADR-0013 ops 18–19, ADR-0014 ops 20–21; ADR-0018 adds ops 22–23 and the reserved channel and attribution-tag ids `tabelion:via-app|via-cli|attr-me|attr-ot|attr-rp`, placed before the clock-adjusted marker.)*
+
 Consequences:
 - Truncating the tail of a chain is not detectable from the chain alone. The door persists the head `{seq, hash}` in the KeyStore with each append and refuses to open a chain that doesn't reach it (ARCHITECTURE §5). Chain-head anchoring (v1.5) closes the remaining gap: an attacker who can rewrite both.
 - The format does not require timestamps to increase; the door clamps them and marks clamped entries (ARCHITECTURE §5).

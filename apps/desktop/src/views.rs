@@ -102,9 +102,11 @@ impl From<&DecidedRequest> for DecidedView {
     }
 }
 
-/// What Tabelion decided itself, from the record (actor `System`): "allow once" grants ended
-/// and automatic locks. Never memory text: the grant's agent and labels only.
-fn system_decisions(
+/// Decisions in the record that aren't decided requests: Tabelion's own (actor `System`:
+/// "allow once" grants ended, automatic locks) and the owner's locks, unlocks and
+/// revocations, by the channel marked on the entry (`app`/`cli`, ADR-0018; unmarked older
+/// entries: `None`). Never memory text: the grant's agent and labels only.
+fn record_decisions(
     entries: &[LedgerEntry],
     st: &SpaceState,
     names: &BTreeMap<AgentId, String>,
@@ -121,16 +123,22 @@ fn system_decisions(
         granted_ttl_secs: None,
         once: false,
         decided_at: e.ts,
-        by: Some("system"),
+        by: match e.actor.kind {
+            ActorKind::System => Some("system"),
+            _ => e.via().map(|v| v.name()),
+        },
         kind,
     };
+    let system = |e: &LedgerEntry| e.actor.kind == ActorKind::System;
     entries
         .iter()
-        .filter(|e| e.actor.kind == ActorKind::System)
+        .filter(|e| matches!(e.actor.kind, ActorKind::System | ActorKind::Member))
         .filter_map(|e| match e.op {
-            Op::Locked => Some(row(e, "auto_lock")),
+            Op::Locked if system(e) => Some(row(e, "auto_lock")),
+            Op::Locked => Some(row(e, "lock")),
+            Op::Unlocked if !system(e) => Some(row(e, "unlock")),
             Op::GrantRevoked => {
-                let gid = e.object_ids.first()?;
+                let gid = e.objects().first()?;
                 let g = st
                     .grants
                     .get(&GrantId::from_uuid(uuid::Uuid::from_bytes(*gid)))?;
@@ -140,7 +148,7 @@ fn system_decisions(
                     ops: g.ops,
                     ttl_secs: g.ttl_secs,
                     once: g.scope == GrantScope::Session,
-                    ..row(e, "session_ended")
+                    ..row(e, if system(e) { "session_ended" } else { "revoke" })
                 })
             }
             _ => None,
@@ -159,7 +167,7 @@ pub async fn decided(
     let sp = space(cfg, v);
     let d = tabelion_door::requests::decided(v, &sp).await?;
     let mut out: Vec<DecidedView> = d.iter().map(DecidedView::from).collect();
-    out.extend(system_decisions(entries, state(v, &sp)?, &agent_names(cfg)));
+    out.extend(record_decisions(entries, state(v, &sp)?, &agent_names(cfg)));
     out.sort_by_key(|d| std::cmp::Reverse(d.decided_at));
     out.truncate(limit);
     Ok(out)
@@ -689,7 +697,7 @@ pub fn redaction(v: &Vault<SqliteStore>, cfg: &DoorConfig) -> Result<Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tabelion_ledger::ActorId;
+    use tabelion_ledger::{ActorId, VIA_APP_ID, VIA_CLI_ID};
 
     fn entry(kind: ActorKind, op: Op, ts: i64, ids: Vec<[u8; 16]>) -> LedgerEntry {
         LedgerEntry {
@@ -704,10 +712,10 @@ mod tests {
         }
     }
 
-    /// SPEC-07.1: Tabelion's own decisions (session grant ended, auto-lock) appear as
-    /// `system` rows; the owner's locks and revocations don't (they're in the record).
+    /// Tabelion's own decisions (session grant ended, auto-lock) are `system` rows; the
+    /// owner's locks, unlocks and revocations carry their channel marker (ADR-0018).
     #[test]
-    fn system_decisions_from_the_record() {
+    fn decisions_from_the_record() {
         let agent = AgentId::new();
         let gid = GrantId::new();
         let g: Grant = serde_json::from_value(serde_json::json!({
@@ -728,16 +736,24 @@ mod tests {
                 vec![*gid.as_bytes()],
             ),
             entry(ActorKind::System, Op::Locked, 7, vec![]),
-            entry(ActorKind::Member, Op::Locked, 8, vec![]),
+            entry(ActorKind::Member, Op::Locked, 8, vec![VIA_APP_ID]),
             entry(
                 ActorKind::Member,
                 Op::GrantRevoked,
                 9,
-                vec![*gid.as_bytes()],
+                vec![*gid.as_bytes(), VIA_CLI_ID],
             ),
+            entry(ActorKind::Member, Op::Unlocked, 10, vec![]),
+            entry(ActorKind::Member, Op::MemoryAccepted, 11, vec![VIA_CLI_ID]),
         ];
-        let d = system_decisions(&entries, &st, &names);
-        assert_eq!(d.len(), 2);
+        let d = record_decisions(&entries, &st, &names);
+        assert_eq!(d.len(), 5);
+        assert_eq!((d[2].kind, d[2].by), ("lock", Some("app")));
+        assert_eq!(
+            (d[3].kind, d[3].by, d[3].agent.as_str()),
+            ("revoke", Some("cli"), "claude")
+        );
+        assert_eq!((d[4].kind, d[4].by), ("unlock", None), "older, unmarked");
         assert_eq!(
             (d[0].kind, d[0].by, d[0].agent.as_str(), d[0].once),
             ("session_ended", Some("system"), "claude", true)

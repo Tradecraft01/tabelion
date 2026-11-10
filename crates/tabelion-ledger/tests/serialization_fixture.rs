@@ -150,6 +150,20 @@ fn key_rotation_fixture_extends_v1_and_matches() {
     assert_eq!(Op::Unlocked.code(), 21, "{GUARD}");
     assert_eq!(Op::Unlocked.name(), "unlocked", "{GUARD}");
     assert_eq!(Op::from_code(21), Op::Unlocked, "{GUARD}");
+    assert_eq!(Op::AttributionSet.code(), 22, "{GUARD}");
+    assert_eq!(Op::AttributionSet.name(), "attribution_set", "{GUARD}");
+    assert_eq!(Op::AttributionCleared.code(), 23, "{GUARD}");
+    assert_eq!(
+        Op::AttributionCleared.name(),
+        "attribution_cleared",
+        "{GUARD}"
+    );
+    assert_eq!(Op::from_code(23), Op::AttributionCleared, "{GUARD}");
+    assert_eq!(&VIA_APP_ID, b"tabelion:via-app", "{GUARD}");
+    assert_eq!(&VIA_CLI_ID, b"tabelion:via-cli", "{GUARD}");
+    assert_eq!(&ATTRIBUTION_ME_ID, b"tabelion:attr-me", "{GUARD}");
+    assert_eq!(&ATTRIBUTION_OTHER_ID, b"tabelion:attr-ot", "{GUARD}");
+    assert_eq!(&ATTRIBUTION_ROLEPLAY_ID, b"tabelion:attr-rp", "{GUARD}");
     assert_eq!(hex::encode(&n.public_key()), ROTATED_PUBKEY_HEX, "{GUARD}");
     assert_eq!(hex::encode(&c.head()), ROTATED_HEAD_HEX, "{GUARD}");
 

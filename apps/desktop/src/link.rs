@@ -307,7 +307,8 @@ pub async fn owner_call(home: &Path, op: Value) -> Result<Value, Error> {
     let stream = UnixStream::connect(connect_path(home))
         .await
         .map_err(|_| Error::Daemon("Tabelion's daemon isn't running".into()))?;
-    let (mut r, mut w) = hello(stream, json!({"role": "owner"})).await?;
+    // `client: app` marks the owner's ledger entries made here as the app's (ADR-0018).
+    let (mut r, mut w) = hello(stream, json!({"role": "owner", "client": "app"})).await?;
     let mut op = op;
     op["id"] = json!(1);
     w.write_all(format!("{op}\n").as_bytes()).await?;

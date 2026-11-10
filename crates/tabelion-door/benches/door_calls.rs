@@ -98,7 +98,10 @@ fn bench(c: &mut Criterion) {
                 })
                 .await
                 .expect("grant");
-            f.door.owner_revoke(gid).await.expect("revoke");
+            f.door
+                .owner_revoke(gid, tabelion_door::Channel::Cli)
+                .await
+                .expect("revoke");
             f.door
                 .call(
                     &reader,

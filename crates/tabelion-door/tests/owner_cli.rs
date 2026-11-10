@@ -6,9 +6,14 @@ mod common;
 use common::*;
 use serde_json::json;
 use tabelion_core::*;
+use tabelion_door::attribution;
 use tabelion_door::requests::{decided, pending, MAX_PENDING_PER_AGENT};
 use tabelion_door::*;
-use tabelion_ledger::{ActorKind, Op};
+use tabelion_ledger::{ActorKind, Op, Via};
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 fn rid(r: &ToolResponse) -> uuid::Uuid {
     r.body["request_id"]
@@ -137,7 +142,15 @@ async fn deny_grant_revoke_remember_forget_are_owner_entries() {
     assert!(expires > 0);
     let r = call(&f, &f.bob, "search_context", json!({"query": "tea"})).await;
     assert_eq!(ids_in(&r), vec![f.tea.to_string()]);
-    f.door.owner_revoke(gid).await.expect("revoke");
+    f.door
+        .owner_revoke(gid, Channel::Cli)
+        .await
+        .expect("revoke");
+    let e = owner_entries(&f).await.pop().expect("entry");
+    assert_eq!(
+        (e.op, e.via(), e.objects()),
+        (Op::GrantRevoked, Some(Via::Cli), &[*gid.as_bytes()][..])
+    );
     denied(
         &call(&f, &f.bob, "search_context", json!({"query": "tea"})).await,
         "no_grant",
@@ -474,7 +487,24 @@ async fn attribution_decisions_are_sealed_and_cleared() {
         .owner_attribution_get(&vec!["x".to_owned(); 1001])
         .await
         .is_err());
+    // The record: one AttributionSet per decision (origin hash + tag), never the name.
+    let set: Vec<_> = owner_entries(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.op == Op::AttributionSet)
+        .collect();
+    assert_eq!(set.len(), 3, "two saved, then one replaced");
+    assert_eq!(set[0].content_hash, attribution::origin_digest(&conv));
+    assert_eq!(
+        set[0].object_ids,
+        vec![tabelion_ledger::ATTRIBUTION_OTHER_ID]
+    );
+    assert_eq!(set[1].object_ids, vec![tabelion_ledger::ATTRIBUTION_ME_ID]);
+    let csv = tabelion_ledger::to_csv(&set);
+    assert!(!csv.contains("Jordan") && !csv.contains(&hex_of(b"Jordan")));
     assert_eq!(f.door.owner_clear_attribution().await.expect("clear"), 2);
+    let last = owner_entries(&f).await.pop().expect("entry");
+    assert_eq!(last.op, Op::AttributionCleared);
     assert!(f
         .door
         .owner_attribution_get(&[conv])

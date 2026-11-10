@@ -377,10 +377,14 @@ where
             }
             Ok(())
         }
-        Role::Owner => {
+        Role::Owner { client } => {
+            let channel = match client {
+                Some(crate::ipc::OwnerClient::App) => requests::Channel::App,
+                _ => requests::Channel::Cli,
+            };
             write_line(&mut w, &welcome).await?;
             while let Some(line) = read_line(&mut r).await? {
-                let reply = handle(&shared, false, &line).await;
+                let reply = handle(&shared, false, channel, &line).await;
                 write_line(&mut w, &reply).await?;
             }
             Ok(())
@@ -401,7 +405,7 @@ where
                 tokio::select! {
                     line = read_line(&mut r) => match line? {
                         Some(line) => {
-                            let reply = handle(&shared, true, &line).await;
+                            let reply = handle(&shared, true, requests::Channel::App, &line).await;
                             write_line(&mut w, &reply).await?;
                         }
                         None => return Ok(()),
@@ -520,7 +524,12 @@ fn ok(id: u64, v: Value) -> Reply {
     }
 }
 
-async fn handle<S>(shared: &Arc<Shared<S>>, app: bool, line: &str) -> Reply
+async fn handle<S>(
+    shared: &Arc<Shared<S>>,
+    app: bool,
+    channel: requests::Channel,
+    line: &str,
+) -> Reply
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
 {
@@ -553,11 +562,6 @@ where
         | OpCall::Decide { request_id, .. } => Some(*request_id),
         _ => None,
     };
-    let channel = if app {
-        requests::Channel::App
-    } else {
-        requests::Channel::Cli
-    };
     let reply = handle_op(shared, id, call.op, channel).await;
     if let (Some(request_id), Some(v)) = (decided_request, &reply.ok) {
         let approved = v.get("approved").and_then(Value::as_bool).unwrap_or(false);
@@ -575,7 +579,7 @@ where
 async fn set_lock<S>(
     shared: &Arc<Shared<S>>,
     locked: bool,
-    by_system: bool,
+    channel: requests::Channel,
 ) -> Result<Value, DoorError>
 where
     S: AtomicStore + Clone + Send + Sync + 'static,
@@ -601,7 +605,7 @@ where
         shared.door.set_locked(false);
     }
     if changed {
-        shared.door.record_lock(locked, by_system).await?;
+        shared.door.record_lock(locked, channel).await?;
     }
     tracing::info!(locked, changed, "lock set");
     let _ = shared.app_events.send(Event::Lock { locked });
@@ -641,7 +645,7 @@ async fn auto_lock_check<S>(
     } else {
         return;
     };
-    match set_lock(shared, true, true).await {
+    match set_lock(shared, true, requests::Channel::System).await {
         Ok(_) => tracing::info!(why, "auto-locked (no app connected)"),
         Err(e) => tracing::error!(error = %e, "auto-lock failed"),
     }
@@ -703,7 +707,10 @@ where
             })
             .await
             .map(|(g, exp)| json!({"grant_id": g, "expires_at": exp})),
-        OpCall::Revoke { grant_id } => door.owner_revoke(grant_id).await.map(|()| json!({})),
+        OpCall::Revoke { grant_id } => door
+            .owner_revoke(grant_id, channel)
+            .await
+            .map(|()| json!({})),
         OpCall::Approve {
             request_id,
             ttl_secs,
@@ -798,8 +805,8 @@ where
                 .await
                 .map(|n| json!({"flagged": n}))
         }
-        OpCall::Lock => set_lock(shared, true, false).await,
-        OpCall::Unlock => set_lock(shared, false, false).await,
+        OpCall::Lock => set_lock(shared, true, channel).await,
+        OpCall::Unlock => set_lock(shared, false, channel).await,
         OpCall::Pending => {
             let v = door.vault().read().await;
             requests::pending(&v, &door.space()).await.map(|p| {

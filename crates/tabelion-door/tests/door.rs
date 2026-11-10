@@ -766,7 +766,7 @@ async fn expired_grants_are_reported_as_such() {
         .await
         .expect("grant")
         .0;
-    f.door.owner_revoke(g).await.expect("revoke");
+    f.door.owner_revoke(g, Channel::App).await.expect("revoke");
     denied(
         &call(&f, &carol, "search_context", json!({"query": ""})).await,
         "no_grant",

@@ -19,8 +19,9 @@ pub mod views;
 
 pub use chain::{genesis, Chain, Draft};
 pub use entry::{
-    decode_chain, encode_chain, ActorId, ActorKind, Hash, Id, LedgerEntry, Op, PublicKey, Sig,
-    CLOCK_ADJUSTED_ID,
+    decode_chain, encode_chain, ActorId, ActorKind, Hash, Id, LedgerEntry, Op, PublicKey, Sig, Via,
+    ATTRIBUTION_ME_ID, ATTRIBUTION_OTHER_ID, ATTRIBUTION_ROLEPLAY_ID, CLOCK_ADJUSTED_ID,
+    VIA_APP_ID, VIA_CLI_ID,
 };
 pub use export::{from_jsonl, to_csv, to_jsonl, verify_jsonl, verify_jsonl_bytes};
 pub use signer::{device_id, verify_sig, Ed25519Signer, Signer};

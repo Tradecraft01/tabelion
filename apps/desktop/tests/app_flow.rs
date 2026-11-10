@@ -167,6 +167,24 @@ impl Agent {
     }
 }
 
+/// One owner op on a connection that says hello as the CLI does (no `client`).
+async fn cli_call(home: &Path, op: Value) -> Value {
+    let s = UnixStream::connect(tabelion_door::ipc::connect_path(home))
+        .await
+        .expect("connect");
+    let (r, mut w) = s.into_split();
+    let mut r = BufReader::new(r);
+    let mut line = String::new();
+    for msg in [json!({"v": 1, "hello": {"role": "owner"}}), op] {
+        w.write_all(format!("{msg}\n").as_bytes())
+            .await
+            .expect("write");
+        line.clear();
+        r.read_line(&mut line).await.expect("read");
+    }
+    serde_json::from_str(&line).expect("json")
+}
+
 async fn next_event(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> LinkEvent {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -333,10 +351,9 @@ async fn app_closed_request_stays_pending_cli_approves_relaunch_shows_decided() 
             rid
         );
     }
-    // App closed again; `tabelion approve` is this owner op.
-    owner_call(&h.dir, json!({"op": "approve", "request_id": rid}))
-        .await
-        .expect("approve");
+    // App closed again; `tabelion approve` is this owner op, on the CLI's connection.
+    let r = cli_call(&h.dir, json!({"id": 1, "op": "approve", "request_id": rid})).await;
+    assert!(r["ok"].is_object(), "{r}");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let _link = Link::start(h.dir.clone(), tx);
     let LinkEvent::Up { pending, .. } = next_event(&mut rx).await else {

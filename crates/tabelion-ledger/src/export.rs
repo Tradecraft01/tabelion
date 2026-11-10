@@ -147,16 +147,16 @@ pub fn verify_jsonl_bytes(bytes: &[u8], pubkeys: &[PublicKey]) -> Report {
     }
 }
 
-/// CSV export with a header row. Object ids are `;`-separated hex (the clock-adjusted marker
-/// is shown in its own `clock_adjusted` column instead).
+/// CSV export with a header row. Object ids are `;`-separated hex (the clock-adjusted and
+/// channel markers are shown in their own `clock_adjusted` and `via` columns instead).
 pub fn to_csv(entries: &[LedgerEntry]) -> String {
     let mut out = String::from(
-        "seq,ts,actor_kind,actor_id,op,object_ids,content_hash,prev_hash,sig,clock_adjusted\n",
+        "seq,ts,actor_kind,actor_id,op,object_ids,content_hash,prev_hash,sig,clock_adjusted,via\n",
     );
     for e in entries {
         let ids: Vec<String> = e.objects().iter().map(|i| hex::encode(i)).collect();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             e.seq,
             e.ts,
             e.actor.kind.name(),
@@ -166,7 +166,8 @@ pub fn to_csv(entries: &[LedgerEntry]) -> String {
             hex::encode(&e.content_hash),
             hex::encode(&e.prev_hash),
             hex::encode(&e.sig),
-            e.clock_adjusted()
+            e.clock_adjusted(),
+            e.via().map_or("", |v| v.name())
         ));
     }
     out
@@ -243,7 +244,7 @@ mod tests {
         assert!(rows[0].starts_with("seq,ts,actor_kind"));
         assert!(rows[1].starts_with("0,10,device,"));
         assert!(rows[2].contains(",other:900,"));
-        assert_eq!(rows[2].split(',').count(), 10);
-        assert!(rows[2].ends_with(",false"));
+        assert_eq!(rows[2].split(',').count(), 11);
+        assert!(rows[2].ends_with(",false,"), "no channel marker: empty via");
     }
 }

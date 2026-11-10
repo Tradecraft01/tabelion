@@ -176,5 +176,6 @@ async fn backwards_clock_is_clamped_and_flagged() {
     assert_eq!(e[2].objects(), &[*f.tea.as_bytes()]);
     assert!(tabelion_ledger::verify(e, &[f.door.ledger().public_key()]).ok);
     let csv = tabelion_ledger::to_csv(e);
-    assert_eq!(csv.lines().filter(|l| l.ends_with(",true")).count(), 2);
+    // `clock_adjusted`, then `via` (empty: these are not owner entries).
+    assert_eq!(csv.lines().filter(|l| l.ends_with(",true,")).count(), 2);
 }

@@ -593,6 +593,11 @@ async fn lock_fails_closed_is_recorded_persists_and_is_pushed_to_apps() {
     assert_eq!(new.len(), 6, "lock + one entry per refused call");
     assert_eq!(new[0].op, tabelion_ledger::Op::Locked);
     assert_eq!(new[0].actor.kind, tabelion_ledger::ActorKind::Member);
+    assert_eq!(
+        new[0].via(),
+        Some(tabelion_ledger::Via::App),
+        "locked in the app (ADR-0018)"
+    );
     let locked_hash =
         libsodium_rs::crypto_hash::sha256::hash(b"tabelion.v1/refused/search_context/locked");
     assert!(new[1..]
@@ -635,12 +640,45 @@ async fn lock_fails_closed_is_recorded_persists_and_is_pushed_to_apps() {
         .await["count"],
         1
     );
+    assert_eq!(last.via(), Some(tabelion_ledger::Via::App));
     // The app role still can't do owner things.
     let r = app
         .call(3, json!({"op": "forget", "memory_id": f.tea}))
         .await;
     assert_eq!(r["err"]["code"], "not_allowed");
-    drop((door, app, owner));
+    // The CLI's owner connection is marked cli; the app's owner connections say so.
+    owner.call(30, json!({"op": "lock"})).await;
+    let (mut app_owner, _) = Peer::connect(
+        &home,
+        json!({"v": 1, "hello": {"role": "owner", "client": "app"}}),
+    )
+    .await;
+    app_owner.call(31, json!({"op": "unlock"})).await;
+    let c = chain(&f).await;
+    let tail: Vec<_> = c
+        .entries()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.op,
+                tabelion_ledger::Op::Locked | tabelion_ledger::Op::Unlocked
+            )
+        })
+        .rev()
+        .take(2)
+        .map(|e| (e.op, e.via()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (
+                tabelion_ledger::Op::Unlocked,
+                Some(tabelion_ledger::Via::App)
+            ),
+            (tabelion_ledger::Op::Locked, Some(tabelion_ledger::Via::Cli)),
+        ]
+    );
+    drop((door, app, owner, app_owner));
     task.abort();
 }
 
@@ -924,6 +962,7 @@ async fn daemon_started_while_the_owner_is_away_locks_before_serving() {
         ),
         "the daemon's own lock is the system's, not the owner's"
     );
+    assert_eq!(e.via(), None, "no channel on Tabelion's own entries");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
