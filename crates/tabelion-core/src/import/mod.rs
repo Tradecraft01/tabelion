@@ -9,13 +9,17 @@
 //! Nothing here writes: candidates become `MemoryProposed` events through the daemon, and
 //! nothing reaches search or an agent until the owner accepts it.
 
+pub mod attribution;
 pub mod chatgpt;
 pub mod claude;
 pub mod dedup;
 pub mod extract;
+pub mod extract2;
 pub mod labeler;
+pub mod sensitivity;
 mod stream;
 pub mod time;
+pub mod v2;
 
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
@@ -196,6 +200,18 @@ pub fn parse(bytes: &[u8], source: Source) -> Result<Vec<Conversation>, ImportEr
 pub fn read_export(
     path: &Path,
     source: Option<Source>,
+    each: impl FnMut(Source, Conversation) -> Result<(), ImportError>,
+) -> Result<(Source, Vec<String>, Stats), ImportError> {
+    read_export_with(path, source, true, each)
+}
+
+/// [`read_export`], with conversations streamed only when `conversations` is true (SPEC-05b
+/// review: conversation mining is opt-in for every export). Without it, only the head of
+/// `conversations.json` is read, to tell the vendor apart, and the memory section is read.
+pub fn read_export_with(
+    path: &Path,
+    source: Option<Source>,
+    conversations: bool,
     mut each: impl FnMut(Source, Conversation) -> Result<(), ImportError>,
 ) -> Result<(Source, Vec<String>, Stats), ImportError> {
     let mut f = std::fs::File::open(path)?;
@@ -210,6 +226,9 @@ pub fn read_export(
             Some(s) => s,
             None => sniff(head).ok_or(ImportError::Unknown)?,
         };
+        if !conversations {
+            return Ok(src);
+        }
         parse_each(r, src, |c| {
             stats.conversations += 1;
             stats.user_messages += c.messages.iter().filter(|m| m.role == Role::User).count();
@@ -251,6 +270,93 @@ pub fn read_export(
         run(&mut r, &mut stats)?
     };
     Ok((src, memories, stats))
+}
+
+/// How an export was laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// SPEC-05: one zip or `conversations.json` (ChatGPT or Claude).
+    V1,
+    /// SPEC-05b: a Claude manifest with part zips.
+    V2(v2::PartsRead),
+}
+
+/// What [`read_any`] read.
+#[derive(Clone, Debug)]
+pub struct ReadAll {
+    /// Vendor.
+    pub source: Source,
+    /// Layout.
+    pub layout: Layout,
+    /// v1 only: the ChatGPT memory section.
+    pub v1_memories: Vec<String>,
+    /// v1 counts (v2 counts are in [`Layout::V2`]).
+    pub stats: Stats,
+}
+
+/// Read any supported export at `path` (SPEC-05b §1): a v2 manifest, a folder, a zip of parts,
+/// a single part zip, or a v1 zip / `conversations.json`. `conversations = false` skips
+/// conversations in every layout (they are secondary, SPEC-05b §3; v1 too since the SPEC-05b
+/// review): only memory sections are read. `each_conversation` gets `v2 = true` for
+/// conversations from a v2 part.
+pub fn read_any(
+    path: &Path,
+    source: Option<Source>,
+    conversations: bool,
+    mut each_conversation: impl FnMut(Source, Conversation, bool) -> Result<(), ImportError>,
+    mut each_memory: impl FnMut(v2::MemoryFile) -> Result<(), ImportError>,
+) -> Result<ReadAll, ImportError> {
+    let v2_done = |st: v2::PartsRead| ReadAll {
+        source: Source::Claude,
+        layout: Layout::V2(st),
+        v1_memories: Vec::new(),
+        stats: Stats::default(),
+    };
+    let mut on_conv = |c: Conversation| each_conversation(Source::Claude, c, true);
+    let mut sink = v2::Sink {
+        conversations,
+        each_conversation: &mut on_conv,
+        each_memory: &mut each_memory,
+    };
+    let v1_path = if path.is_dir() {
+        if let Some(st) = v2::read_folder(path, &mut sink)? {
+            return Ok(v2_done(st));
+        }
+        let c = path.join("conversations.json");
+        if !c.is_file() {
+            return Err(ImportError::Zip(
+                "no export found in this folder (no manifest, part zips or conversations.json)"
+                    .into(),
+            ));
+        }
+        c
+    } else {
+        let mut f = std::fs::File::open(path)?;
+        let mut magic = [0u8; 4];
+        let n = f.read(&mut magic)?;
+        f.rewind()?;
+        if n == 4 && &magic == b"PK\x03\x04" {
+            if let Some(st) = v2::read_zip(f, &mut sink)? {
+                return Ok(v2_done(st));
+            }
+        } else if f.metadata()?.len() < (1 << 20) {
+            let bytes = std::fs::read(path)?;
+            if let Some(names) = v2::manifest_parts(&bytes) {
+                return Ok(v2_done(v2::read_manifest(path, &names, &mut sink)?));
+            }
+        }
+        path.to_path_buf()
+    };
+    let (source, v1_memories, stats) =
+        read_export_with(&v1_path, source, conversations, |s, c| {
+            each_conversation(s, c, false)
+        })?;
+    Ok(ReadAll {
+        source,
+        layout: Layout::V1,
+        v1_memories,
+        stats,
+    })
 }
 
 /// A reader that fails once more than [`MAX_EXPORT_BYTES`] were read.

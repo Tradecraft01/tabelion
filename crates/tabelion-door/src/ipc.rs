@@ -208,6 +208,18 @@ pub enum OpCall {
     },
     /// Forget every rejected-text fingerprint.
     ClearRejected,
+    /// Stored attribution decisions for these import origins (SPEC-05b review), ≤ 1000.
+    AttributionGet {
+        /// Origins (conversation ids, `memories/<id>`).
+        origins: Vec<String>,
+    },
+    /// Save attribution decisions, ≤ 1000.
+    AttributionSet {
+        /// Decisions.
+        decisions: Vec<AttributionMsg>,
+    },
+    /// Forget every attribution decision.
+    ClearAttribution,
     /// Give an accepted memory other labels: it is forgotten (`reason: relabel`) and an
     /// accepted copy with `provenance.supersedes` takes its place (SPEC-07, ADR-0013 lineage).
     Relabel {
@@ -331,6 +343,19 @@ pub enum DecisionMsg {
     },
     /// Refuse.
     Deny,
+}
+
+/// One attribution decision on the wire: `{origin, tag: me|other|roleplay, name?}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionMsg {
+    /// Origin.
+    pub origin: String,
+    /// Decision.
+    pub tag: crate::attribution::AttributionTag,
+    /// For `other`: the name given (may be empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[cfg(test)]

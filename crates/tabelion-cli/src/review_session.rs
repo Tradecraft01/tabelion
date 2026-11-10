@@ -1,24 +1,30 @@
-//! Interactive review (FRICTION-LOG 2026-11-05): `tabelion review` on a terminal walks the
-//! waiting proposals one by one, one key each: **a** accept, **r** reject, **l** accept with
-//! other labels, **s**/space skip, **q** quit. The data is unlocked once and one owner
-//! connection carries every decision, so a batch costs one Keychain read, not one per item.
+//! Interactive review (FRICTION-LOG 2026-11-05, SPEC-05b): `tabelion review` on a terminal walks
+//! the waiting proposals one key each: **a** accept, **r** reject, **l** accept with other
+//! labels, **s**/space skip, **q** quit; **A**/**R** accept/reject the rest of the current
+//! label group (after a `y`); **t** tags the proposal's whole conversation as me / another
+//! person / role-play (the latter two reject its waiting proposals, so nothing about someone
+//! else stays in the owner's space). Proposals are grouped by their most sensitive label
+//! (`pii > health > finance > family > contact > other`). The data is unlocked once and one
+//! owner connection carries every decision.
 //!
 //! `tabelion review session` does the same off a terminal, reading keys from stdin (whitespace
-//! between keys is ignored; after `l` the next line is the labels), which is how it is tested.
+//! between keys is ignored; after `l` or `t o` the next line is the labels or the name).
 
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 use anyhow::Result;
 use serde_json::json;
+use tabelion_core::import::attribution::Tag;
 use tabelion_core::import::is_near_duplicate;
+use tabelion_core::import::sensitivity::{group_of, group_rank};
 use tabelion_core::{Label, MemoryId, MemoryStatus};
 
 use crate::args::{parse_labels, Args};
 use crate::client::Owner;
+use crate::keys::{confirm, stdin_input, Input};
 use crate::memories::display_source;
 use crate::ui::{clean, dim, green, short, yellow};
-use crate::unlock::{config, open_vault, space};
 
 /// What a key means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +33,14 @@ pub enum Key {
     Accept,
     /// `r`
     Reject,
+    /// `A`: the rest of this label group.
+    AcceptGroup,
+    /// `R`: the rest of this label group.
+    RejectGroup,
     /// `l`: accept with other labels.
     Relabel,
+    /// `t`: tag the conversation.
+    Tag,
     /// `s` or space.
     Skip,
     /// `q`, Ctrl-C, Ctrl-D, Esc.
@@ -42,9 +54,12 @@ pub enum Key {
 /// Map one input byte to a [`Key`].
 pub fn key_of(b: u8) -> Key {
     match b {
-        b'a' | b'A' => Key::Accept,
-        b'r' | b'R' => Key::Reject,
+        b'a' => Key::Accept,
+        b'r' => Key::Reject,
+        b'A' => Key::AcceptGroup,
+        b'R' => Key::RejectGroup,
         b'l' | b'L' => Key::Relabel,
+        b't' | b'T' => Key::Tag,
         b's' | b'S' | b' ' | b'n' | b'N' => Key::Skip,
         b'q' | b'Q' | 0x03 | 0x04 | 0x1b => Key::Quit,
         b'?' | b'h' | b'H' => Key::Help,
@@ -52,116 +67,20 @@ pub fn key_of(b: u8) -> Key {
     }
 }
 
-const KEYS: &str = "a accept · r reject · l accept with other labels · s skip · q quit";
-
-/// Where keys and lines come from.
-trait Input {
-    /// The next key byte; `None` at end of input.
-    fn key(&mut self) -> Result<Option<u8>>;
-    /// A whole line (cooked mode on a terminal); `None` at end of input.
-    fn line(&mut self) -> Result<Option<String>>;
-}
-
-/// A terminal in non-canonical, no-echo, no-signal mode while waiting for a key (Ctrl-C comes
-/// in as a byte and quits, so the terminal is always restored).
-struct Tty {
-    saved: Option<rustix::termios::Termios>,
-}
-
-impl Tty {
-    fn raw(&mut self) -> Result<()> {
-        use rustix::termios::{
-            tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex,
-        };
-        if self.saved.is_some() {
-            return Ok(());
-        }
-        let fd = rustix::stdio::stdin();
-        let saved = tcgetattr(fd)?;
-        let mut t = saved.clone();
-        t.local_modes
-            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG);
-        t.special_codes[SpecialCodeIndex::VMIN] = 1;
-        t.special_codes[SpecialCodeIndex::VTIME] = 0;
-        tcsetattr(fd, OptionalActions::Now, &t)?;
-        self.saved = Some(saved);
-        Ok(())
-    }
-
-    fn cooked(&mut self) {
-        if let Some(t) = self.saved.take() {
-            let _ = rustix::termios::tcsetattr(
-                rustix::stdio::stdin(),
-                rustix::termios::OptionalActions::Now,
-                &t,
-            );
-        }
-    }
-}
-
-impl Drop for Tty {
-    fn drop(&mut self) {
-        self.cooked();
-    }
-}
-
-impl Input for Tty {
-    fn key(&mut self) -> Result<Option<u8>> {
-        self.raw()?;
-        let mut b = [0u8; 1];
-        let n = std::io::stdin().lock().read(&mut b)?;
-        Ok((n == 1).then_some(b[0]))
-    }
-
-    fn line(&mut self) -> Result<Option<String>> {
-        self.cooked();
-        let mut s = String::new();
-        let n = std::io::stdin().lock().read_line(&mut s)?;
-        Ok((n > 0).then(|| s.trim().to_owned()))
-    }
-}
-
-/// Keys from a stream (tests, scripts): whitespace between keys is ignored.
-struct Stream<R: BufRead> {
-    r: R,
-}
-
-impl<R: BufRead> Input for Stream<R> {
-    fn key(&mut self) -> Result<Option<u8>> {
-        loop {
-            let mut b = [0u8; 1];
-            if self.r.read(&mut b)? == 0 {
-                return Ok(None);
-            }
-            if !b[0].is_ascii_whitespace() {
-                return Ok(Some(b[0]));
-            }
-        }
-    }
-
-    fn line(&mut self) -> Result<Option<String>> {
-        let mut s = String::new();
-        // The rest of the current line, if the key was not the last thing on it.
-        loop {
-            s.clear();
-            if self.r.read_line(&mut s)? == 0 {
-                return Ok(None);
-            }
-            if !s.trim().is_empty() {
-                return Ok(Some(s.trim().to_owned()));
-            }
-        }
-    }
-}
+const KEYS: &str = "a accept · r reject · l other labels · A/R the rest of this group · \
+t whose is this conversation · s skip · q quit";
 
 /// One proposal as shown.
 struct Item {
     id: MemoryId,
     labels: Vec<Label>,
+    group: String,
     text: String,
     from: String,
+    origin: Option<String>,
     confidence: f32,
     dup: bool,
+    done: bool,
 }
 
 fn labels_str(l: &[Label]) -> String {
@@ -186,21 +105,17 @@ pub fn on_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// `tabelion review [--label X] [--from SOURCE]` on a terminal, or `tabelion review session`.
+/// `tabelion review [--label X] [--from SOURCE] [--by-label]` on a terminal, or
+/// `tabelion review session`.
 pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
-    a.only(&["label", "from"], max_pos)?;
-    let label = a
-        .flag("label")
-        .map(|s| {
-            Label::new(s.trim()).map_err(|_| crate::args::usage(format!("invalid label {s:?}")))
-        })
-        .transpose()?;
+    a.only(&["label", "from", "by-label"], max_pos)?;
+    let label = crate::review::label_flag(a)?;
     // One unlock for the whole batch: read everything we will show now.
-    let items: Vec<Item> = {
-        let cfg = config(dir)?;
-        let v = open_vault(dir).await?;
+    let mut items: Vec<Item> = {
+        let cfg = crate::unlock::config(dir)?;
+        let v = crate::unlock::open_vault(dir).await?;
         let st = v
-            .state(&space(&cfg, &v))
+            .state(&crate::unlock::space(&cfg, &v))
             .ok_or_else(|| anyhow::anyhow!("space not found"))?;
         let accepted: Vec<&str> = st
             .memories
@@ -215,11 +130,14 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
                 let text = m.content.clone().unwrap_or_default();
                 Item {
                     id: m.id,
+                    group: group_of(&m.labels),
                     labels: m.labels.clone(),
                     dup: is_near_duplicate(&text, accepted.iter().copied()),
                     from: display_source(&cfg, m),
+                    origin: m.provenance.origin_ref.clone(),
                     confidence: m.confidence,
                     text,
+                    done: false,
                 }
             })
             .collect()
@@ -228,29 +146,50 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         println!("Nothing waiting for review.");
         return Ok(());
     }
+    // Stable: within a group, the waiting order.
+    items.sort_by_key(|i| group_rank(&i.group));
     let mut owner = Owner::open(dir).await?;
-    if std::io::stdin().is_terminal() {
-        run(&items, &mut owner, &mut Tty { saved: None }).await
+    let mut input = stdin_input();
+    run(&mut items, &mut owner, input.as_mut()).await
+}
+
+fn flush() -> Result<()> {
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+async fn decide(owner: &mut Owner, it: &Item, accept: bool, labels: Option<&[Label]>) -> bool {
+    let op = if accept {
+        json!({"op": "accept", "memory_id": it.id, "labels": labels})
     } else {
-        let stdin = std::io::stdin();
-        run(
-            &items,
-            &mut owner,
-            &mut Stream {
-                r: std::io::BufReader::new(stdin.lock()),
-            },
-        )
-        .await
+        json!({"op": "reject", "memory_id": it.id})
+    };
+    match owner.call(op).await {
+        Ok(_) => true,
+        Err(e) => {
+            println!("{} {e:#}", yellow("not done:"));
+            false
+        }
     }
 }
 
-async fn run(items: &[Item], owner: &mut Owner, input: &mut dyn Input) -> Result<()> {
+async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Result<()> {
     let n = items.len();
     let mut t = Tally::default();
-    println!("{n} waiting for review. {}", dim(KEYS));
+    println!("{n} waiting for review, grouped by label. {}", dim(KEYS));
     let mut i = 0;
-    let mut quit = false;
-    while i < n && !quit {
+    let mut group = String::new();
+    while i < n {
+        if items[i].done {
+            i += 1;
+            continue;
+        }
+        if items[i].group != group {
+            group = items[i].group.clone();
+            let left = items.iter().filter(|x| !x.done && x.group == group).count();
+            println!();
+            println!("── {group}: {left} waiting ──");
+        }
         let it = &items[i];
         println!();
         println!(
@@ -267,59 +206,77 @@ async fn run(items: &[Item], owner: &mut Owner, input: &mut dyn Input) -> Result
             }
         );
         println!("  {}", clean(&it.text));
-        print!("{} ", dim("[a/r/l/s/q]"));
-        std::io::stdout().flush()?;
+        print!("{} ", dim("[a/r/l/A/R/t/s/q]"));
+        flush()?;
         let Some(b) = input.key()? else {
             println!();
             break;
         };
-        let k = key_of(b);
-        match k {
-            Key::Accept => {
-                match owner
-                    .call(json!({"op": "accept", "memory_id": it.id}))
-                    .await
-                {
-                    Ok(_) => {
+        match key_of(b) {
+            k @ (Key::Accept | Key::Reject) => {
+                let accept = k == Key::Accept;
+                if decide(owner, &items[i], accept, None).await {
+                    items[i].done = true;
+                    if accept {
                         t.accepted += 1;
-                        println!("{} ({})", green("accepted"), labels_str(&it.labels));
-                        if it.labels.is_empty() {
-                            println!(
-                                "{}",
-                                yellow("  no labels: no agent will ever see it (use l to label)")
-                            );
-                        }
-                    }
-                    Err(e) => println!("{} {e:#}", yellow("not accepted:")),
-                }
-                i += 1;
-            }
-            Key::Reject => {
-                match owner
-                    .call(json!({"op": "reject", "memory_id": it.id}))
-                    .await
-                {
-                    Ok(_) => {
+                        println!("{} ({})", green("accepted"), labels_str(&items[i].labels));
+                    } else {
                         t.rejected += 1;
                         println!("{}", yellow("rejected (text destroyed; imports skip it)"));
                     }
-                    Err(e) => println!("{} {e:#}", yellow("not rejected:")),
                 }
                 i += 1;
+            }
+            k @ (Key::AcceptGroup | Key::RejectGroup) => {
+                let accept = k == Key::AcceptGroup;
+                let rest: Vec<usize> = (i..n)
+                    .filter(|&j| !items[j].done && items[j].group == group)
+                    .collect();
+                print!(
+                    "{} {} proposals in {group}{}? [y/N] ",
+                    if accept { "Accept" } else { "Reject" },
+                    rest.len(),
+                    if accept {
+                        " (agents granted these labels can then read them)"
+                    } else {
+                        " (their text is destroyed)"
+                    }
+                );
+                flush()?;
+                if !confirm(input)? {
+                    println!("no");
+                    continue;
+                }
+                println!("y");
+                for j in rest {
+                    if decide(owner, &items[j], accept, None).await {
+                        items[j].done = true;
+                        if accept {
+                            t.accepted += 1;
+                        } else {
+                            t.rejected += 1;
+                        }
+                    }
+                }
+                println!(
+                    "{} the rest of {group}",
+                    if accept {
+                        green("accepted")
+                    } else {
+                        yellow("rejected")
+                    }
+                );
             }
             Key::Relabel => {
                 println!("l");
                 print!(
                     "Labels for it (comma-separated; now {}; empty line = back): ",
-                    labels_str(&it.labels)
+                    labels_str(&items[i].labels)
                 );
-                std::io::stdout().flush()?;
+                flush()?;
                 let Some(line) = input.line()? else {
                     break;
                 };
-                if line.is_empty() {
-                    continue;
-                }
                 let labels = match parse_labels(&line) {
                     Ok(l) if !l.is_empty() => l,
                     Ok(_) => continue,
@@ -328,17 +285,80 @@ async fn run(items: &[Item], owner: &mut Owner, input: &mut dyn Input) -> Result
                         continue;
                     }
                 };
-                match owner
-                    .call(json!({"op": "accept", "memory_id": it.id, "labels": labels}))
-                    .await
-                {
-                    Ok(_) => {
-                        t.relabelled += 1;
-                        println!("{} ({})", green("accepted"), labels_str(&labels));
-                    }
-                    Err(e) => println!("{} {e:#}", yellow("not accepted:")),
+                if decide(owner, &items[i], true, Some(&labels)).await {
+                    items[i].done = true;
+                    t.relabelled += 1;
+                    println!("{} ({})", green("accepted"), labels_str(&labels));
                 }
                 i += 1;
+            }
+            Key::Tag => {
+                println!("t");
+                let Some(origin) = items[i].origin.clone() else {
+                    println!("{}", dim("this proposal has no conversation to tag"));
+                    continue;
+                };
+                let same: Vec<usize> = (0..n)
+                    .filter(|&j| !items[j].done && items[j].origin.as_deref() == Some(&origin))
+                    .collect();
+                print!(
+                    "Whose is conversation {} ({} waiting)? m me · o another person · p role-play · other key = back ",
+                    crate::ui::excerpt(&origin, 12),
+                    same.len()
+                );
+                flush()?;
+                let (who, tag) = match input.key()? {
+                    Some(b'm' | b'M') => {
+                        println!("me");
+                        continue;
+                    }
+                    Some(b'o' | b'O') => {
+                        print!("o\nTheir name (optional): ");
+                        flush()?;
+                        let name: String =
+                            input.line()?.unwrap_or_default().chars().take(64).collect();
+                        let who = if name.is_empty() {
+                            "another person".to_owned()
+                        } else {
+                            clean(&name)
+                        };
+                        (who, Tag::Other(name))
+                    }
+                    Some(b'p' | b'P') => {
+                        println!("p");
+                        ("a role-play".to_owned(), Tag::RolePlay)
+                    }
+                    _ => {
+                        println!();
+                        continue;
+                    }
+                };
+                print!(
+                    "Reject its {} waiting proposals so nothing about {who} stays here? [y/N] ",
+                    same.len()
+                );
+                flush()?;
+                if !confirm(input)? {
+                    println!("no");
+                    continue;
+                }
+                println!("y");
+                for j in same {
+                    if decide(owner, &items[j], false, None).await {
+                        items[j].done = true;
+                        t.rejected += 1;
+                    }
+                }
+                // Remembered, so a re-import drops this conversation without asking.
+                if let Err(e) =
+                    crate::import_cmd::save_decisions(owner, &[(origin.clone(), tag)]).await
+                {
+                    println!("{} {e:#}", yellow("not remembered for re-imports:"));
+                }
+                println!(
+                    "{}",
+                    yellow(&format!("rejected: the conversation is {who}'s"))
+                );
             }
             Key::Skip => {
                 t.skipped += 1;
@@ -347,12 +367,12 @@ async fn run(items: &[Item], owner: &mut Owner, input: &mut dyn Input) -> Result
             }
             Key::Quit => {
                 println!("q");
-                quit = true;
+                break;
             }
             Key::Help | Key::Other => println!("{}", dim(KEYS)),
         }
     }
-    let left = n - t.accepted - t.relabelled - t.rejected;
+    let left = items.iter().filter(|x| !x.done).count();
     println!();
     println!(
         "Accepted {}, relabelled {}, rejected {}, skipped {}; {left} still waiting.",
@@ -368,8 +388,11 @@ mod tests {
     #[test]
     fn keys_map_to_actions_and_ctrl_c_quits() {
         assert_eq!(key_of(b'a'), Key::Accept);
-        assert_eq!(key_of(b'R'), Key::Reject);
+        assert_eq!(key_of(b'A'), Key::AcceptGroup);
+        assert_eq!(key_of(b'r'), Key::Reject);
+        assert_eq!(key_of(b'R'), Key::RejectGroup);
         assert_eq!(key_of(b'l'), Key::Relabel);
+        assert_eq!(key_of(b't'), Key::Tag);
         assert_eq!(key_of(b' '), Key::Skip);
         assert_eq!(key_of(b's'), Key::Skip);
         for q in [b'q', 0x03, 0x04, 0x1b] {
@@ -381,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_stream_skips_whitespace_between_keys_and_reads_label_lines() {
-        let mut s = Stream {
+        let mut s = crate::keys::Stream {
             r: std::io::Cursor::new(&b" a\n r l\nfood, health\n\nq"[..]),
         };
         assert_eq!(s.key().expect("k"), Some(b'a'));

@@ -22,6 +22,8 @@ const VALUE_FLAGS: &[&str] = &[
     "idle-timeout",
     "label",
     "from",
+    "tag",
+    "extractor",
 ];
 /// Flags that don't.
 const BOOL_FLAGS: &[&str] = &[
@@ -35,6 +37,8 @@ const BOOL_FLAGS: &[&str] = &[
     "help",
     "passphrase-stdin",
     "once",
+    "conversations",
+    "by-label",
 ];
 
 /// A usage mistake: printed as one line plus a pointer to `--help`, exit code 2.
@@ -127,6 +131,15 @@ impl Args {
             .rev()
             .find(|(n, _)| n == name)
             .and_then(|(_, v)| v.as_deref())
+    }
+
+    /// Every value of a repeatable `--name`, in order.
+    pub fn flag_all(&self, name: &str) -> Vec<&str> {
+        self.flags
+            .iter()
+            .filter(|(n, _)| n == name)
+            .filter_map(|(_, v)| v.as_deref())
+            .collect()
     }
 
     /// Whether `--name` was given.

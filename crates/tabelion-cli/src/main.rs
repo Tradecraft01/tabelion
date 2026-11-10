@@ -5,12 +5,15 @@
 //! Unlocking: see [`unlock`]. Output rules (SPEC-06 §3): help goes to stdout with exit 0;
 //! errors are one line on stderr (exit 1, usage mistakes exit 2); colour only on a TTY.
 
+mod adapters;
 mod agents;
 mod args;
 mod client;
 mod clients;
 mod doctor;
 mod home;
+mod import_cmd;
+mod keys;
 mod ledger_cmd;
 mod memories;
 mod proxy;
@@ -48,16 +51,26 @@ Your memories
   tabelion forget <id> [--yes]           destroy a memory (also approves an agent's forget request)
 
 Bring in what other assistants learned
-  tabelion import FILE [--from chatgpt|claude]   a ChatGPT or Claude export (.zip or conversations.json)
-  tabelion review [--label X] [--from SOURCE]    proposals waiting for you (imports and agents); on a
-                                         terminal, one key each: a accept · r reject · l relabel ·
-                                         s skip · q quit (one unlock for the whole batch)
-  tabelion review list [--label X] [--from SOURCE]   just the table (what `review` prints off a terminal)
+  tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama]
+                       [--tag REF=me|other:NAME|roleplay]...
+                                         a ChatGPT or Claude export: a .zip, conversations.json, or a
+                                         Claude manifest.json / its folder / a zip of its parts. The
+                                         memories file is read first; conversations only with
+                                         --conversations. A local model (Ollama) splits facts when one
+                                         answers. Conversations that look like another person are
+                                         asked about (or held back; --tag decides them)
+  tabelion review [--label X] [--from SOURCE] [--by-label]
+                                         proposals waiting for you (imports and agents); on a terminal,
+                                         grouped by label, one key each: a accept · r reject · l relabel
+                                         · A/R the rest of the group · t whose conversation · s skip ·
+                                         q quit (one unlock for the whole batch)
+  tabelion review list [--label X] [--from SOURCE] [--by-label]   just the table
   tabelion review session                        the one-key walk, keys read from stdin when piped
   tabelion review accept <id> [--labels a,b]
   tabelion review reject <id>
-  tabelion review accept-all --label X [--yes]
+  tabelion review accept-all|reject-all --label X [--yes]
   tabelion review clear-rejected [--yes]         let imports propose rejected texts again
+  tabelion review clear-attribution [--yes]      ask again whose each imported conversation is
 
 AI clients (agents)
   tabelion agent add <name> [--install claude-desktop|cursor | --print]
@@ -373,7 +386,7 @@ async fn run(a: Args) -> Result<()> {
         (Some("ledger"), Some("verify")) => ledger_cmd::verify(&dir, &a).await,
         (Some("ledger"), Some("tail")) => ledger_cmd::tail(&dir, &a).await,
         (Some("ledger"), _) => Err(usage("use `tabelion ledger tail|export|verify`")),
-        (Some("import"), _) => review::import(&dir, &a).await,
+        (Some("import"), _) => import_cmd::import(&dir, &a).await,
         (Some("review"), _) => review::review(&dir, &a).await,
         (Some("door"), _) => door(&dir, &a).await,
         (Some("serve"), _) => serve(&dir, &a).await,

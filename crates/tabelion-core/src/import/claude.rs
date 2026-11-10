@@ -93,6 +93,19 @@ pub fn parse_each<R: Read>(
     super::stream::for_each(r, Source::Claude, |c: RawConv| each(convert(c)))
 }
 
+/// Parse one Claude conversation object (`conversations/<id>.json` in a v2 export part).
+pub fn parse_one(bytes: &[u8]) -> Result<Conversation, ImportError> {
+    let c: RawConv =
+        serde_json::from_slice(bytes).map_err(|e| super::malformed(Source::Claude, &e))?;
+    if c.chat_messages.is_none() {
+        return Err(ImportError::Malformed {
+            source_name: "Claude",
+            detail: "conversation without chat_messages".into(),
+        });
+    }
+    Ok(convert(c))
+}
+
 /// Parse a whole Claude `conversations.json`.
 pub fn parse(bytes: &[u8]) -> Result<Vec<Conversation>, ImportError> {
     super::parse(bytes, Source::Claude)

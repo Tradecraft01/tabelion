@@ -1,27 +1,20 @@
-//! `import` and `review` (SPEC-05): an export becomes proposals; the owner accepts or rejects
-//! them. Parsing and extraction run here (no plaintext leaves the device; nothing is
-//! written by this process). Proposals go to the daemon, the single writer.
+//! `review` (SPEC-05, SPEC-05b): the owner accepts or rejects proposals (imports and agents'),
+//! one at a time, by label group, or in bulk. Decisions go to the daemon, the single writer.
 
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde_json::json;
-use tabelion_core::import::{
-    self, extract, extract_memories, is_near_duplicate, normalize, Candidate, KeywordLabeler,
-    Source,
-};
+use tabelion_core::import::is_near_duplicate;
+use tabelion_core::import::sensitivity::{group_of, group_rank};
 use tabelion_core::{Label, Memory, MemoryStatus};
-use tabelion_door::ImportItem;
 
-use crate::args::{tilde, usage, Args};
+use crate::args::{usage, Args};
 use crate::client::Owner;
 use crate::memories::display_source;
 use crate::ui::{by_prefix, dim, excerpt, short, table, yellow};
 use crate::unlock::{config, open_vault, space};
-
-/// Candidates per daemon call.
-const BATCH: usize = 500;
 
 fn labels_str(l: &[Label]) -> String {
     if l.is_empty() {
@@ -29,74 +22,6 @@ fn labels_str(l: &[Label]) -> String {
     } else {
         l.iter().map(Label::as_str).collect::<Vec<_>>().join(",")
     }
-}
-
-/// `tabelion import FILE [--from chatgpt|claude]`
-pub async fn import(dir: &Path, a: &Args) -> Result<()> {
-    a.only(&["from"], 2)?;
-    let file = PathBuf::from(a.need(1, "the export file (.zip or conversations.json)")?);
-    let from = a
-        .flag("from")
-        .map(|s| {
-            Source::parse(s).ok_or_else(|| usage(format!("--from {s:?}: use chatgpt or claude")))
-        })
-        .transpose()?;
-    config(dir)?;
-    let mut cands: Vec<Candidate> = Vec::new();
-    let (src, memories, stats) = import::read_export(&file, from, |src, c| {
-        cands.extend(extract(&c, src, &KeywordLabeler));
-        Ok(())
-    })
-    .with_context(|| format!("cannot import {}", tilde(&file)))?;
-    cands.extend(extract_memories(&memories, src, &KeywordLabeler));
-    // Repeats across conversations count once.
-    let mut seen = std::collections::HashSet::new();
-    let found = cands.len();
-    cands.retain(|c| seen.insert(normalize(&c.text)));
-    let repeats = found - cands.len();
-
-    let vendor = match src {
-        Source::ChatGpt => "ChatGPT",
-        Source::Claude => "Claude",
-    };
-    println!(
-        "Read a {vendor} export: {} conversations, {} of your messages{}.",
-        stats.conversations,
-        stats.user_messages,
-        if stats.memory_entries > 0 {
-            format!(", {} saved memories", stats.memory_entries)
-        } else {
-            String::new()
-        }
-    );
-    if cands.is_empty() {
-        println!("Nothing in it looks like a fact about you; nothing was added.");
-        return Ok(());
-    }
-    let mut owner = Owner::open(dir).await?;
-    let (mut proposed, mut known, mut rejected) = (0usize, 0usize, 0usize);
-    for chunk in cands.chunks(BATCH) {
-        let items: Vec<ImportItem> = chunk
-            .iter()
-            .map(|c| ImportItem {
-                content: c.text.clone(),
-                labels: c.labels.clone(),
-                source: c.provenance_source(),
-                origin_ref: Some(c.origin_ref()),
-                ts: c.message_ts,
-                confidence: c.confidence,
-            })
-            .collect();
-        let r = owner.call(json!({"op": "import", "items": items})).await?;
-        proposed += r["proposed"].as_array().map_or(0, Vec::len);
-        known += r["duplicates"].as_u64().unwrap_or(0) as usize;
-        rejected += r["rejected"].as_u64().unwrap_or(0) as usize;
-    }
-    println!(
-        "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
-    );
-    println!("None of them is visible to any agent until you accept it: tabelion review");
-    Ok(())
 }
 
 pub(crate) fn pending(st: &tabelion_core::SpaceState) -> Vec<&Memory> {
@@ -117,7 +42,7 @@ pub(crate) fn matches(m: &Memory, label: Option<&Label>, from: Option<&str>) -> 
         })
 }
 
-fn label_flag(a: &Args) -> Result<Option<Label>> {
+pub(crate) fn label_flag(a: &Args) -> Result<Option<Label>> {
     a.flag("label")
         .map(|s| Label::new(s.trim()).map_err(|_| usage(format!("invalid label {s:?}"))))
         .transpose()
@@ -125,7 +50,7 @@ fn label_flag(a: &Args) -> Result<Option<Label>> {
 
 /// `tabelion review [--label X] [--from SOURCE]`: on a terminal the interactive session
 /// ([`crate::review_session`]), otherwise the list; plus `list`, `session`, `accept`, `reject`,
-/// `accept-all`, `clear-rejected`.
+/// `accept-all`, `clear-rejected`, `clear-attribution`.
 pub async fn review(dir: &Path, a: &Args) -> Result<()> {
     match a.arg(1) {
         None if crate::review_session::on_terminal() => {
@@ -136,16 +61,18 @@ pub async fn review(dir: &Path, a: &Args) -> Result<()> {
         Some("session") => crate::review_session::session(dir, a, 2).await,
         Some("accept") => accept(dir, a).await,
         Some("reject") => reject(dir, a).await,
-        Some("accept-all") => accept_all(dir, a).await,
+        Some("accept-all") => bulk(dir, a, true).await,
+        Some("reject-all") => bulk(dir, a, false).await,
         Some("clear-rejected") => clear_rejected(dir, a).await,
+        Some("clear-attribution") => clear_attribution(dir, a).await,
         Some(other) => Err(usage(format!(
-            "unknown review action {other:?}: use list, session, accept, reject, accept-all or clear-rejected"
+            "unknown review action {other:?}: use list, session, accept, reject, accept-all, reject-all, clear-rejected or clear-attribution"
         ))),
     }
 }
 
 async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
-    a.only(&["label", "from"], max_pos)?;
+    a.only(&["label", "from", "by-label"], max_pos)?;
     let label = label_flag(a)?;
     let cfg = config(dir)?;
     let v = open_vault(dir).await?;
@@ -159,10 +86,14 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         .filter_map(|m| m.content.as_deref())
         .collect();
     let all = pending(st);
-    let shown: Vec<&&Memory> = all
+    let mut shown: Vec<&&Memory> = all
         .iter()
         .filter(|m| matches(m, label.as_ref(), a.flag("from")))
         .collect();
+    let by_label = a.has("by-label");
+    if by_label {
+        shown.sort_by_key(|m| group_rank(&group_of(&m.labels)));
+    }
     if shown.is_empty() {
         println!(
             "Nothing waiting for review{}.",
@@ -178,7 +109,7 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         .iter()
         .map(|m| {
             let text = m.content.as_deref().unwrap_or("");
-            vec![
+            let mut row = vec![
                 short(&m.id),
                 labels_str(&m.labels),
                 display_source(&cfg, m),
@@ -189,19 +120,38 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
                     String::new()
                 },
                 excerpt(text, 60),
-            ]
+            ];
+            if by_label {
+                row.insert(0, group_of(&m.labels));
+            }
+            row
         })
         .collect();
-    table(
-        &["ID", "SUGGESTED LABELS", "FROM", "CONF", "", "TEXT"],
-        &rows,
-    );
+    if by_label {
+        table(
+            &[
+                "GROUP",
+                "ID",
+                "SUGGESTED LABELS",
+                "FROM",
+                "CONF",
+                "",
+                "TEXT",
+            ],
+            &rows,
+        );
+    } else {
+        table(
+            &["ID", "SUGGESTED LABELS", "FROM", "CONF", "", "TEXT"],
+            &rows,
+        );
+    }
     println!(
         "{}",
         dim(&format!(
             "{} waiting. dup? = close to something you already accepted.\n\
              On a terminal `tabelion review` goes through them one key each (a/r/l/s/q).\n\
-             tabelion review accept <id> [--labels a,b] · tabelion review reject <id> · tabelion review accept-all --label X",
+             tabelion review accept <id> [--labels a,b] · tabelion review reject <id> · tabelion review accept-all|reject-all --label X",
             shown.len()
         ))
     );
@@ -260,10 +210,14 @@ async fn reject(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn accept_all(dir: &Path, a: &Args) -> Result<()> {
+/// `review accept-all|reject-all --label X [--from S] [--yes]`: a whole label group at once.
+async fn bulk(dir: &Path, a: &Args, accept: bool) -> Result<()> {
     a.only(&["label", "from", "yes"], 2)?;
+    let verb = if accept { "accept" } else { "reject" };
     let label = label_flag(a)?.ok_or_else(|| {
-        usage("accept-all needs --label X (accepts every proposal carrying that label)")
+        usage(format!(
+            "{verb}-all needs --label X ({verb}s every proposal carrying that label)"
+        ))
     })?;
     let ids: Vec<tabelion_core::MemoryId> = {
         let cfg = config(dir)?;
@@ -284,30 +238,56 @@ async fn accept_all(dir: &Path, a: &Args) -> Result<()> {
     if !a.has("yes") {
         if !std::io::stdin().is_terminal() {
             bail!(
-                "accepting {} memories at once; add --yes to confirm",
+                "{} {} memories at once; add --yes to confirm",
+                if accept { "accepting" } else { "rejecting" },
                 ids.len()
             );
         }
         eprint!(
-            "Accept {} proposals labelled {}? Agents with a grant on it can then read them. [y/N] ",
+            "{} {} proposals labelled {}? {} [y/N] ",
+            if accept { "Accept" } else { "Reject" },
             ids.len(),
-            label.as_str()
+            label.as_str(),
+            if accept {
+                "Agents with a grant on it can then read them."
+            } else {
+                "Their text is destroyed and imports skip them."
+            }
         );
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("Nothing accepted.");
+            println!("Nothing {}.", if accept { "accepted" } else { "rejected" });
             return Ok(());
         }
     }
     let mut owner = Owner::open(dir).await?;
     for id in &ids {
-        owner.call(json!({"op": "accept", "memory_id": id})).await?;
+        owner.call(json!({"op": verb, "memory_id": id})).await?;
     }
     println!(
-        "Accepted {} proposals labelled {}.",
+        "{} {} proposals labelled {}.",
+        if accept { "Accepted" } else { "Rejected" },
         ids.len(),
         label.as_str()
+    );
+    Ok(())
+}
+
+/// `review clear-attribution`: forget whose each import source is (SPEC-05b review); the next
+/// import asks again about flagged conversations.
+async fn clear_attribution(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["yes"], 2)?;
+    if !a.has("yes") && !std::io::stdin().is_terminal() {
+        bail!("the next import will ask again whose each flagged conversation is; add --yes to confirm");
+    }
+    let r = Owner::open(dir)
+        .await?
+        .call(json!({"op": "clear_attribution"}))
+        .await?;
+    println!(
+        "Cleared {} attribution decisions; the next import asks again.",
+        r["cleared"]
     );
     Ok(())
 }

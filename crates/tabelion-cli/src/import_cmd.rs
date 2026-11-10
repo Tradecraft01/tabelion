@@ -1,0 +1,471 @@
+//! `tabelion import` (SPEC-05, SPEC-05b): an export becomes proposals. Parsing, extraction,
+//! labelling and attribution run here, on the device (a model, if any, is a local one); nothing
+//! is written by this process. Proposals go to the daemon, the single writer.
+//!
+//! Memory sections (the v2 memories file, ChatGPT's saved memories) are the primary source;
+//! conversations, in every export, are read only with `--conversations` (SPEC-05b review). Candidates are grouped by origin; groups that look like
+//! another person ("possibly more than one person") are asked about on a terminal or held back
+//! (`--tag REF=me|other:NAME|roleplay` decides them); only groups that are the owner's are sent.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::json;
+use tabelion_core::import::attribution::{detect, Flag, Group, Tag};
+use tabelion_core::import::extract2::{conversation_candidates, memory_candidates, Extractor};
+use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
+use tabelion_core::import::{
+    self, extract, extract_memories, normalize, Candidate, Layout, Source,
+};
+use tabelion_door::ImportItem;
+
+use crate::adapters::{self, Choice};
+use crate::args::{tilde, usage, Args};
+use crate::client::Owner;
+use crate::keys::{stdin_input, Input};
+use crate::ui::{clean, dim, excerpt, yellow};
+
+/// The extractor in use, and the note to show when it fell back.
+type Chosen = (Box<dyn Extractor>, Option<String>);
+/// One extraction over the chosen extractor.
+type ExtractFn<'a> = dyn FnMut(&dyn Extractor) -> Result<Vec<Candidate>, import::ImportError> + 'a;
+
+/// Candidates per daemon call.
+const BATCH: usize = 500;
+
+fn parse_tags(a: &Args) -> Result<Vec<(String, Tag)>> {
+    a.flag_all("tag")
+        .into_iter()
+        .map(|t| {
+            let (r, v) = t.split_once('=').ok_or_else(|| {
+                usage(format!(
+                    "--tag {t:?}: use REF=me, REF=other:NAME or REF=roleplay"
+                ))
+            })?;
+            let tag = Tag::parse(v)
+                .ok_or_else(|| usage(format!("--tag {t:?}: use me, other:NAME or roleplay")))?;
+            Ok((r.trim().to_owned(), tag))
+        })
+        .collect()
+}
+
+/// The origin a `--tag` reference names: exact, or a unique prefix of ≥ 4 characters.
+fn resolve<'a>(r: &str, origins: &'a [String]) -> Result<&'a String> {
+    if let Some(o) = origins.iter().find(|o| *o == r) {
+        return Ok(o);
+    }
+    let m: Vec<&String> = origins.iter().filter(|o| o.starts_with(r)).collect();
+    match m.as_slice() {
+        [one] if r.len() >= 4 => Ok(one),
+        [] => Err(usage(format!(
+            "--tag {r}: nothing from that conversation in this import"
+        ))),
+        _ => Err(usage(format!(
+            "--tag {r}: matches several; give more characters"
+        ))),
+    }
+}
+
+/// `tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama] [--tag REF=…]…`
+pub async fn import(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["from", "conversations", "extractor", "tag"], 2)?;
+    let path = PathBuf::from(a.need(1, "the export (manifest.json, its folder, or a .zip)")?);
+    let from = a
+        .flag("from")
+        .map(|s| {
+            Source::parse(s).ok_or_else(|| usage(format!("--from {s:?}: use chatgpt or claude")))
+        })
+        .transpose()?;
+    let choice = Choice::parse(a.flag("extractor").unwrap_or("auto"))?;
+    let tags = parse_tags(a)?;
+    let want_conv = a.has("conversations");
+    crate::unlock::config(dir)?;
+
+    let labeler = SensitiveLabeler;
+    // The extractor is chosen on first use (a v1 export never needs one).
+    let ex: RefCell<Option<Chosen>> = RefCell::new(None);
+    let with_ex = |f: &mut ExtractFn<'_>| {
+        let mut slot = ex.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(
+                adapters::extractor(choice)
+                    .map_err(|e| import::ImportError::Zip(format!("{e:#}")))?,
+            );
+        }
+        let (e, _) = slot.as_ref().ok_or(import::ImportError::Unknown)?;
+        f(e.as_ref())
+    };
+    let cands: RefCell<Vec<Candidate>> = RefCell::new(Vec::new());
+    let progress = std::cell::Cell::new(0usize);
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let model_err =
+        |e: tabelion_core::import::extract2::ExtractError| import::ImportError::Zip(e.to_string());
+    let read = import::read_any(
+        &path,
+        from,
+        want_conv,
+        |src, c, v2| {
+            if !v2 {
+                // v1 exports: the deterministic extractor, as in SPEC-05.
+                cands.borrow_mut().extend(extract(&c, src, &labeler));
+                return Ok(());
+            }
+            progress.set(progress.get() + 1);
+            if tty {
+                eprint!("\rExtracting facts from conversation {}…", progress.get());
+            }
+            let v = with_ex(&mut |e| conversation_candidates(&c, e, &labeler).map_err(model_err))?;
+            cands.borrow_mut().extend(v);
+            Ok(())
+        },
+        |m| {
+            let v = with_ex(&mut |e| memory_candidates(&m, e, &labeler).map_err(model_err))?;
+            cands.borrow_mut().extend(v);
+            Ok(())
+        },
+    )
+    .with_context(|| format!("cannot import {}", tilde(&path)))?;
+    if tty && progress.get() > 0 {
+        eprintln!();
+    }
+    let ex = ex.into_inner();
+    let mut cands = cands.into_inner();
+    cands.extend(extract_memories(&read.v1_memories, read.source, &labeler));
+    // Repeats across conversations count once.
+    let mut seen = std::collections::HashSet::new();
+    let found = cands.len();
+    cands.retain(|c| seen.insert(normalize(&c.text)));
+    let repeats = found - cands.len();
+
+    describe_read(&read, want_conv);
+    if let Some((e, warning)) = &ex {
+        println!("Extractor: {}.", e.id());
+        if let Some(w) = warning {
+            eprintln!("{} {w}", yellow("note:"));
+        }
+    }
+    if cands.is_empty() {
+        println!("Nothing in it looks like a fact about you; nothing was added.");
+        return Ok(());
+    }
+
+    // Attribution: group by origin, flag incompatible identity facts, apply the owner's tags.
+    let mut order: Vec<String> = Vec::new();
+    let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, c) in cands.iter().enumerate() {
+        let o = c.origin_ref();
+        if !by.contains_key(&o) {
+            order.push(o.clone());
+        }
+        by.entry(o).or_default().push(i);
+    }
+    let groups: Vec<Group<'_>> = order
+        .iter()
+        .map(|o| Group {
+            origin: o.clone(),
+            is_memories: o.starts_with("memories/"),
+            facts: by[o].iter().map(|&i| cands[i].text.as_str()).collect(),
+        })
+        .collect();
+    let flags = detect(&groups);
+    // Decisions made in an earlier import (or review `t`) apply without asking again.
+    let mut owner = Owner::open(dir).await?;
+    let mut decided: HashMap<String, Tag> = stored_decisions(&mut owner, &order).await?;
+    let remembered = decided.len();
+    let mut fresh: Vec<(String, Tag)> = Vec::new();
+    for (r, t) in &tags {
+        let o = resolve(r, &order)?.clone();
+        decided.insert(o.clone(), t.clone());
+        fresh.push((o, t.clone()));
+    }
+    let undecided: Vec<&Flag> = flags
+        .iter()
+        .filter(|f| !decided.contains_key(&f.origin))
+        .collect();
+    if !undecided.is_empty() && crate::review_session::on_terminal() {
+        let mut input = stdin_input();
+        for f in &undecided {
+            if let Some(t) = ask(f, &by[&f.origin], &cands, input.as_mut())? {
+                decided.insert(f.origin.clone(), t.clone());
+                fresh.push((f.origin.clone(), t));
+            }
+        }
+    }
+    save_decisions(&mut owner, &fresh).await?;
+    let flagged: std::collections::HashSet<&str> =
+        flags.iter().map(|f| f.origin.as_str()).collect();
+    let (mut send, mut held, mut others, mut roleplay) =
+        (Vec::new(), Vec::new(), Vec::new(), 0usize);
+    for o in &order {
+        match decided.get(o) {
+            Some(Tag::Me) => send.extend(by[o].iter().copied()),
+            Some(Tag::Other(name)) => others.push((o.clone(), name.clone(), by[o].len())),
+            Some(Tag::RolePlay) => roleplay += by[o].len(),
+            None if flagged.contains(o.as_str()) => held.push(o.clone()),
+            None => send.extend(by[o].iter().copied()),
+        }
+    }
+
+    let mut proposed_labels: Vec<String> = Vec::new();
+    let (mut proposed, mut known, mut rejected) = (0usize, 0usize, 0usize);
+    if !send.is_empty() {
+        for chunk in send.chunks(BATCH) {
+            let items: Vec<ImportItem> = chunk
+                .iter()
+                .map(|&i| {
+                    let c = &cands[i];
+                    ImportItem {
+                        content: c.text.clone(),
+                        labels: c.labels.clone(),
+                        source: c.provenance_source(),
+                        origin_ref: Some(c.origin_ref()),
+                        ts: c.message_ts,
+                        confidence: c.confidence,
+                        derivation: (c.derivation != extract::DERIVATION)
+                            .then(|| c.derivation.clone()),
+                    }
+                })
+                .collect();
+            let r = owner.call(json!({"op": "import", "items": items})).await?;
+            proposed += r["proposed"].as_array().map_or(0, Vec::len);
+            known += r["duplicates"].as_u64().unwrap_or(0) as usize;
+            rejected += r["rejected"].as_u64().unwrap_or(0) as usize;
+        }
+        proposed_labels = send.iter().map(|&i| group_of(&cands[i].labels)).collect();
+    }
+    println!(
+        "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
+    );
+    summary(&flags, &held, &others, roleplay, &by, &path, want_conv);
+    if remembered > 0 {
+        println!(
+            "{}",
+            dim(&format!(
+                "{remembered} source(s) decided in an earlier import were not asked about again (ask again: tabelion review clear-attribution --yes)."
+            ))
+        );
+    }
+    if proposed > 0 {
+        let mut count: BTreeMap<(usize, String), usize> = BTreeMap::new();
+        for g in proposed_labels {
+            *count.entry(group_rank(&g)).or_default() += 1;
+        }
+        let sensitive: Vec<String> = count
+            .iter()
+            .filter(|((rank, _), _)| *rank < tabelion_core::import::sensitivity::SENSITIVE.len())
+            .map(|((_, g), n)| format!("{n} {g}"))
+            .collect();
+        if !sensitive.is_empty() {
+            println!(
+                "Sensitive: {}. Review them by group: tabelion review",
+                sensitive.join(", ")
+            );
+        }
+        println!("None of them is visible to any agent until you accept it: tabelion review");
+    }
+    Ok(())
+}
+
+/// Attribution decisions stored for these origins (SPEC-05b review).
+async fn stored_decisions(owner: &mut Owner, origins: &[String]) -> Result<HashMap<String, Tag>> {
+    let mut out = HashMap::new();
+    for chunk in origins.chunks(BATCH) {
+        let r = owner
+            .call(json!({"op": "attribution_get", "origins": chunk}))
+            .await?;
+        let Some(m) = r["decisions"].as_object() else {
+            continue;
+        };
+        for (o, d) in m {
+            let tag = match d["tag"].as_str() {
+                Some("me") => Tag::Me,
+                Some("roleplay") => Tag::RolePlay,
+                Some("other") => Tag::Other(d["name"].as_str().unwrap_or_default().to_owned()),
+                _ => continue,
+            };
+            out.insert(o.clone(), tag);
+        }
+    }
+    Ok(out)
+}
+
+/// The wire form of a decision.
+pub(crate) fn decision_json(origin: &str, t: &Tag) -> serde_json::Value {
+    match t {
+        Tag::Me => json!({"origin": origin, "tag": "me"}),
+        Tag::RolePlay => json!({"origin": origin, "tag": "roleplay"}),
+        Tag::Other(name) => json!({"origin": origin, "tag": "other", "name": name}),
+    }
+}
+
+/// Persist decisions so a re-import doesn't ask again.
+pub(crate) async fn save_decisions(owner: &mut Owner, d: &[(String, Tag)]) -> Result<()> {
+    for chunk in d.chunks(BATCH) {
+        let v: Vec<serde_json::Value> = chunk.iter().map(|(o, t)| decision_json(o, t)).collect();
+        owner
+            .call(json!({"op": "attribution_set", "decisions": v}))
+            .await?;
+    }
+    Ok(())
+}
+
+fn describe_read(read: &import::ReadAll, want_conv: bool) {
+    match &read.layout {
+        Layout::V1 => {
+            let vendor = match read.source {
+                Source::ChatGpt => "ChatGPT",
+                Source::Claude => "Claude",
+            };
+            let st = &read.stats;
+            let mut parts = Vec::new();
+            if want_conv {
+                parts.push(format!(
+                    "{} conversations, {} of your messages",
+                    st.conversations, st.user_messages
+                ));
+            }
+            if st.memory_entries > 0 {
+                parts.push(format!("{} saved memories", st.memory_entries));
+            } else if !want_conv {
+                parts.push("no saved memories".into());
+            }
+            println!("Read a {vendor} export: {}.", parts.join(", "));
+            if !want_conv {
+                println!(
+                    "{}",
+                    dim("Conversations were not read (secondary source; add --conversations).")
+                );
+            }
+        }
+        Layout::V2(st) => {
+            println!(
+                "Read a Claude export: {} parts ({} opened, {} not read{}), {} memories file{}{}.",
+                st.parts,
+                st.opened,
+                st.parts - st.opened - st.missing,
+                if st.missing > 0 {
+                    format!(", {} listed but missing", st.missing)
+                } else {
+                    String::new()
+                },
+                st.memory_files,
+                if st.memory_files == 1 { "" } else { "s" },
+                if want_conv {
+                    format!(
+                        ", {} conversations, {} of your messages",
+                        st.conversations, st.user_messages
+                    )
+                } else {
+                    String::new()
+                }
+            );
+            if !want_conv {
+                println!(
+                    "{}",
+                    dim("Conversations were not read (secondary source; add --conversations).")
+                );
+            }
+        }
+    }
+}
+
+fn summary(
+    flags: &[Flag],
+    held: &[String],
+    others: &[(String, String, usize)],
+    roleplay: usize,
+    by: &BTreeMap<String, Vec<usize>>,
+    path: &Path,
+    want_conv: bool,
+) {
+    if !held.is_empty() {
+        println!(
+            "{} {} group(s) held back ({} candidates): possibly more than one person.",
+            yellow("Not imported:"),
+            held.len(),
+            held.iter().map(|o| by[o].len()).sum::<usize>()
+        );
+        for o in held {
+            let why = flags
+                .iter()
+                .find(|f| &f.origin == o)
+                .map(|f| f.reasons.join("; "))
+                .unwrap_or_default();
+            println!("  {}  {}", excerpt(o, 40), clean(&why));
+        }
+        println!(
+            "  Decide, then import again: tabelion import {}{} --tag {}=me|other:NAME|roleplay",
+            tilde(path),
+            if want_conv { " --conversations" } else { "" },
+            excerpt(&held[0], 12).trim_end_matches('…')
+        );
+    }
+    if !others.is_empty() || roleplay > 0 {
+        let mut parts: Vec<String> = others
+            .iter()
+            .map(|(_, name, n)| {
+                format!(
+                    "{n} about {}",
+                    if name.is_empty() {
+                        "another person".to_owned()
+                    } else {
+                        clean(name)
+                    }
+                )
+            })
+            .collect();
+        if roleplay > 0 {
+            parts.push(format!("{roleplay} from role-play"));
+        }
+        println!("Not yours, so not imported: {}.", parts.join(", "));
+    }
+}
+
+/// Ask about one flagged group on the terminal: m me · o another person · p role-play · d later.
+fn ask(f: &Flag, idx: &[usize], cands: &[Candidate], input: &mut dyn Input) -> Result<Option<Tag>> {
+    println!();
+    println!(
+        "{} {} ({} candidates): {}",
+        yellow("Possibly more than one person:"),
+        excerpt(&f.origin, 40),
+        idx.len(),
+        clean(&f.reasons.join("; "))
+    );
+    for &i in idx.iter().take(5) {
+        println!("  · {}", excerpt(&cands[i].text, 100));
+    }
+    if idx.len() > 5 {
+        println!("  · … and {} more", idx.len() - 5);
+    }
+    loop {
+        print!(
+            "{} ",
+            dim("Whose is it? m me · o another person · p role-play · d decide later")
+        );
+        std::io::stdout().flush()?;
+        match input.key()? {
+            Some(b'm' | b'M') => {
+                println!("me");
+                return Ok(Some(Tag::Me));
+            }
+            Some(b'o' | b'O') => {
+                print!("o\nTheir name (optional): ");
+                std::io::stdout().flush()?;
+                let name = input.line()?.unwrap_or_default();
+                return Ok(Some(Tag::Other(name.chars().take(64).collect())));
+            }
+            Some(b'p' | b'P') => {
+                println!("role-play");
+                return Ok(Some(Tag::RolePlay));
+            }
+            Some(b'd' | b'D' | b'q' | 0x03 | 0x04 | 0x1b) | None => {
+                println!("later");
+                return Ok(None);
+            }
+            _ => println!(),
+        }
+    }
+}

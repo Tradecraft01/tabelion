@@ -161,16 +161,27 @@ tabelion list --pending
 
 ## 6b. Bring in what ChatGPT or Claude learned
 
-Download your data export (ChatGPT: *Settings → Data controls → Export data*; Claude: *Settings → Privacy → Export data*). You get a `.zip` by email. Then:
+Download your data export (ChatGPT: *Settings → Data controls → Export data*; Claude: *Settings → Privacy → Export data*). ChatGPT sends one `.zip`. Claude sends a `manifest.json` and several zips (`memories-000`, `conversations-000`, …); keep them in one folder. Then:
 
 ```sh
-tabelion import ~/Downloads/your-export.zip
+tabelion import ~/Downloads/chatgpt-export.zip
+tabelion import ~/Downloads/claude-export          # the folder (or its manifest.json, or a zip of it all)
 tabelion review
 ```
 
-Tabelion reads the export on your Mac, picks out sentences where you said something about yourself ("I prefer…", "my dentist is…", "I work at…") and proposes them with suggested labels. Nothing reaches any agent until you accept it.
+Tabelion reads the export on your Mac and proposes facts about you with suggested labels. By default it reads only what the assistant saved about you: from Claude, **Claude's own summary of you** (the memories file), split into one fact per memory; from ChatGPT, its **saved memories**. Your conversations, from either, are read only if you add `--conversations`, and then only lasting facts you stated about yourself (not "I'm uploading…", today's workout, or text you drafted for someone else):
 
-On a terminal, `tabelion review` goes through them one at a time: each proposal is shown with its suggested labels, and one key decides it: **a** accept, **r** reject (its text is destroyed), **l** accept with other labels (type them, then Return), **s** or space skip, **q** quit. The data is unlocked once for the whole session. `dup?` marks a proposal close to something you already accepted.
+```sh
+tabelion import ~/Downloads/chatgpt-export.zip --conversations
+```
+
+An older Claude export (a single zip with `conversations.json`) has no memories file, so it needs `--conversations`. If a local model is running (`ollama serve`) it does the splitting; otherwise a simpler sentence splitter does, and it tells you. Nothing leaves your Mac either way, and nothing reaches any agent until you accept it.
+
+**Shared accounts.** If a conversation contradicts the rest (another job, another profession), Tabelion asks whose it is: **m** me, **o** another person, **p** role-play, **d** decide later. Only yours are proposed; the others are not imported. Off a terminal they are held back and listed; decide with `--tag c0000004=me` (or `=other:Jordan`, `=roleplay`) and import again. Tabelion remembers each decision (sealed on your Mac, keyed by a hash of the conversation id), so importing the same export again doesn't ask again; the summary still says how many facts were left out and whose. To be asked again: `tabelion review clear-attribution --yes`.
+
+**Sensitive facts** get the labels `pii` (email, phone, address, ID numbers, date of birth), `health`, `finance`, `family` or `contact`, so only an agent granted all of a memory's labels can read it.
+
+On a terminal, `tabelion review` goes through them one at a time, most sensitive group first (`pii`, `health`, `finance`, `family`, `contact`, then the rest). One key decides each: **a** accept, **r** reject (its text is destroyed), **l** accept with other labels (type them, then Return), **A** / **R** accept / reject the rest of the group (then **y**), **t** whose conversation is this (another person or role-play rejects everything waiting from it), **s** or space skip, **q** quit. The data is unlocked once for the whole session. `dup?` marks a proposal close to something you already accepted.
 
 The same decisions as single commands (scripts, or one item):
 
@@ -179,7 +190,9 @@ tabelion review list                        # just the table
 tabelion review accept 3f2a                 # as proposed
 tabelion review accept 8b10 --labels food   # with other labels
 tabelion review reject 51d0                 # its text is destroyed
+tabelion review list --by-label             # the table, grouped
 tabelion review accept-all --label work --yes
+tabelion review reject-all --label pii --yes
 ```
 
 ## 7. Read the record

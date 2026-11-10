@@ -14,6 +14,7 @@
 - Zero-knowledge EU sync, multi-device
 - Imports: Gemini, Copilot; connectors (mail, drive) read-only
 - Personal €6/mo, Family €12/mo (shared spaces, roles)
+- Non-owner material from shared-account imports goes to a separate space (Family). v0.1 drops it before proposal; the import summary reports how many facts and whose (SPEC-05b review)
 - External cryptography review
 - Key epochs: object keys wrapped under per-epoch keys that are destroyed when the epoch ends, so `forget` also holds against disk remnants and old backups (see SECURITY.md, known limitations)
 - Owner channel authentication: peer-credential check on the daemon socket (`getpeereid`/`SO_PEERCRED`) and a per-app token issued by the tray app, so an arbitrary process running as the user can no longer act as the owner (SECURITY.md, known limitations)
