@@ -52,7 +52,7 @@ Your memories
 
 Bring in what other assistants learned
   tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama]
-                       [--tag REF=me|other:NAME|roleplay]...
+                       [--tag REF=me|other:NAME|roleplay]... [--verbose]
                                          a ChatGPT or Claude export: a .zip, conversations.json, or a
                                          Claude manifest.json / its folder / a zip of its parts. The
                                          memories file is read first; conversations only with

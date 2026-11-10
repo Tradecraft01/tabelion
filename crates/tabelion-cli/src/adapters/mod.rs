@@ -5,6 +5,20 @@
 pub mod http;
 pub mod ollama;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// `--verbose`: adapters report per-request counts (sizes, tokens, times; never text).
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(on, Ordering::Relaxed);
+}
+
+/// Is `--verbose` on?
+pub fn verbose() -> bool {
+    VERBOSE.load(Ordering::Relaxed)
+}
+
 use anyhow::Result;
 use tabelion_core::import::extract2::{Extractor, HeuristicExtractor};
 

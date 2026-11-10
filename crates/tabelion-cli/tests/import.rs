@@ -514,3 +514,90 @@ fn a_failed_import_points_at_older_candidates() {
     assert!(err.contains("not reachable"), "{err}");
     assert!(!err.contains("zip:"), "not a zip problem: {err}");
 }
+
+/// A fake Ollama 0.6 on loopback: tags, version, and one fixed fact per generate request
+/// (with Ollama's final token counts).
+fn fake_ollama() -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", l.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut got = Vec::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                got.extend_from_slice(&buf[..n]);
+                let t = String::from_utf8_lossy(&got);
+                if let Some(h) = t.find("\r\n\r\n") {
+                    let len: usize = t[..h]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if got.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&got);
+            let body = if req.starts_with("GET /api/tags") {
+                json!({"models": [{"name": "llama3.2:latest"}]})
+            } else if req.starts_with("GET /api/version") {
+                json!({"version": "0.6.0"})
+            } else {
+                json!({"response": json!({"facts": [{"text": "Alex is vegetarian", "labels": ["health"]}]}).to_string(),
+                       "done": true, "prompt_eval_count": 321, "eval_count": 24})
+            }
+            .to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// `--verbose` reports per-request counts for comparing models (SPEC-08), never text.
+#[test]
+fn verbose_reports_token_counts_per_request() {
+    let e = Env::new();
+    e.init();
+    let o = e
+        .cmd()
+        .args([
+            "import",
+            &v2("export"),
+            "--extractor",
+            "ollama",
+            "--verbose",
+        ])
+        .env("TABELION_OLLAMA_URL", fake_ollama())
+        .output()
+        .expect("run");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{out}\n{err}");
+    let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("ollama ")).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the fixture's memories file (890 chars) is one chunk: {err}"
+    );
+    assert!(
+        lines[0].contains("request 1/")
+            && lines[0].contains("prompt 321 tokens, 24 tokens out (cap "),
+        "{err}"
+    );
+    assert!(!err.contains("vegetarian"), "counts only, no text: {err}");
+    assert!(
+        out.contains("1 candidate memories proposed"),
+        "merged, no duplicates: {out}"
+    );
+}

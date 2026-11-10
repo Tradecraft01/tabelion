@@ -4,7 +4,7 @@
 //! untrusted: the core keeps only facts grounded in the source text and known labels.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -12,12 +12,29 @@ use tabelion_core::import::extract2::{is_draft, is_roleplay, ExtractError, Extra
 use tabelion_core::import::{Conversation, Role};
 use tabelion_core::Label;
 
-use super::http::Base;
+use super::http::{Base, Flow};
 
 /// Default server.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:11434";
 /// User text sent per conversation (the rest is cut).
 const MAX_CONV_CHARS: usize = 12_000;
+/// Input per request: about 300 tokens, so each answer is small and its cap tight. Memories
+/// are sent a paragraph or two at a time, conversations a few messages at a time.
+const CHUNK_CHARS: usize = 1_200;
+/// Bounds of the per-request output cap (`num_predict`), in tokens.
+const MIN_PREDICT: usize = 192;
+const MAX_PREDICT: usize = 768;
+/// Labels the model may use (the schema's enum).
+const LABELS: [&str; 8] = [
+    "work",
+    "family",
+    "health",
+    "finance",
+    "contact",
+    "preferences",
+    "projects",
+    "pii",
+];
 /// Budget of one generate request: the first call loads the model (30–60 s or more on a
 /// laptop), later ones are quicker.
 const GENERATE_DEADLINE: Duration = Duration::from_secs(300);
@@ -49,6 +66,181 @@ pub struct Ollama {
     model: String,
     /// The note "loading the model" was shown.
     warned: AtomicBool,
+    /// The server takes a JSON schema as `format` (Ollama ≥ 0.5), else plain `"json"`.
+    schema: bool,
+}
+
+/// Output cap for an input of `chars` characters: about twice its tokens (facts copy the
+/// wording, plus the JSON around them), within [`MIN_PREDICT`, `MAX_PREDICT`].
+pub fn predict_cap(chars: usize) -> usize {
+    (chars / 4 * 2 + 96).clamp(MIN_PREDICT, MAX_PREDICT)
+}
+
+/// Does `version` (`0.5.7`, `0.12.3-rc1`) take a JSON schema as `format` (≥ 0.5)?
+fn schema_supported(version: &str) -> bool {
+    let mut it = version
+        .trim_start_matches('v')
+        .split(['.', '-'])
+        .map(|p| p.parse::<u64>().unwrap_or(0));
+    let (major, minor) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+    (major, minor) >= (0, 5)
+}
+
+/// The JSON schema of an answer: `{"facts":[{"text","labels":[…]}]}`.
+fn answer_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"facts": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "labels": {"type": "array", "items": {"type": "string", "enum": LABELS}}
+            },
+            "required": ["text", "labels"]
+        }}},
+        "required": ["facts"]
+    })
+}
+
+/// Split `text` into pieces of at most `max` characters at sentence ends (`. `, `! `, `? `,
+/// new lines), hard-cutting only a sentence longer than `max`.
+fn split_sentences(text: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut sentence = String::new();
+    let flush_sentence = |sentence: &mut String, cur: &mut String, out: &mut Vec<String>| {
+        if cur.chars().count() + sentence.chars().count() > max && !cur.trim().is_empty() {
+            out.push(std::mem::take(cur).trim().to_owned());
+        }
+        while sentence.chars().count() > max {
+            let head: String = sentence.chars().take(max).collect();
+            let rest: String = sentence.chars().skip(max).collect();
+            out.push(head.trim().to_owned());
+            *sentence = rest;
+        }
+        cur.push_str(sentence);
+        sentence.clear();
+    };
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        sentence.push(*c);
+        let end = matches!(c, '.' | '!' | '?')
+            && chars.get(i + 1).is_none_or(|n| n.is_whitespace())
+            || *c == '\n';
+        if end {
+            flush_sentence(&mut sentence, &mut cur, &mut out);
+        }
+    }
+    flush_sentence(&mut sentence, &mut cur, &mut out);
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_owned());
+    }
+    out
+}
+
+/// Is this paragraph only a heading (`**Work context**`, `# Notes`)?
+fn is_heading(p: &str) -> bool {
+    let t = p.trim();
+    !t.contains('\n')
+        && t.chars().count() <= 80
+        && (t.starts_with('#') || (t.starts_with("**") && t.ends_with("**")))
+}
+
+/// The memories prose in request-sized pieces: whole paragraphs (a heading stays with the
+/// paragraph after it), packed up to `max` characters; a longer paragraph is split at
+/// sentence ends.
+pub fn memory_chunks(prose: &str, max: usize) -> Vec<String> {
+    let mut paras: Vec<String> = Vec::new();
+    let mut heading = String::new();
+    for p in prose.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+        if is_heading(p) {
+            heading = format!("{heading}{p}\n");
+            continue;
+        }
+        paras.push(format!("{heading}{p}"));
+        heading.clear();
+    }
+    pack(paras, max)
+}
+
+/// Pack pieces into chunks of at most `max` characters (a piece longer than `max` is split at
+/// sentence ends).
+fn pack(pieces: Vec<String>, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for p in pieces {
+        let parts = if p.chars().count() > max {
+            split_sentences(&p, max)
+        } else {
+            vec![p]
+        };
+        for part in parts {
+            if !cur.is_empty() && cur.chars().count() + 2 + part.chars().count() > max {
+                out.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push_str("\n\n");
+            }
+            cur.push_str(&part);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Tracks the streamed answer: is it still our JSON, and has the value closed?
+#[derive(Default)]
+struct JsonWatch {
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    complete: bool,
+    /// Not JSON from the first character.
+    bad: bool,
+}
+
+impl JsonWatch {
+    fn push(&mut self, s: &str) {
+        for c in s.chars() {
+            if self.complete || self.bad {
+                return;
+            }
+            if !self.started {
+                match c {
+                    c if c.is_whitespace() => continue,
+                    '{' | '[' => {
+                        self.started = true;
+                        self.depth = 1;
+                    }
+                    _ => self.bad = true,
+                }
+                continue;
+            }
+            if self.in_string {
+                match (self.escaped, c) {
+                    (true, _) => self.escaped = false,
+                    (false, '\\') => self.escaped = true,
+                    (false, '"') => self.in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => self.in_string = true,
+                '{' | '[' => self.depth += 1,
+                '}' | ']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        self.complete = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Ollama's own error message from a non-200 reply (`{"error": "..."}`), cleaned for a terminal.
@@ -102,20 +294,56 @@ impl Ollama {
                 .next()
                 .context("Ollama has no model installed (`ollama pull llama3.2`)")?,
         };
+        // A JSON schema as `format` needs Ollama ≥ 0.5; older ones get "json".
+        let schema = base
+            .call("GET", "/api/version", None, TAGS_DEADLINE)
+            .ok()
+            .filter(|(s, _)| *s == 200)
+            .and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["version"].as_str().map(schema_supported))
+            .unwrap_or(false);
         Ok(Self {
             base,
             model,
             warned: AtomicBool::new(false),
+            schema,
         })
     }
 
-    fn ask(&self, prompt: String) -> Result<Vec<Fact>, ExtractError> {
+    /// One request per chunk; facts merged in order, repeats dropped.
+    fn ask_chunks(&self, prompt: &str, chunks: &[String]) -> Result<Vec<Fact>, ExtractError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            for f in self.ask(
+                format!("{prompt}{c}\n>>>"),
+                c.chars().count(),
+                (i + 1, chunks.len()),
+            )? {
+                if seen.insert(tabelion_core::import::normalize(&f.text)) {
+                    out.push(f);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// One streamed request with an output cap sized to the input. Stops reading as soon as
+    /// the JSON answer closes; aborts (dropping the connection, so Ollama stops generating)
+    /// when the output passes the cap or isn't our JSON.
+    fn ask(
+        &self,
+        prompt: String,
+        input_chars: usize,
+        (nth, of): (usize, usize),
+    ) -> Result<Vec<Fact>, ExtractError> {
+        let cap = predict_cap(input_chars);
         let body = json!({
             "model": self.model,
             "prompt": prompt,
-            "stream": false,
-            "format": "json",
-            "options": {"temperature": 0}
+            "stream": true,
+            "format": if self.schema { answer_schema() } else { json!("json") },
+            "options": {"temperature": 0, "num_predict": cap}
         });
         if !self.warned.swap(true, Ordering::Relaxed) {
             eprintln!(
@@ -123,30 +351,81 @@ impl Ollama {
                 self.model
             );
         }
-        let (status, out) = self
+        let started = Instant::now();
+        let mut text = String::new();
+        let mut watch = JsonWatch::default();
+        let (mut tokens, mut prompt_tokens, mut eval) = (0usize, None, None);
+        let mut runaway = false;
+        let mut on_line = |line: &[u8]| -> anyhow::Result<Flow> {
+            let v: Value = serde_json::from_slice(line)
+                .map_err(|_| anyhow::anyhow!("Ollama: a streamed line is not JSON"))?;
+            if let Some(e) = v["error"].as_str() {
+                anyhow::bail!(
+                    "Ollama: {}",
+                    e.chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect::<String>()
+                );
+            }
+            if let Some(t) = v["response"].as_str().filter(|t| !t.is_empty()) {
+                tokens += 1;
+                text.push_str(t);
+                watch.push(t);
+            }
+            if v["done"].as_bool() == Some(true) {
+                prompt_tokens = v["prompt_eval_count"].as_u64();
+                eval = v["eval_count"].as_u64();
+                return Ok(Flow::Stop);
+            }
+            if watch.complete {
+                return Ok(Flow::Stop);
+            }
+            if watch.bad || tokens > cap {
+                runaway = true;
+                return Ok(Flow::Stop);
+            }
+            Ok(Flow::Continue)
+        };
+        let reply = self
             .base
-            .call(
+            .stream(
                 "POST",
                 "/api/generate",
                 Some(body.to_string().as_bytes()),
                 GENERATE_DEADLINE,
+                &mut on_line,
             )
             .map_err(|e| ExtractError::Model(format!("Ollama: {e:#}")))?;
-        if status == 404 {
-            return Err(ExtractError::Model(format!(
-                "Ollama has no model {:?} (install it: ollama pull {}; or use --extractor heuristic)",
-                self.model, self.model
-            )));
-        }
-        if status != 200 {
+        if let Some((status, out)) = reply {
+            if status == 404 {
+                return Err(ExtractError::Model(format!(
+                    "Ollama has no model {:?} (install it: ollama pull {}; or use --extractor heuristic)",
+                    self.model, self.model
+                )));
+            }
             return Err(ExtractError::Model(format!(
                 "Ollama answered {status}{}",
                 server_error(&out).map_or(String::new(), |e| format!(": {e}"))
             )));
         }
-        let v: Value = serde_json::from_slice(&out)
-            .map_err(|_| ExtractError::Model("Ollama: reply is not JSON".into()))?;
-        Ok(parse_facts(v["response"].as_str().unwrap_or("")))
+        let produced = eval.map_or(tokens, |e| e as usize).max(tokens);
+        if super::verbose() {
+            // Counts only, never text (logging rule).
+            eprintln!(
+                "ollama {}: request {nth}/{of}: {input_chars} chars in, prompt {} tokens, {produced} tokens out (cap {cap}), {:.1} s{}",
+                self.model,
+                prompt_tokens.map_or("?".into(), |p| p.to_string()),
+                started.elapsed().as_secs_f64(),
+                if runaway { ", aborted" } else if watch.complete && eval.is_none() { ", stopped at the end of the JSON" } else { "" }
+            );
+        }
+        if runaway || !watch.complete {
+            return Err(ExtractError::Model(format!(
+                "the model produced {produced} tokens without a valid answer; try a larger model (ollama pull llama3.1:8b) or --extractor heuristic"
+            )));
+        }
+        Ok(parse_facts(&text))
     }
 }
 
@@ -208,31 +487,37 @@ impl Extractor for Ollama {
     }
 
     fn split_memories(&self, prose: &str) -> Result<Vec<Fact>, ExtractError> {
-        self.ask(format!("{MEMORIES_PROMPT}{prose}\n>>>"))
+        self.ask_chunks(MEMORIES_PROMPT, &memory_chunks(prose, CHUNK_CHARS))
     }
 
     fn conversation_facts(&self, conv: &Conversation) -> Result<Vec<Fact>, ExtractError> {
         if is_roleplay(conv) {
             return Ok(Vec::new());
         }
-        let mut text = String::new();
-        let mut ts = 0;
+        let mut msgs: Vec<String> = Vec::new();
+        let (mut total, mut ts) = (0usize, 0);
         for m in conv
             .messages
             .iter()
             .filter(|m| m.role == Role::User && !is_draft(&m.text))
         {
-            if text.len() + m.text.len() > MAX_CONV_CHARS {
+            if total + m.text.len() > MAX_CONV_CHARS {
                 break;
             }
+            total += m.text.len();
             ts = ts.max(m.ts);
-            text.push_str(&m.text);
-            text.push_str("\n---\n");
+            if !m.text.trim().is_empty() {
+                msgs.push(m.text.trim().to_owned());
+            }
         }
-        if text.trim().is_empty() {
+        if msgs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut facts = self.ask(format!("{CONVERSATION_PROMPT}{text}>>>"))?;
+        let chunks: Vec<String> = pack(msgs, CHUNK_CHARS)
+            .into_iter()
+            .map(|c| c.replace("\n\n", "\n---\n"))
+            .collect();
+        let mut facts = self.ask_chunks(CONVERSATION_PROMPT, &chunks)?;
         for f in &mut facts {
             f.confidence = 0.6;
             f.ts = ts;
@@ -249,68 +534,125 @@ mod tests {
     use tabelion_core::import::sensitivity::SensitiveLabeler;
     use tabelion_core::import::v2::MemoryFile;
 
-    /// A fake Ollama on a loopback port: `/api/tags` lists one model, `/api/generate` answers
-    /// `reply` (and records the prompt).
-    fn fake(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
-        fake_with(reply, Duration::ZERO, 200)
+    /// How the fake answers `/api/generate`.
+    #[derive(Clone)]
+    enum Gen {
+        /// One NDJSON line `{"response": reply, "done": true}` after `delay`, or `status`.
+        Reply(&'static str, Duration, u16),
+        /// Chunked stream of tokens that never ends (until the client hangs up).
+        Forever(&'static str, &'static str),
+        /// Per request: the reply computed from the prompt.
+        Per(fn(&str) -> String),
     }
 
-    /// As [`fake`], but `/api/generate` waits `delay` (a model loading) and answers `status`.
+    /// Read one HTTP request (head + Content-Length body).
+    fn read_request(s: &mut std::net::TcpStream) -> String {
+        let mut buf = vec![0u8; 1 << 20];
+        let mut got = Vec::new();
+        loop {
+            let n = s.read(&mut buf).unwrap_or(0);
+            got.extend_from_slice(&buf[..n]);
+            let txt = String::from_utf8_lossy(&got);
+            if let Some(h) = txt.find("\r\n\r\n") {
+                let len: usize = txt[..h]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if got.len() >= h + 4 + len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    /// A fake Ollama (0.6.0) on a loopback port: `/api/tags` lists one model, `/api/version`
+    /// answers, `/api/generate` per `gen` (each request body is sent to the receiver).
+    fn fake_gen(gen: Gen) -> (String, std::sync::mpsc::Receiver<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", l.local_addr().expect("addr"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let req = read_request(&mut s);
+                let plain = |s: &mut std::net::TcpStream, code: u16, body: String| {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                };
+                if req.starts_with("GET /api/tags") {
+                    plain(
+                        &mut s,
+                        200,
+                        r#"{"models":[{"name":"llama3.2:latest"}]}"#.into(),
+                    );
+                    continue;
+                }
+                if req.starts_with("GET /api/version") {
+                    plain(&mut s, 200, r#"{"version":"0.6.0"}"#.into());
+                    continue;
+                }
+                let _ = tx.send(req.clone());
+                match gen.clone() {
+                    Gen::Reply(reply, delay, 200) => {
+                        std::thread::sleep(delay);
+                        plain(
+                            &mut s,
+                            200,
+                            json!({"response": reply, "done": true}).to_string(),
+                        );
+                    }
+                    Gen::Reply(_, delay, status) => {
+                        std::thread::sleep(delay);
+                        plain(
+                            &mut s,
+                            status,
+                            json!({"error": "model \"llama3.2\" not found, try pulling it first"})
+                                .to_string(),
+                        );
+                    }
+                    Gen::Per(f) => plain(
+                        &mut s,
+                        200,
+                        json!({"response": f(&req), "done": true}).to_string(),
+                    ),
+                    Gen::Forever(first, tok) => {
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        );
+                        let mut word = first;
+                        loop {
+                            let line = json!({"response": word, "done": false}).to_string() + "\n";
+                            if write!(s, "{:x}\r\n{line}\r\n", line.len()).is_err() {
+                                break;
+                            }
+                            word = tok;
+                        }
+                    }
+                }
+            }
+        });
+        (url, rx)
+    }
+
+    fn fake(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        fake_gen(Gen::Reply(reply, Duration::ZERO, 200))
+    }
+
     fn fake_with(
         reply: &'static str,
         delay: Duration,
         status: u16,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let url = format!("http://{}", l.local_addr().expect("addr"));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for s in l.incoming().take(2) {
-                let mut s = s.expect("conn");
-                let mut buf = vec![0u8; 1 << 20];
-                let mut got = Vec::new();
-                loop {
-                    let n = s.read(&mut buf).expect("read");
-                    got.extend_from_slice(&buf[..n]);
-                    let txt = String::from_utf8_lossy(&got);
-                    if let Some(h) = txt.find("\r\n\r\n") {
-                        let len: usize = txt[..h]
-                            .lines()
-                            .find_map(|l| l.strip_prefix("Content-Length: "))
-                            .and_then(|v| v.trim().parse().ok())
-                            .unwrap_or(0);
-                        if got.len() >= h + 4 + len {
-                            break;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-                let req = String::from_utf8_lossy(&got).into_owned();
-                let (code, body) = if req.starts_with("GET /api/tags") {
-                    (200, r#"{"models":[{"name":"llama3.2:latest"}]}"#.to_owned())
-                } else {
-                    let _ = tx.send(req);
-                    std::thread::sleep(delay);
-                    if status == 200 {
-                        (200, json!({"response": reply, "done": true}).to_string())
-                    } else {
-                        (
-                            status,
-                            json!({"error": "model \"llama3.2\" not found, try pulling it first"})
-                                .to_string(),
-                        )
-                    }
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        (url, rx)
+        fake_gen(Gen::Reply(reply, delay, status))
     }
 
     #[test]
@@ -402,5 +744,115 @@ mod tests {
         let e = o.split_memories("Alex is vegetarian.").expect_err("404");
         let msg = e.to_string();
         assert!(msg.contains("ollama pull llama3.2:latest"), "{msg}");
+    }
+
+    /// FRICTION 2026-11-10: llama3.2 generated 11,585 tokens without stopping. A stream that
+    /// never ends is cut at the cap, in well under a second, with the new message.
+    #[test]
+    fn a_runaway_generation_is_aborted_at_the_cap() {
+        let (url, prompts) = fake_gen(Gen::Forever(r#"{"facts":[{"text":"Alex"#, " and"));
+        let o = Ollama::at(&url, None).expect("connect");
+        assert!(o.schema, "0.6.0 takes a schema");
+        let t = Instant::now();
+        let e = o
+            .split_memories("Alex is vegetarian.")
+            .expect_err("runaway");
+        let msg = e.to_string();
+        let cap = predict_cap("Alex is vegetarian.".len());
+        assert!(
+            msg.contains(&format!(
+                "the model produced {} tokens without a valid answer",
+                cap + 1
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("ollama pull llama3.1:8b") && msg.contains("--extractor heuristic"));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        // The request carried the cap, the schema and streaming.
+        let req = prompts.recv().expect("req");
+        let body: Value =
+            serde_json::from_str(&req[req.find("\r\n\r\n").expect("body") + 4..]).expect("json");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["options"]["num_predict"], cap);
+        assert_eq!(body["options"]["temperature"], 0);
+        assert_eq!(body["format"]["required"][0], "facts");
+    }
+
+    #[test]
+    fn output_that_is_not_json_is_aborted_at_once() {
+        let (url, _) = fake_gen(Gen::Forever("Sure! Here are", " the facts"));
+        let o = Ollama::at(&url, None).expect("connect");
+        let e = o
+            .split_memories("Alex is vegetarian.")
+            .expect_err("not json");
+        assert!(
+            e.to_string()
+                .contains("the model produced 1 tokens without a valid answer"),
+            "{e}"
+        );
+    }
+
+    /// One request per chunk; facts merged across chunks with no duplicates.
+    #[test]
+    fn chunks_are_asked_one_by_one_and_merged() {
+        fn reply(req: &str) -> String {
+            let n = if req.contains("PARAONE") {
+                "one"
+            } else {
+                "two"
+            };
+            json!({"facts": [
+                {"text": "Alex is vegetarian", "labels": ["health"]},
+                {"text": format!("Alex wrote paragraph {n}"), "labels": []}
+            ]})
+            .to_string()
+        }
+        let (url, prompts) = fake_gen(Gen::Per(reply));
+        let o = Ollama::at(&url, None).expect("connect");
+        let filler = "Alex keeps notes about many things in daily life. ".repeat(18);
+        let prose = format!("**Work**\n\nPARAONE {filler}\n\n**Home**\n\nPARATWO {filler}");
+        let chunks = memory_chunks(&prose, CHUNK_CHARS);
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert!(
+            chunks[0].starts_with("**Work**\nPARAONE"),
+            "heading kept with its paragraph"
+        );
+        let facts = o.split_memories(&prose).expect("facts");
+        let texts: Vec<&str> = facts.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Alex is vegetarian",
+                "Alex wrote paragraph one",
+                "Alex wrote paragraph two"
+            ]
+        );
+        assert_eq!(prompts.try_iter().count(), 2, "one request per chunk");
+    }
+
+    #[test]
+    fn chunking_and_caps() {
+        assert_eq!(memory_chunks("", 100), Vec::<String>::new());
+        let long = "One sentence here. ".repeat(20);
+        let c = memory_chunks(&long, 100);
+        assert!(
+            c.len() > 1 && c.iter().all(|x| x.chars().count() <= 100),
+            "{c:?}"
+        );
+        assert!(c[0].ends_with('.'), "split at a sentence end: {c:?}");
+        let word = "x".repeat(250);
+        assert!(memory_chunks(&word, 100)
+            .iter()
+            .all(|x| x.chars().count() <= 100));
+        assert_eq!(predict_cap(0), MIN_PREDICT);
+        assert_eq!(predict_cap(100_000), MAX_PREDICT);
+        assert!(predict_cap(CHUNK_CHARS) <= MAX_PREDICT);
+        assert!(schema_supported("0.5.0") && schema_supported("0.12.3-rc1"));
+        assert!(!schema_supported("0.4.7") && !schema_supported("garbage"));
+        let mut w = JsonWatch::default();
+        w.push(r#"  {"facts":[{"text":"a } ] \" {","labels":[]}"#);
+        assert!(!w.complete);
+        w.push("]}");
+        assert!(w.complete && !w.bad);
     }
 }

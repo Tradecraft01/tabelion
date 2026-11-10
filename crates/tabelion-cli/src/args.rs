@@ -39,6 +39,7 @@ const BOOL_FLAGS: &[&str] = &[
     "once",
     "conversations",
     "by-label",
+    "verbose",
 ];
 
 /// A usage mistake: printed as one line plus a pointer to `--help`, exit code 2.

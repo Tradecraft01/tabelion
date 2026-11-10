@@ -122,7 +122,8 @@ async fn waiting(dir: &Path) -> Result<usize> {
 }
 
 async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
-    a.only(&["from", "conversations", "extractor", "tag"], 2)?;
+    a.only(&["from", "conversations", "extractor", "tag", "verbose"], 2)?;
+    adapters::set_verbose(a.has("verbose"));
     let path = PathBuf::from(a.need(1, "the export (manifest.json, its folder, or a .zip)")?);
     let from = a
         .flag("from")

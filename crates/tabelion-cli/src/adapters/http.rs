@@ -66,17 +66,14 @@ impl Base {
         self
     }
 
-    /// One request; returns (status, body). The connection is made within 2 s; the response
-    /// may take up to `deadline` (a model loading on its first call can take a minute).
-    /// Reads block in slices, and a slice that ends with nothing (EAGAIN, a timeout, an
-    /// interrupt) is retried until the deadline.
-    pub fn call(
+    /// Connect, send the request, and return the socket with the deadline.
+    fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
         deadline: Duration,
-    ) -> Result<(u16, Vec<u8>)> {
+    ) -> Result<(TcpStream, Instant)> {
         let until = Instant::now() + deadline;
         let mut s = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2))
             .context("model server not reachable")?;
@@ -94,20 +91,20 @@ impl Base {
         req.extend_from_slice(body);
         s.write_all(&req)
             .context("cannot send to the model server")?;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 64 << 10];
+        Ok((s, until))
+    }
+
+    /// One read under the deadline: `Ok(0)` at end of stream. A slice that ends with nothing
+    /// (EAGAIN on macOS, a timeout, an interrupt) is retried until the deadline.
+    fn read_some(
+        s: &mut TcpStream,
+        buf: &mut [u8],
+        until: Instant,
+        deadline: Duration,
+    ) -> Result<usize> {
         loop {
-            match s.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.len() > MAX_RESPONSE {
-                        bail!(
-                            "the model server's reply is larger than {} MiB",
-                            MAX_RESPONSE >> 20
-                        );
-                    }
-                }
+            match s.read(buf) {
+                Ok(n) => return Ok(n),
                 Err(e) if not_yet(&e) => {
                     if Instant::now() >= until {
                         bail!(
@@ -123,7 +120,167 @@ impl Base {
                 Err(e) => return Err(e).context("reading from the model server"),
             }
         }
+    }
+
+    /// One request; returns (status, body). The connection is made within 2 s; the response
+    /// may take up to `deadline` (a model loading on its first call can take a minute).
+    /// Reads block in slices, and a slice that ends with nothing is retried until the
+    /// deadline.
+    pub fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        deadline: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        let (mut s, until) = self.send(method, path, body, deadline)?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            match Self::read_some(&mut s, &mut buf, until, deadline)? {
+                0 => break,
+                n => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > MAX_RESPONSE {
+                        bail!(
+                            "the model server's reply is larger than {} MiB",
+                            MAX_RESPONSE >> 20
+                        );
+                    }
+                }
+            }
+        }
         parse_response(&raw)
+    }
+
+    /// A streamed request (NDJSON): each complete body line goes to `on_line` as it arrives,
+    /// which may stop the request early ([`Flow::Stop`]: the connection is dropped, so the
+    /// server cancels the work). Returns `Ok(None)` for a 200, or the status and body of any
+    /// other reply. Same deadline rules as [`Base::call`].
+    pub fn stream(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        deadline: Duration,
+        on_line: &mut dyn FnMut(&[u8]) -> Result<Flow>,
+    ) -> Result<Option<(u16, Vec<u8>)>> {
+        let (mut s, until) = self.send(method, path, body, deadline)?;
+        let mut dec = Decoder::default();
+        let mut buf = [0u8; 16 << 10];
+        loop {
+            let n = Self::read_some(&mut s, &mut buf, until, deadline)?;
+            let end = n == 0;
+            dec.feed(&buf[..n])?;
+            if let Some(status) = dec.status.filter(|s| *s != 200) {
+                // An error reply: read it whole.
+                if end || dec.done {
+                    return Ok(Some((status, std::mem::take(&mut dec.body))));
+                }
+                continue;
+            }
+            while let Some(line) = dec.next_line() {
+                if !line.iter().all(u8::is_ascii_whitespace) && on_line(&line)? == Flow::Stop {
+                    return Ok(None);
+                }
+            }
+            if dec.body.len() > MAX_RESPONSE {
+                bail!(
+                    "the model server's reply is larger than {} MiB",
+                    MAX_RESPONSE >> 20
+                );
+            }
+            if end || dec.done {
+                if dec.status.is_none() {
+                    bail!("malformed HTTP response");
+                }
+                if !dec.body.is_empty() {
+                    let rest = std::mem::take(&mut dec.body);
+                    on_line(&rest)?;
+                }
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// What a streaming callback wants next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// Keep reading.
+    Continue,
+    /// Stop now (drop the connection).
+    Stop,
+}
+
+/// Incremental HTTP/1.1 response decoder: head, then a plain or chunked body.
+#[derive(Default)]
+struct Decoder {
+    raw: Vec<u8>,
+    status: Option<u16>,
+    chunked: bool,
+    /// Decoded body bytes not yet handed out as lines.
+    body: Vec<u8>,
+    /// The chunked body ended (last chunk seen).
+    done: bool,
+}
+
+impl Decoder {
+    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.raw.extend_from_slice(bytes);
+        if self.status.is_none() {
+            let Some(end) = self.raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if self.raw.len() > 64 << 10 {
+                    bail!("malformed HTTP response");
+                }
+                return Ok(());
+            };
+            let head = String::from_utf8_lossy(&self.raw[..end]).to_lowercase();
+            self.status = Some(
+                head.split_whitespace()
+                    .nth(1)
+                    .and_then(|c| c.parse().ok())
+                    .context("malformed HTTP status")?,
+            );
+            self.chunked = head.contains("transfer-encoding: chunked");
+            self.raw.drain(..end + 4);
+        }
+        if !self.chunked {
+            self.body.append(&mut self.raw);
+            return Ok(());
+        }
+        while !self.done {
+            let Some(nl) = self.raw.windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let size = usize::from_str_radix(
+                String::from_utf8_lossy(&self.raw[..nl])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+                16,
+            )
+            .context("bad chunk size")?;
+            if size == 0 {
+                self.done = true;
+                break;
+            }
+            if self.raw.len() < nl + 2 + size + 2 {
+                break;
+            }
+            self.body
+                .extend_from_slice(&self.raw[nl + 2..nl + 2 + size]);
+            self.raw.drain(..nl + 2 + size + 2);
+        }
+        Ok(())
+    }
+
+    fn next_line(&mut self) -> Option<Vec<u8>> {
+        let nl = self.body.iter().position(|b| *b == b'\n')?;
+        let mut line: Vec<u8> = self.body.drain(..=nl).collect();
+        line.pop();
+        Some(line)
     }
 }
 
