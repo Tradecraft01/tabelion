@@ -1,9 +1,9 @@
 //! A minimal HTTP/1.1 client for **loopback** model servers only: export text must never leave
 //! the device (NEVER-BREAK §2), so any host other than 127.0.0.1 / ::1 / localhost is refused.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
@@ -12,6 +12,22 @@ use anyhow::{bail, Context, Result};
 pub struct Base {
     host: String,
     addr: SocketAddr,
+    /// Socket timeout of one blocking read; the call retries until its deadline.
+    slice: Duration,
+}
+
+/// Default length of one blocking read before checking the deadline again.
+const READ_SLICE: Duration = Duration::from_secs(5);
+/// Most bytes accepted in a response.
+const MAX_RESPONSE: usize = 64 << 20;
+
+/// A read error that only means "nothing yet": a socket read timeout (EAGAIN/EWOULDBLOCK on
+/// macOS, `TimedOut` elsewhere) or an interrupted call.
+fn not_yet(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
 }
 
 impl Base {
@@ -39,31 +55,74 @@ impl Base {
         Ok(Self {
             host: hostport.to_owned(),
             addr,
+            slice: READ_SLICE,
         })
     }
 
-    /// One request; returns (status, body). `timeout` bounds connect and each read.
+    /// The same server with another read slice (tests).
+    #[cfg(test)]
+    pub fn with_slice(mut self, slice: Duration) -> Self {
+        self.slice = slice.max(Duration::from_millis(1));
+        self
+    }
+
+    /// One request; returns (status, body). The connection is made within 2 s; the response
+    /// may take up to `deadline` (a model loading on its first call can take a minute).
+    /// Reads block in slices, and a slice that ends with nothing (EAGAIN, a timeout, an
+    /// interrupt) is retried until the deadline.
     pub fn call(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
-        timeout: Duration,
+        deadline: Duration,
     ) -> Result<(u16, Vec<u8>)> {
-        let mut s = TcpStream::connect_timeout(&self.addr, timeout.min(Duration::from_secs(2)))
+        let until = Instant::now() + deadline;
+        let mut s = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2))
             .context("model server not reachable")?;
-        s.set_read_timeout(Some(timeout))?;
-        s.set_write_timeout(Some(timeout))?;
+        // connect_timeout may leave the socket non-blocking on some platforms: reads block.
+        s.set_nonblocking(false)?;
+        s.set_read_timeout(Some(self.slice))?;
+        s.set_write_timeout(Some(Duration::from_secs(10)))?;
         let body = body.unwrap_or_default();
-        write!(
-            s,
+        let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.host,
             body.len()
-        )?;
-        s.write_all(body)?;
+        )
+        .into_bytes();
+        req.extend_from_slice(body);
+        s.write_all(&req)
+            .context("cannot send to the model server")?;
         let mut raw = Vec::new();
-        s.take(64 << 20).read_to_end(&mut raw)?;
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > MAX_RESPONSE {
+                        bail!(
+                            "the model server's reply is larger than {} MiB",
+                            MAX_RESPONSE >> 20
+                        );
+                    }
+                }
+                Err(e) if not_yet(&e) => {
+                    if Instant::now() >= until {
+                        bail!(
+                            "the model server did not answer within {} s (a model loading for the first time can be slow; try again, or use --extractor heuristic)",
+                            deadline.as_secs()
+                        );
+                    }
+                    // A socket left non-blocking would spin: pause briefly.
+                    if e.kind() == ErrorKind::WouldBlock {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                Err(e) => return Err(e).context("reading from the model server"),
+            }
+        }
         parse_response(&raw)
     }
 }

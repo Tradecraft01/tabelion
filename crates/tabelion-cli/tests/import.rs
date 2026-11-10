@@ -490,3 +490,27 @@ fn review_tags_a_conversation_as_someone_elses() {
         .ok(&["review", "list", "--label", "pii"])
         .contains(" waiting."));
 }
+
+/// FRICTION 2026-11-10: a failed import says nothing of its own was added and how many older
+/// candidates are waiting, instead of leaving them to look like this import's.
+#[test]
+fn a_failed_import_points_at_older_candidates() {
+    let e = Env::new();
+    e.init();
+    e.ok(&["import", &v2("export"), "--extractor", "heuristic"]);
+    let o = e
+        .cmd()
+        .args(["import", &v2("export"), "--extractor", "ollama"])
+        .env("TABELION_OLLAMA_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{out}\n{err}");
+    assert!(
+        out.contains("Nothing from this import was added. 20 older candidates are still waiting"),
+        "{out}\n{err}"
+    );
+    assert!(err.contains("not reachable"), "{err}");
+    assert!(!err.contains("zip:"), "not a zip problem: {err}");
+}

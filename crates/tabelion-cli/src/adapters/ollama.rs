@@ -3,6 +3,7 @@
 //! else the first one installed. Temperature 0, JSON output. Whatever the model returns is
 //! untrusted: the core keeps only facts grounded in the source text and known labels.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -17,8 +18,12 @@ use super::http::Base;
 pub const DEFAULT_URL: &str = "http://127.0.0.1:11434";
 /// User text sent per conversation (the rest is cut).
 const MAX_CONV_CHARS: usize = 12_000;
-/// Per request.
-const TIMEOUT: Duration = Duration::from_secs(180);
+/// Budget of one generate request: the first call loads the model (30–60 s or more on a
+/// laptop), later ones are quicker.
+const GENERATE_DEADLINE: Duration = Duration::from_secs(300);
+/// Budget of the model list (`/api/tags`); a server busy loading a model can be slow to
+/// answer it. A server that isn't running is refused at once, so `auto` stays fast.
+const TAGS_DEADLINE: Duration = Duration::from_secs(20);
 
 const MEMORIES_PROMPT: &str = "You split a summary about a person into atomic facts.\n\
 Rules: one fact per item; keep each fact self-contained (start with the person's name, not a pronoun); \
@@ -42,6 +47,15 @@ Answer only with JSON: {\"facts\":[{\"text\":\"I ...\",\"labels\":[\"...\"]}]}\n
 pub struct Ollama {
     base: Base,
     model: String,
+    /// The note "loading the model" was shown.
+    warned: AtomicBool,
+}
+
+/// Ollama's own error message from a non-200 reply (`{"error": "..."}`), cleaned for a terminal.
+fn server_error(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let e = v["error"].as_str()?;
+    Some(e.chars().filter(|c| !c.is_control()).take(200).collect())
 }
 
 impl Ollama {
@@ -53,10 +67,17 @@ impl Ollama {
 
     /// Connect to `url`; `model` or the first installed one.
     pub fn at(url: &str, model: Option<String>) -> Result<Self> {
-        let base = Base::parse(url)?;
-        let (status, body) = base.call("GET", "/api/tags", None, Duration::from_millis(800))?;
+        Self::on(Base::parse(url)?, model)
+    }
+
+    /// Connect through `base` (tests pass a short read slice).
+    pub fn on(base: Base, model: Option<String>) -> Result<Self> {
+        let (status, body) = base.call("GET", "/api/tags", None, TAGS_DEADLINE)?;
         if status != 200 {
-            bail!("Ollama answered {status}");
+            bail!(
+                "Ollama answered {status}{}",
+                server_error(&body).map_or(String::new(), |e| format!(": {e}"))
+            );
         }
         let v: Value = serde_json::from_slice(&body).context("Ollama: not JSON")?;
         let names: Vec<String> = v["models"]
@@ -81,7 +102,11 @@ impl Ollama {
                 .next()
                 .context("Ollama has no model installed (`ollama pull llama3.2`)")?,
         };
-        Ok(Self { base, model })
+        Ok(Self {
+            base,
+            model,
+            warned: AtomicBool::new(false),
+        })
     }
 
     fn ask(&self, prompt: String) -> Result<Vec<Fact>, ExtractError> {
@@ -92,17 +117,32 @@ impl Ollama {
             "format": "json",
             "options": {"temperature": 0}
         });
+        if !self.warned.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "Loading the model {} in Ollama (the first answer can take a minute)…",
+                self.model
+            );
+        }
         let (status, out) = self
             .base
             .call(
                 "POST",
                 "/api/generate",
                 Some(body.to_string().as_bytes()),
-                TIMEOUT,
+                GENERATE_DEADLINE,
             )
-            .map_err(|e| ExtractError::Model(format!("{e:#}")))?;
+            .map_err(|e| ExtractError::Model(format!("Ollama: {e:#}")))?;
+        if status == 404 {
+            return Err(ExtractError::Model(format!(
+                "Ollama has no model {:?} (install it: ollama pull {}; or use --extractor heuristic)",
+                self.model, self.model
+            )));
+        }
         if status != 200 {
-            return Err(ExtractError::Model(format!("Ollama answered {status}")));
+            return Err(ExtractError::Model(format!(
+                "Ollama answered {status}{}",
+                server_error(&out).map_or(String::new(), |e| format!(": {e}"))
+            )));
         }
         let v: Value = serde_json::from_slice(&out)
             .map_err(|_| ExtractError::Model("Ollama: reply is not JSON".into()))?;
@@ -212,6 +252,15 @@ mod tests {
     /// A fake Ollama on a loopback port: `/api/tags` lists one model, `/api/generate` answers
     /// `reply` (and records the prompt).
     fn fake(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        fake_with(reply, Duration::ZERO, 200)
+    }
+
+    /// As [`fake`], but `/api/generate` waits `delay` (a model loading) and answers `status`.
+    fn fake_with(
+        reply: &'static str,
+        delay: Duration,
+        status: u16,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", l.local_addr().expect("addr"));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -239,15 +288,24 @@ mod tests {
                     }
                 }
                 let req = String::from_utf8_lossy(&got).into_owned();
-                let body = if req.starts_with("GET /api/tags") {
-                    r#"{"models":[{"name":"llama3.2:latest"}]}"#.to_owned()
+                let (code, body) = if req.starts_with("GET /api/tags") {
+                    (200, r#"{"models":[{"name":"llama3.2:latest"}]}"#.to_owned())
                 } else {
                     let _ = tx.send(req);
-                    json!({"response": reply, "done": true}).to_string()
+                    std::thread::sleep(delay);
+                    if status == 200 {
+                        (200, json!({"response": reply, "done": true}).to_string())
+                    } else {
+                        (
+                            status,
+                            json!({"error": "model \"llama3.2\" not found, try pulling it first"})
+                                .to_string(),
+                        )
+                    }
                 };
                 let _ = write!(
                     s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
             }
@@ -295,5 +353,54 @@ mod tests {
         assert!(Ollama::at(&url, Some("mistral".into())).is_err());
         assert!(parse_facts("not json").is_empty());
         assert_eq!(parse_facts(r#"["I prefer tea"]"#)[0].text, "I prefer tea");
+    }
+
+    /// FRICTION (2026-11-10): the first call to a model that is still loading answers late;
+    /// reads that come back empty (EAGAIN on macOS) are retried until the deadline.
+    #[test]
+    fn waits_for_a_slow_model_load() {
+        let (url, _) = fake_with(
+            r#"{"facts":["Alex is vegetarian"]}"#,
+            Duration::from_millis(1200),
+            200,
+        );
+        let base = Base::parse(&url)
+            .expect("base")
+            .with_slice(Duration::from_millis(50));
+        let o = Ollama::on(base, None).expect("connect");
+        let facts = o
+            .split_memories("Alex is vegetarian.")
+            .expect("answered after ~24 empty reads");
+        assert_eq!(facts[0].text, "Alex is vegetarian");
+    }
+
+    #[test]
+    fn a_server_that_never_answers_times_out_clearly() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", l.local_addr().expect("addr"));
+        let hold = std::thread::spawn(move || {
+            let (s, _) = l.accept().expect("accept");
+            std::thread::sleep(Duration::from_millis(800));
+            drop(s);
+        });
+        let base = Base::parse(&url)
+            .expect("base")
+            .with_slice(Duration::from_millis(50));
+        let e = base
+            .call("GET", "/api/tags", None, Duration::from_millis(300))
+            .expect_err("timeout");
+        let msg = format!("{e:#}");
+        assert!(msg.contains("did not answer within"), "{msg}");
+        assert!(!msg.contains("os error"), "{msg}");
+        hold.join().expect("join");
+    }
+
+    #[test]
+    fn a_missing_model_says_how_to_get_it() {
+        let (url, _) = fake_with("{}", Duration::ZERO, 404);
+        let o = Ollama::at(&url, None).expect("connect");
+        let e = o.split_memories("Alex is vegetarian.").expect_err("404");
+        let msg = e.to_string();
+        assert!(msg.contains("ollama pull llama3.2:latest"), "{msg}");
     }
 }

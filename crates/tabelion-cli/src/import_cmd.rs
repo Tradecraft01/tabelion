@@ -69,8 +69,59 @@ fn resolve<'a>(r: &str, origins: &'a [String]) -> Result<&'a String> {
     }
 }
 
+/// How far an import got, for the note when it fails.
+#[derive(Default)]
+struct Progress {
+    /// Arguments were valid and reading began.
+    started: bool,
+    /// Proposals this import added before it stopped.
+    proposed: usize,
+}
+
 /// `tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama] [--tag REF=…]…`
+///
+/// If it fails after reading began, it says what is in the review queue, so earlier
+/// imports' proposals aren't mistaken for this one's (FRICTION 2026-11-10).
 pub async fn import(dir: &Path, a: &Args) -> Result<()> {
+    let mut p = Progress::default();
+    let r = run(dir, a, &mut p).await;
+    if r.is_err() && p.started {
+        match waiting(dir).await {
+            Ok(n) => println!("{}", failed_note(p.proposed, n)),
+            Err(e) => tracing::info!(error = %e, "cannot count proposals after a failed import"),
+        }
+    }
+    r
+}
+
+/// The note after a failed import: what this import added, and what was already waiting.
+fn failed_note(proposed: usize, waiting: usize) -> String {
+    let older = waiting.saturating_sub(proposed);
+    let this = if proposed == 0 {
+        "Nothing from this import was added.".to_owned()
+    } else {
+        format!("{proposed} candidates from this import were proposed before it stopped.")
+    };
+    match older {
+        0 => this,
+        n => format!(
+            "{this} {n} older candidate{} still waiting from earlier imports or agents (tabelion review).",
+            if n == 1 { " is" } else { "s are" }
+        ),
+    }
+}
+
+/// Proposals waiting for review now.
+async fn waiting(dir: &Path) -> Result<usize> {
+    let cfg = crate::unlock::config(dir)?;
+    let v = crate::unlock::open_vault(dir).await?;
+    let st = v
+        .state(&crate::unlock::space(&cfg, &v))
+        .context("space not found")?;
+    Ok(crate::review::pending(st).len())
+}
+
+async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     a.only(&["from", "conversations", "extractor", "tag"], 2)?;
     let path = PathBuf::from(a.need(1, "the export (manifest.json, its folder, or a .zip)")?);
     let from = a
@@ -83,6 +134,7 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
     let tags = parse_tags(a)?;
     let want_conv = a.has("conversations");
     crate::unlock::config(dir)?;
+    so_far.started = true;
 
     let labeler = SensitiveLabeler;
     // The extractor is chosen on first use (a v1 export never needs one).
@@ -92,7 +144,7 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
         if slot.is_none() {
             *slot = Some(
                 adapters::extractor(choice)
-                    .map_err(|e| import::ImportError::Zip(format!("{e:#}")))?,
+                    .map_err(|e| import::ImportError::Extractor(format!("{e:#}")))?,
             );
         }
         let (e, _) = slot.as_ref().ok_or(import::ImportError::Unknown)?;
@@ -101,8 +153,9 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
     let cands: RefCell<Vec<Candidate>> = RefCell::new(Vec::new());
     let progress = std::cell::Cell::new(0usize);
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let model_err =
-        |e: tabelion_core::import::extract2::ExtractError| import::ImportError::Zip(e.to_string());
+    let model_err = |e: tabelion_core::import::extract2::ExtractError| {
+        import::ImportError::Extractor(e.to_string())
+    };
     let read = import::read_any(
         &path,
         from,
@@ -231,6 +284,7 @@ pub async fn import(dir: &Path, a: &Args) -> Result<()> {
                 .collect();
             let r = owner.call(json!({"op": "import", "items": items})).await?;
             proposed += r["proposed"].as_array().map_or(0, Vec::len);
+            so_far.proposed = proposed;
             known += r["duplicates"].as_u64().unwrap_or(0) as usize;
             rejected += r["rejected"].as_u64().unwrap_or(0) as usize;
         }
@@ -368,6 +422,20 @@ fn describe_read(read: &import::ReadAll, want_conv: bool) {
                     dim("Conversations were not read (secondary source; add --conversations).")
                 );
             }
+            if !st.unexpected.is_empty() {
+                let names: Vec<String> = st.unexpected.iter().map(|n| clean(n)).collect();
+                eprintln!(
+                    "{} unexpected part name(s): {}. Opened anyway, reading only memories{}{}. If something is missing, please report these names.",
+                    yellow("warning:"),
+                    names.join(", "),
+                    if want_conv { " and conversations" } else { "" },
+                    if st.unreadable > 0 {
+                        format!("; {} could not be opened as a zip and were skipped", st.unreadable)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
         }
     }
 }
@@ -467,5 +535,21 @@ fn ask(f: &Flag, idx: &[usize], cands: &[Candidate], input: &mut dyn Input) -> R
             }
             _ => println!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_note_separates_this_import_from_older_ones() {
+        assert_eq!(failed_note(0, 0), "Nothing from this import was added.");
+        assert_eq!(
+            failed_note(0, 20),
+            "Nothing from this import was added. 20 older candidates are still waiting from earlier imports or agents (tabelion review)."
+        );
+        assert!(failed_note(3, 4).starts_with("3 candidates from this import were proposed"));
+        assert!(failed_note(3, 4).contains("1 older candidate is still waiting"));
     }
 }

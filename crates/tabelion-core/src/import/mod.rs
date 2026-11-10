@@ -116,6 +116,9 @@ pub enum ImportError {
         "cannot tell whether this is a ChatGPT or a Claude export; pass --from chatgpt|claude"
     )]
     Unknown,
+    /// The extractor (a local model adapter) failed.
+    #[error("{0}")]
+    Extractor(String),
     /// Larger than [`MAX_EXPORT_BYTES`] once decompressed.
     #[error("the export is larger than {} GiB once decompressed", MAX_EXPORT_BYTES >> 30)]
     TooLarge,

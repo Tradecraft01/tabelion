@@ -16,13 +16,17 @@ Status: **approved** (review 2026-11-10), review additions below, merged into `m
 4. **ROADMAP v0.2**: non-owner material from shared-account imports goes to a separate space (Family). v0.1 summary reports count and name.
 
 ## Deviations (conservative readings)
-1. **No ledger entry for attribution decisions or their clearing**: a new ledger op would extend the frozen op table (NEVER-BREAK §3). They are import bookkeeping, like rejection fingerprints (whose *clearing* does have op 19). Easy to add later as op 22 if you want it audited.
-2. **Unkeyed origin hash** (SHA-256 with a domain prefix): a keyed one would need a new HKDF info string (key hierarchy, NEVER-BREAK §2). Origins are random conversation UUIDs.
-3. Part file names other than `conversations-000.zip` are assumed (`memories-000.zip`, …); classification is by prefix, so bare `memories.zip` still works.
+1. ~~No ledger entry for attribution decisions~~ — **decided 2026-11-10**: ledger ops 22 `attribution_set` (origin hash + tag marker, never the name) and 23 `attribution_cleared` (ADR-0018).
+2. **Unkeyed origin hash** — **kept** (decision 2026-11-10); reasoning in SECURITY.md (random UUIDs, no text hashed, the ledger must stay verifiable without keys).
+3. Part names other than `conversations-000.zip` are assumed — **decided 2026-11-10**: unexpected names are warned about and still opened (memories entries; conversations with the flag); a non-zip is skipped.
 4. From the first report, still valid: non-owner material is dropped, not stored; attribution asked during `import`; no Apple Foundation Models adapter.
 
+## After merge (2026-11-10)
+- **Ollama adapter** (first real run failed with "zip: extractor: Resource temporarily unavailable (os error 35)"): on macOS a socket read timeout is EAGAIN, and the client gave up on it; the model list had only 800 ms. Reads now block in 5 s slices and retry EAGAIN/timeouts until a deadline (model list 20 s, generate 300 s), with "Loading the model … (the first answer can take a minute)" once, a clear "did not answer within N s" message, and "Ollama has no model X (ollama pull X)" on 404. Extractor errors are no longer labelled `zip:`. Tests with a slow fake server (1.2 s, 50 ms slices), a silent one, and a 404.
+- **Failed import**: says "Nothing from this import was added. N older candidates are still waiting…" (or how many it added before stopping).
+
 ## Not verified here
-- No live Ollama run (adapter tested against a fake loopback server).
+- No live Ollama run in CI (fake loopback servers only). Please re-run `tabelion import ~/Downloads/claude-export --extractor ollama`.
 
 ## Open questions
-1. Should attribution decisions (and `clear-attribution`) be ledger entries (new op)?
+None.
