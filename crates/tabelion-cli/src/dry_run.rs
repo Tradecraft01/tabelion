@@ -130,13 +130,18 @@ pub fn render(
             Dup::Exact(id) => format!("  [duplicate of {id}: dropped]"),
             Dup::Likely(id) => format!("  [likely duplicate of {id}]"),
         };
+        let note =
+            r.c.note
+                .as_deref()
+                .map(|n| format!("  [{}]", clean(n)))
+                .unwrap_or_default();
         let rej = if r.rejected {
             "  [rejected before: ignored]"
         } else {
             ""
         };
         out.push_str(&format!(
-            "  {:.1}  {}\n       {}{}{}\n",
+            "  {:.1}  {}\n       {}{}{}{}\n",
             r.c.confidence,
             clean(&r.c.text),
             dim(&if r.why.is_empty() {
@@ -144,6 +149,7 @@ pub fn render(
             } else {
                 r.why.join("  ")
             }),
+            note,
             flag,
             rej
         ));

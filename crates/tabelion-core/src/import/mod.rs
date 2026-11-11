@@ -15,6 +15,7 @@ pub mod claude;
 pub mod dedup;
 pub mod extract;
 pub mod extract2;
+pub mod gate;
 pub mod labeler;
 pub mod sensitivity;
 mod stream;

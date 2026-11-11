@@ -38,6 +38,9 @@ pub struct Candidate {
     pub part: Option<String>,
     /// Provenance `derivation` (`extract_v1`, `memories_v1/<extractor>`, …).
     pub derivation: String,
+    /// What the gate did to the text (`subject repaired: <name>`, `joined with the previous
+    /// sentence`), shown by `import --dry-run`. Not stored.
+    pub note: Option<String>,
 }
 
 impl Candidate {
@@ -214,6 +217,7 @@ pub fn extract(conv: &Conversation, source: Source, labeler: &dyn Labeler) -> Ve
                 confidence,
                 part: None,
                 derivation: DERIVATION.into(),
+                note: None,
             });
         }
     }
@@ -239,6 +243,7 @@ pub fn extract_memories(
             confidence: 0.8,
             part: None,
             derivation: DERIVATION.into(),
+            note: None,
         })
         .collect()
 }

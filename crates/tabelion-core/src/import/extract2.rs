@@ -124,131 +124,36 @@ pub fn prose_sentences(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Verbs (third person and first person) a clause can start with after `and` / `;`.
-const VERBS: &[&str] = &[
-    "is",
-    "are",
-    "was",
-    "has",
-    "have",
-    "had",
-    "works",
-    "work",
-    "lives",
-    "live",
-    "prefers",
-    "prefer",
-    "likes",
-    "like",
-    "loves",
-    "love",
-    "enjoys",
-    "enjoy",
-    "uses",
-    "use",
-    "runs",
-    "run",
-    "trains",
-    "train",
-    "speaks",
-    "speak",
-    "plays",
-    "play",
-    "leads",
-    "lead",
-    "mentors",
-    "mentor",
-    "studies",
-    "study",
-    "studied",
-    "owns",
-    "own",
-    "drives",
-    "drive",
-    "writes",
-    "write",
-    "reads",
-    "read",
-    "builds",
-    "build",
-    "teaches",
-    "teach",
-    "dislikes",
-    "dislike",
-    "hates",
-    "hate",
-    "avoids",
-    "avoid",
-    "needs",
-    "need",
-    "wants",
-    "want",
-    "plans",
-    "plan",
-    "takes",
-    "take",
-    "keeps",
-    "keep",
-    "cooks",
-    "cook",
-    "goes",
-    "go",
-    "moved",
-    "grew",
-    "attends",
-    "attend",
-    "volunteers",
-    "manages",
-    "manage",
-    "follows",
-    "follow",
-    "eats",
-    "eat",
-    "drinks",
-    "drink",
-    "cannot",
-    "can't",
-    "doesn't",
-    "don't",
-    "does",
-    "do",
-    "wears",
-    "wear",
-    "rides",
-    "ride",
-    "practises",
-    "practices",
-    "practise",
-    "practice",
-    "saves",
-    "save",
-    "pays",
-    "pay",
-    "is",
-    "uses",
-    "maintains",
-    "maintain",
-    "prepares",
-    "prepare",
-    "preparing",
-    "saving",
-];
-
-fn is_verb(w: &str) -> bool {
-    let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
-    VERBS.contains(&w.to_lowercase().as_str())
-}
-
-/// The subject of a sentence: the words before its first verb, if that is short.
-fn subject(sentence: &str) -> Option<String> {
-    let words: Vec<&str> = sentence.split_whitespace().collect();
-    let i = words.iter().position(|w| is_verb(w))?;
-    (1..=4).contains(&i).then(|| words[..i].join(" "))
-}
+use super::gate::{is_finite_verb as is_verb, persons, subject};
+pub use super::gate::{well_formed, Malformed};
 
 /// Split one sentence into clauses at `;` and at `and`/`, and`/`but` that start a new verb
-/// phrase, carrying the subject over ("Alex lives in Bilbao and works at Acme" → two facts).
+/// phrase, carrying the subject over ("Alex lives in Bilbao and works at Acme" → two facts),
+/// and at `while`/`mientras` when both sides have their own subject. A sentence that names more
+/// than one person, or whose later clause leans on an object pronoun ("…and avoids it"), is not
+/// split (SPEC-08 §2 rule 5).
 pub fn clauses(sentence: &str) -> Vec<String> {
+    if persons(sentence).len() > 1 {
+        return vec![sentence.to_owned()];
+    }
+    let parts = split_clauses(sentence);
+    let leans_back = parts.iter().skip(1).any(|p| {
+        p.split_whitespace().any(|w| {
+            matches!(
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+                    .as_str(),
+                "it" | "them"
+            )
+        })
+    });
+    if leans_back {
+        return vec![sentence.to_owned()];
+    }
+    parts
+}
+
+fn split_clauses(sentence: &str) -> Vec<String> {
     let subj = subject(sentence);
     let mut parts: Vec<String> = Vec::new();
     for semi in sentence.split("; ") {
@@ -264,6 +169,22 @@ pub fn clauses(sentence: &str) -> Vec<String> {
             } else {
                 words.get(i + 1).is_some_and(|n| is_verb(n))
             };
+            let lw = w.to_lowercase();
+            let lw = lw.trim_start_matches(',');
+            if matches!(lw, "while" | "mientras")
+                && !cur.is_empty()
+                && subj.is_some()
+                && subject(&words[i + 1..].join(" ")).is_some()
+                && !words.get(i + 1).is_some_and(|n| is_verb(n))
+            {
+                if let Some(last) = cur.last_mut() {
+                    *last = last.trim_end_matches(',');
+                }
+                parts.push(cur.join(" "));
+                cur.clear();
+                i += 1;
+                continue;
+            }
             if joiner && next_is_verb && !cur.is_empty() && subj.is_some() {
                 if w.ends_with(',') {
                     cur.push(w.trim_end_matches(','));
@@ -569,6 +490,7 @@ fn candidate(
         confidence: f.confidence.clamp(0.0, 1.0),
         part: part.map(str::to_owned),
         derivation: derivation.to_owned(),
+        note: None,
     }
 }
 
@@ -607,30 +529,70 @@ pub fn memory_candidates_counted(
     drops: &mut Drops,
 ) -> Result<Vec<super::Candidate>, ExtractError> {
     let d = memories_derivation(ex);
-    Ok(ex
-        .split_memories(&file.prose)?
-        .into_iter()
-        .filter_map(|f| {
-            let Some(text) = bounded(&f.text) else {
-                drops.add("length");
-                return None;
-            };
-            if !grounded(&text, &file.prose) {
-                drops.add("ungrounded");
-                return None;
-            }
-            Some(Fact { text, ..f })
-        })
-        .map(|f| {
-            candidate(
-                f,
-                Some("memories"),
-                format!("memories/{}", file.id),
-                &d,
-                labeler,
+    let doc = super::gate::Doc::new(&file.prose);
+    let mut kept: Vec<(Fact, super::gate::Admitted)> = Vec::new();
+    for f in ex.split_memories(&file.prose)? {
+        let Some(text) = bounded(&f.text) else {
+            drops.add("length");
+            continue;
+        };
+        if !grounded(&text, &file.prose) {
+            drops.add("ungrounded");
+            continue;
+        }
+        match doc.admit(&text) {
+            Ok(a) => kept.push((f, a)),
+            Err(m) => drops.add(m.cause()),
+        }
+    }
+    // A fact inside a sentence that was kept whole (or joined) is not proposed twice.
+    let wholes: Vec<String> = kept
+        .iter()
+        .filter(|(_, a)| {
+            matches!(
+                a,
+                super::gate::Admitted::Unsplit(_) | super::gate::Admitted::Joined(_)
             )
         })
-        .collect())
+        .map(|(_, a)| super::normalize(a.text()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (f, a) in kept {
+        let n = super::normalize(a.text());
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        if matches!(a, super::gate::Admitted::AsIs(_))
+            && wholes.iter().any(|w| w != &n && w.contains(&n))
+        {
+            drops.add("inside a kept sentence");
+            continue;
+        }
+        let (confidence, note) = match &a {
+            super::gate::Admitted::Repaired(_, who) => {
+                (0.6, Some(format!("subject repaired: {who}")))
+            }
+            super::gate::Admitted::Joined(_) => {
+                (0.7, Some("joined with the previous sentence".to_owned()))
+            }
+            _ => (f.confidence, None),
+        };
+        let mut c = candidate(
+            Fact {
+                text: a.text().to_owned(),
+                confidence,
+                ..f
+            },
+            Some("memories"),
+            format!("memories/{}", file.id),
+            &d,
+            labeler,
+        );
+        c.note = note;
+        out.push(c);
+    }
+    Ok(out)
 }
 
 /// Candidates from a conversation (SPEC-05b §3, only with `--conversations`):
@@ -679,7 +641,13 @@ pub fn conversation_candidates_counted(
                 drops.add("transient");
                 return None;
             }
-            Some(Fact { text, ..f })
+            match well_formed(&text, None) {
+                Ok(text) => Some(Fact { text, ..f }),
+                Err(m) => {
+                    drops.add(m.cause());
+                    None
+                }
+            }
         })
         .map(|f| candidate(f, None, origin.clone(), &d, labeler))
         .collect())
@@ -716,8 +684,8 @@ mod tests {
                 "Alex's dentist is Dr. Ruiz at Clínica Sonrisa",
                 "Prefers Rust for backend services",
                 "writes Python for data tooling",
-                "Alex lives with their partner Jordan",
-                "Alex runs half marathons",
+                // Two people named: not split (SPEC-08 §2 rule 5).
+                "Alex lives with their partner Jordan, and runs half marathons",
             ]
         );
     }

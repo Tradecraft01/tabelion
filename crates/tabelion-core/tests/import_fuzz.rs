@@ -209,13 +209,18 @@ fn fuzz_v2_parsers_and_extractors() {
             "claude_v2/export/manifest.json",
             "claude_v2/expected_memories.json",
             "claude_conversations.json",
+            "memories_shape_v1.json",
         ],
         |d| {
             let _ = tabelion_core::import::v2::manifest_parts(d);
             let text = String::from_utf8_lossy(d);
             let facts = HeuristicExtractor.split_memories(&text).unwrap_or_default();
+            // SPEC-08 §2: the gate never panics on any text.
+            let doc = tabelion_core::import::gate::Doc::new(&text);
             for f in &facts {
                 let _ = SensitiveLabeler.suggest(&f.text);
+                let _ = doc.admit(&f.text);
+                let _ = tabelion_core::import::gate::well_formed(&f.text, Some(&f.text));
             }
             let _ = detect(&[Group {
                 origin: "memories/x".into(),

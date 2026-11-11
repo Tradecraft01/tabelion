@@ -19,7 +19,7 @@ Heuristic stays the default extractor. A model is worth switching to only when i
 No event-schema, ledger, door or Store change (no ADR expected; if one turns out to be needed, stop and ask). No embeddings or model dependency in the core. No learning loop. No app UI beyond what review already shows.
 
 ## 0. Diagnose before fixing (first commit, in the report)
-The handoff attributed fragments ("and …") to 1,200-character cuts. The code says otherwise: `memory_chunks`/`pack` already cut at sentence ends, and `HeuristicExtractor` splits sentences into `clauses()`. Find the real source of each fragment class on the synthetic fixture (§6) before changing anything: clause splitting, model output, or a hard cut of a sentence longer than the chunk. Report the count per cause.
+The handoff attributed fragments ("and …") to 1,200-character cuts. The code says otherwise: `memory_chunks`/`pack` already cut at sentence ends, and `HeuristicExtractor` splits sentences into `clauses()`. Find the real source of each fragment class on the synthetic fixture (§7) before changing anything: clause splitting, model output, or a hard cut of a sentence longer than the chunk. Report the count per cause.
 
 ## 1. `tabelion import <path> --dry-run`
 Reads, extracts, labels and de-duplicates exactly as a real import, proposes nothing, writes no event and no ledger entry. Ignores rejection fingerprints (says how many it ignored). Prints to the owner's terminal only: one line per candidate with text, labels, the term or detector that produced each label, confidence, and a duplicate/conflict flag with the id of the accepted memory; then a summary (candidates, dropped as malformed by cause, exact duplicates, likely duplicates, per-label counts). `--extractor` and `TABELION_EXTRACT_MODEL` apply. This is the measuring tool for the acceptance run and for every later extractor change. Nothing of it goes to `tracing`.
@@ -32,8 +32,17 @@ Reads, extracts, labels and de-duplicates exactly as a real import, proposes not
 - not be a heading, meta or narrative line ("The user asked…", "In this conversation…", "Recently…/Recientemente…" time-bound states, list intros).
 Repair before reject: a clause that fails only on its opening gets the subject of its parent sentence (`subject()`), once; if the repaired text is not grounded or still fails, keep the **unsplit sentence** when it passes the gate, else drop. Dropped facts are counted by cause in the summary. Rule: an unsplit sentence is better than a fragment.
 
+Bare-pronoun and null-subject sentences (decided 2026-11-11 after the §0 diagnosis; "She is allergic to shellfish", "Nació el…", "Y también…"):
+1. Antecedent = the subject of the nearest preceding sentence in the same paragraph; never the paragraph's first sentence by default, never across paragraphs. A pronoun inside a sentence refers to that sentence's own subject.
+2. Repair only when unambiguous: exactly one named person appears in the antecedent sentence, the antecedent subject contains that person, and the pronoun agrees with it where the text tells us (she/he, ella/él; a plural pronoun or "it" is never repaired). Spanish null-subject openers follow the same rule; an opener with a clitic ("le gusta…") is not rewritten.
+3. Ambiguous: join the sentence verbatim to its preceding sentence as one fact when the pair is ≤ 300 characters and passes the gate. Verbatim text, no invented attribution.
+4. Otherwise drop, counted as "pronoun, no clear referent".
+5. The clause subject repair uses the same test: a sentence that names more than one person is not split (no subject is carried to a clause about someone else), nor one whose later clause leans on an object pronoun ("…and avoids it"). "while"/"mientras" is a split point only when both sides have their own subject. Relative openers (which, who, that, que, donde) are never repaired.
+6. Repaired facts have confidence 0.6 and the dry-run shows "subject repaired: <name>"; joined pairs 0.7, shown as "joined with the previous sentence".
+7. The fixture's golden file has lines for each branch (repaired, joined, dropped), including a two-person paragraph whose right answer is "joined", and the Ane/Unai sentence kept unsplit.
+
 ## 3. Chunking (Ollama adapter)
-Keep the sentence-boundary packing; remove the hard cut for a sentence longer than the chunk (send it alone, cap `num_predict` accordingly). Each chunk after the first of a paragraph is prefixed with a one-line context header ("About: <subject of the paragraph's first sentence>") that is excluded from grounding. Model facts go through §2 like any other.
+Keep the sentence-boundary packing; remove the hard cut for a sentence longer than the chunk (send it alone, cap `num_predict` accordingly). Each chunk after the first of a paragraph is prefixed with a one-line context header ("About: <subject of the paragraph's first sentence>") that is excluded from grounding. Model facts go through §2 like any other. Paragraphs whose "About:" subjects differ are never packed into one request (a shared-account paragraph about another person goes alone).
 
 ## 4. Labels: one vocabulary, a separate rule pass
 - One source of truth: `vocabulary::CANONICAL` (14 names). `extract2::KNOWN_LABELS`, the adapter's `LABELS` and the label list in both prompts are derived from it or deleted. `sensitivity::SENSITIVE` becomes the whole protected tier plus `contact`, most sensitive first: credentials, pii, minor, mental, health, legal, finance, family, contact.
