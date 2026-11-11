@@ -9,16 +9,20 @@ use super::{Conversation, Role};
 use crate::model::Label;
 
 /// One extracted fact, before labelling and attribution.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
     /// Self-contained text, ≤ 300 chars.
     pub text: String,
     /// 0–1.
     pub confidence: f32,
-    /// Labels the extractor suggests (merged with the sensitivity labeler's).
-    pub labels: Vec<Label>,
     /// Message time (conversations; 0 if unknown).
     pub ts: i64,
+    /// The extractor that produced it when that is not the one asked (a model adapter that
+    /// fell back to [`HeuristicExtractor`] for one chunk records `heuristic_v1` here).
+    pub by: Option<String>,
+    /// A whole sentence over [`MAX_FACT`] that no split could break into pieces passing the
+    /// gate: kept up to [`MAX_LONG`], marked `[long]` (SPEC-08 review I).
+    pub long: bool,
 }
 
 /// Extraction failure (a model adapter that could not answer). Never carries content.
@@ -38,6 +42,11 @@ pub trait Extractor {
     fn split_memories(&self, prose: &str) -> Result<Vec<Fact>, ExtractError>;
     /// First-person durable facts from the user's messages of one conversation.
     fn conversation_facts(&self, conv: &Conversation) -> Result<Vec<Fact>, ExtractError>;
+    /// What happened that the owner must see (a chunk that fell back to the heuristic), taken
+    /// once; counts and causes only, never text.
+    fn take_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Derivation of memories-file candidates.
@@ -52,6 +61,9 @@ pub fn conversations_derivation(e: &dyn Extractor) -> String {
 
 /// Longest fact kept.
 pub const MAX_FACT: usize = 300;
+/// Longest unsplittable sentence kept whole, marked `[long]`; longer ones are dropped and
+/// listed as "too long".
+pub const MAX_LONG: usize = 600;
 const MIN_FACT: usize = 8;
 
 /// Abbreviations a sentence never ends at.
@@ -67,6 +79,10 @@ pub fn prose_sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.lines() {
         let mut line = raw.trim();
+        // A Markdown heading or a whole bold line is a heading ("**Work context**").
+        let marked = line.starts_with('#')
+            || (line.starts_with("**") && line.ends_with("**") && line.len() > 4)
+            || (line.starts_with('*') && line.ends_with('*') && !line.starts_with("* "));
         line = line.trim_start_matches('#').trim();
         for b in ["- ", "* ", "• ", "+ "] {
             if let Some(r) = line.strip_prefix(b) {
@@ -80,11 +96,17 @@ pub fn prose_sentences(text: &str) -> Vec<String> {
         }
         let line = line.replace("**", "").replace("__", "");
         let line = line.trim();
-        if line.is_empty() || line.ends_with(':') {
+        if line.is_empty() || marked {
             continue;
         }
-        // A short line without a verb-ish ending is a heading ("Work context").
-        if line.split_whitespace().count() <= 4 && !line.ends_with(['.', '!', '?']) {
+        // A short line without a sentence end is a heading ("Work context", "Top of mind:")
+        // unless a word after the first is a verb ("Aitor drinks tea"). A longer list intro
+        // ("…include:") stays a sentence: the gate drops it as meta and the dry-run lists it.
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() <= 4
+            && !line.ends_with(['.', '!', '?'])
+            && !words[1..].iter().any(|w| super::gate::is_finite_verb(w))
+        {
             continue;
         }
         let chars: Vec<char> = line.chars().collect();
@@ -124,131 +146,36 @@ pub fn prose_sentences(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Verbs (third person and first person) a clause can start with after `and` / `;`.
-const VERBS: &[&str] = &[
-    "is",
-    "are",
-    "was",
-    "has",
-    "have",
-    "had",
-    "works",
-    "work",
-    "lives",
-    "live",
-    "prefers",
-    "prefer",
-    "likes",
-    "like",
-    "loves",
-    "love",
-    "enjoys",
-    "enjoy",
-    "uses",
-    "use",
-    "runs",
-    "run",
-    "trains",
-    "train",
-    "speaks",
-    "speak",
-    "plays",
-    "play",
-    "leads",
-    "lead",
-    "mentors",
-    "mentor",
-    "studies",
-    "study",
-    "studied",
-    "owns",
-    "own",
-    "drives",
-    "drive",
-    "writes",
-    "write",
-    "reads",
-    "read",
-    "builds",
-    "build",
-    "teaches",
-    "teach",
-    "dislikes",
-    "dislike",
-    "hates",
-    "hate",
-    "avoids",
-    "avoid",
-    "needs",
-    "need",
-    "wants",
-    "want",
-    "plans",
-    "plan",
-    "takes",
-    "take",
-    "keeps",
-    "keep",
-    "cooks",
-    "cook",
-    "goes",
-    "go",
-    "moved",
-    "grew",
-    "attends",
-    "attend",
-    "volunteers",
-    "manages",
-    "manage",
-    "follows",
-    "follow",
-    "eats",
-    "eat",
-    "drinks",
-    "drink",
-    "cannot",
-    "can't",
-    "doesn't",
-    "don't",
-    "does",
-    "do",
-    "wears",
-    "wear",
-    "rides",
-    "ride",
-    "practises",
-    "practices",
-    "practise",
-    "practice",
-    "saves",
-    "save",
-    "pays",
-    "pay",
-    "is",
-    "uses",
-    "maintains",
-    "maintain",
-    "prepares",
-    "prepare",
-    "preparing",
-    "saving",
-];
-
-fn is_verb(w: &str) -> bool {
-    let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
-    VERBS.contains(&w.to_lowercase().as_str())
-}
-
-/// The subject of a sentence: the words before its first verb, if that is short.
-fn subject(sentence: &str) -> Option<String> {
-    let words: Vec<&str> = sentence.split_whitespace().collect();
-    let i = words.iter().position(|w| is_verb(w))?;
-    (1..=4).contains(&i).then(|| words[..i].join(" "))
-}
+use super::gate::{is_finite_verb as is_verb, persons, subject};
+pub use super::gate::{well_formed, Malformed};
 
 /// Split one sentence into clauses at `;` and at `and`/`, and`/`but` that start a new verb
-/// phrase, carrying the subject over ("Alex lives in Bilbao and works at Acme" → two facts).
+/// phrase, carrying the subject over ("Alex lives in Bilbao and works at Acme" → two facts),
+/// and at `while`/`mientras` when both sides have their own subject. A sentence that names more
+/// than one person, or whose later clause leans on an object pronoun ("…and avoids it"), is not
+/// split (SPEC-08 §2 rule 5).
 pub fn clauses(sentence: &str) -> Vec<String> {
+    if persons(sentence).len() > 1 {
+        return vec![sentence.to_owned()];
+    }
+    let parts = split_clauses(sentence);
+    let leans_back = parts.iter().skip(1).any(|p| {
+        p.split_whitespace().any(|w| {
+            matches!(
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+                    .as_str(),
+                "it" | "them"
+            )
+        })
+    });
+    if leans_back {
+        return vec![sentence.to_owned()];
+    }
+    parts
+}
+
+fn split_clauses(sentence: &str) -> Vec<String> {
     let subj = subject(sentence);
     let mut parts: Vec<String> = Vec::new();
     for semi in sentence.split("; ") {
@@ -264,6 +191,22 @@ pub fn clauses(sentence: &str) -> Vec<String> {
             } else {
                 words.get(i + 1).is_some_and(|n| is_verb(n))
             };
+            let lw = w.to_lowercase();
+            let lw = lw.trim_start_matches(',');
+            if matches!(lw, "while" | "mientras")
+                && !cur.is_empty()
+                && subj.is_some()
+                && subject(&words[i + 1..].join(" ")).is_some()
+                && !words.get(i + 1).is_some_and(|n| is_verb(n))
+            {
+                if let Some(last) = cur.last_mut() {
+                    *last = last.trim_end_matches(',');
+                }
+                parts.push(cur.join(" "));
+                cur.clear();
+                i += 1;
+                continue;
+            }
             if joiner && next_is_verb && !cur.is_empty() && subj.is_some() {
                 if w.ends_with(',') {
                     cur.push(w.trim_end_matches(','));
@@ -482,6 +425,97 @@ pub fn excluded(sentence: &str) -> bool {
     OPENERS.iter().any(|o| l.starts_with(o)) || TRANSIENT.iter().any(|t| l.contains(t))
 }
 
+/// Byte offsets of `sep` in `s` outside parentheses and brackets.
+fn top_level(s: &str, sep: &str) -> Vec<usize> {
+    let mut depth = 0i32;
+    let mut out = Vec::new();
+    for (i, c) in s.char_indices() {
+        if depth == 0 && s[i..].starts_with(sep) {
+            out.push(i);
+        }
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `s` cut at `at` (byte offsets), dropping `skip` bytes after each cut.
+fn cut(s: &str, at: &[usize], skip: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for &i in at {
+        out.push(s[from..i].trim().to_owned());
+        from = i + skip;
+    }
+    out.push(s[from..].trim().to_owned());
+    out.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// Ways to split a sentence over [`MAX_FACT`] at its own structure, most natural first.
+fn long_splits(s: &str) -> Vec<Vec<String>> {
+    let mut ways = Vec::new();
+    // Semicolons.
+    let semi = top_level(s, "; ");
+    if !semi.is_empty() {
+        ways.push(cut(s, &semi, 2));
+    }
+    // ", and <verb>" / ", and he <verb>": the second part gets the first part's subject.
+    for sep in [", and ", ", but ", ", y ", ", pero "] {
+        for &i in &top_level(s, sep) {
+            let rest = &s[i + sep.len()..];
+            let mut w = rest.split_whitespace();
+            let (a, b) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
+            let pron = matches!(
+                a.to_lowercase().as_str(),
+                "he" | "she" | "they" | "él" | "ella"
+            );
+            let verb = is_verb(a) || (pron && is_verb(b));
+            if !verb {
+                continue;
+            }
+            let first = s[..i].trim().to_owned();
+            let second = match (pron, subject(&first)) {
+                (false, Some(subj)) => format!("{subj} {rest}"),
+                _ => rest.to_owned(),
+            };
+            ways.push(vec![first, second]);
+        }
+    }
+    // Lists are never split: a piece would repeat the words before the list in front of later
+    // items, removing the middle (SPEC-08 review P). Such a sentence is kept whole, [long].
+    ways
+}
+
+/// A sentence over [`MAX_FACT`] split at its own structure into pieces that each pass the gate
+/// (their opening is repaired later, with the document's context), or `None`. A piece is one
+/// contiguous span of the sentence, at most with its subject carried in front: never stitched.
+pub fn split_long(s: &str) -> Option<Vec<String>> {
+    fn go(s: &str, depth: usize) -> Option<Vec<String>> {
+        let s = s.trim().trim_end_matches(['.', ';', ',']).trim();
+        if s.chars().count() <= MAX_FACT {
+            return super::gate::stands(s).then(|| vec![s.to_owned()]);
+        }
+        if depth > 6 {
+            return None;
+        }
+        let n = s.chars().count();
+        long_splits(s).into_iter().find_map(|parts| {
+            if parts.len() < 2 || parts.iter().any(|p| p.chars().count() >= n) {
+                return None;
+            }
+            let mut out = Vec::new();
+            for p in &parts {
+                out.extend(go(p, depth + 1)?);
+            }
+            Some(out)
+        })
+    }
+    go(s, 0)
+}
+
 /// The zero-dependency extractor.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeuristicExtractor;
@@ -496,16 +530,28 @@ impl Extractor for HeuristicExtractor {
         let mut out = Vec::new();
         for s in prose_sentences(prose) {
             for c in clauses(&s) {
-                let Some(text) = bounded(&c) else { continue };
-                if !seen.insert(super::normalize(&text)) {
-                    continue;
+                // Nothing is dropped here: lengths are checked, and every drop recorded, in
+                // `memory_candidates_counted` (SPEC-08 review I).
+                let pieces: Vec<(String, bool)> = if tidy(&c).chars().count() > MAX_FACT {
+                    match split_long(&c) {
+                        Some(v) => v.into_iter().map(|p| (p, false)).collect(),
+                        None => vec![(c.clone(), true)],
+                    }
+                } else {
+                    vec![(c.clone(), false)]
+                };
+                for (text, long) in pieces {
+                    let text = tidy(&text);
+                    if text.is_empty() || !seen.insert(super::normalize(&text)) {
+                        continue;
+                    }
+                    out.push(Fact {
+                        text,
+                        confidence: 0.7,
+                        long,
+                        ..Fact::default()
+                    });
                 }
-                out.push(Fact {
-                    text,
-                    confidence: 0.7,
-                    labels: Vec::new(),
-                    ts: 0,
-                });
             }
         }
         Ok(out)
@@ -525,25 +571,13 @@ impl Extractor for HeuristicExtractor {
                 .map(|c| Fact {
                     text: c.text,
                     confidence: c.confidence,
-                    labels: Vec::new(),
                     ts: c.message_ts,
+                    ..Fact::default()
                 })
                 .collect(),
         )
     }
 }
-
-/// Labels a candidate may carry from an extractor (anything else a model says is dropped).
-pub const KNOWN_LABELS: &[&str] = &[
-    "work",
-    "family",
-    "health",
-    "finance",
-    "contact",
-    "preferences",
-    "projects",
-    "pii",
-];
 
 fn candidate(
     f: Fact,
@@ -552,12 +586,13 @@ fn candidate(
     derivation: &str,
     labeler: &dyn super::Labeler,
 ) -> super::Candidate {
+    // Labels come only from the rule pass (SPEC-08 §4); an extractor proposes none.
     let mut labels = labeler.suggest(&f.text);
-    labels.extend(
-        f.labels
-            .into_iter()
-            .filter(|l| KNOWN_LABELS.contains(&l.as_str())),
-    );
+    // A fact from a fallback chunk records the extractor that really produced it.
+    let derivation = match (&f.by, derivation.rsplit_once('/')) {
+        (Some(by), Some((kind, _))) => format!("{kind}/{by}"),
+        _ => derivation.to_owned(),
+    };
     labels.sort();
     labels.dedup();
     super::Candidate {
@@ -568,7 +603,39 @@ fn candidate(
         message_ts: f.ts,
         confidence: f.confidence.clamp(0.0, 1.0),
         part: part.map(str::to_owned),
-        derivation: derivation.to_owned(),
+        derivation,
+        note: None,
+    }
+}
+
+/// Facts an extractor produced that never became candidates: counted by cause (`length`,
+/// `ungrounded`, `transient`, and, from SPEC-08 §2, the malformed causes), each line with its
+/// cause for the dry-run (owner's terminal only, never logged), and the extractor's notes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drops {
+    /// Per cause, how many.
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
+    /// Every dropped line, in order, with its cause.
+    pub lines: Vec<(&'static str, String)>,
+    /// What the extractor reported ([`Extractor::take_notes`]).
+    pub notes: Vec<String>,
+    /// Sentences of memories prose read.
+    pub read: usize,
+    /// Of those, how many are accounted for (a candidate, inside one, a repeat, or a listed
+    /// drop) before any is listed "not extracted".
+    pub accounted: usize,
+}
+
+impl Drops {
+    /// Count one dropped line.
+    pub fn add(&mut self, cause: &'static str, text: &str) {
+        *self.counts.entry(cause).or_default() += 1;
+        self.lines.push((cause, text.to_owned()));
+    }
+
+    /// All drops.
+    pub fn total(&self) -> usize {
+        self.counts.values().sum()
     }
 }
 
@@ -579,24 +646,199 @@ pub fn memory_candidates(
     ex: &dyn Extractor,
     labeler: &dyn super::Labeler,
 ) -> Result<Vec<super::Candidate>, ExtractError> {
+    memory_candidates_counted(file, ex, labeler, &mut Drops::default())
+}
+
+/// [`memory_candidates`], counting what was dropped and why (`tabelion import --dry-run`).
+pub fn memory_candidates_counted(
+    file: &super::v2::MemoryFile,
+    ex: &dyn Extractor,
+    labeler: &dyn super::Labeler,
+    drops: &mut Drops,
+) -> Result<Vec<super::Candidate>, ExtractError> {
     let d = memories_derivation(ex);
-    Ok(ex
-        .split_memories(&file.prose)?
-        .into_iter()
-        .filter_map(|f| {
-            let text = bounded(&f.text)?;
-            grounded(&text, &file.prose).then_some(Fact { text, ..f })
-        })
-        .map(|f| {
-            candidate(
-                f,
-                Some("memories"),
-                format!("memories/{}", file.id),
-                &d,
-                labeler,
+    let doc = super::gate::Doc::new(&file.prose);
+    let mut kept: Vec<(Fact, super::gate::Admitted)> = Vec::new();
+    let facts = ex.split_memories(&file.prose);
+    drops.notes.extend(ex.take_notes());
+    let first_drop = drops.lines.len();
+    let prose_words: std::collections::HashSet<String> = file
+        .prose
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(super::gate::fold)
+        .collect();
+    for f in facts? {
+        let n = tidy(&f.text).chars().count();
+        let text = if n > MAX_FACT {
+            if f.long && n <= MAX_LONG {
+                tidy(&f.text)
+            } else {
+                drops.add("too long", &f.text);
+                continue;
+            }
+        } else if let Some(t) = bounded(&f.text) {
+            t
+        } else {
+            drops.add("too short", &f.text);
+            continue;
+        };
+        if !grounded(&text, &file.prose) {
+            drops.add("ungrounded", &text);
+            continue;
+        }
+        // A model may put a person the file never names ("John Doe follows…"): never kept.
+        if invented_name(&text, &prose_words) {
+            drops.add("name not in the text", &text);
+            continue;
+        }
+        // A heading a model glued on ("Career: resumed gym training…") is not part of a fact.
+        let text = strip_label(&text);
+        match doc.admit(&text) {
+            Ok(a) => kept.push((f, a)),
+            Err(m) => drops.add(m.cause(), &text),
+        }
+    }
+    // A fact inside a sentence that was kept whole (or joined) is not proposed twice.
+    let wholes: Vec<String> = kept
+        .iter()
+        .filter(|(_, a)| {
+            matches!(
+                a,
+                super::gate::Admitted::Unsplit(_) | super::gate::Admitted::Joined(_)
             )
         })
-        .collect())
+        .map(|(_, a)| super::normalize(a.text()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut repeats: Vec<String> = Vec::new();
+    for (f, a) in kept {
+        let n = super::normalize(a.text());
+        if !seen.insert(n.clone()) {
+            repeats.push(a.text().to_owned());
+            continue;
+        }
+        // Over MAX_FACT after the gate (an unsplit or narrative sentence, a long one): kept up
+        // to MAX_LONG and marked, else dropped and listed (SPEC-08 review I).
+        let len = a.text().chars().count();
+        if len > MAX_LONG {
+            drops.add("too long", a.text());
+            continue;
+        }
+        let long = len > MAX_FACT;
+        if matches!(a, super::gate::Admitted::AsIs(_))
+            && wholes.iter().any(|w| w != &n && w.contains(&n))
+        {
+            drops.add("inside a kept sentence", a.text());
+            continue;
+        }
+        let (confidence, note) = match &a {
+            super::gate::Admitted::Repaired(_, who) => {
+                (0.6, Some(format!("subject repaired: {who}")))
+            }
+            super::gate::Admitted::Joined(_) => {
+                (0.7, Some("joined with the previous sentence".to_owned()))
+            }
+            super::gate::Admitted::Unsplit(_) => (0.8, None),
+            // SPEC-08 review F: kept, marked, lowest confidence, listed last.
+            super::gate::Admitted::Narrative(_) => (0.4, Some("narrative".to_owned())),
+            super::gate::Admitted::AsIs(t) => (doc.as_is_confidence(t), None),
+        };
+        let (confidence, note) = match (long, &a) {
+            (false, _) | (true, super::gate::Admitted::Narrative(_)) => (confidence, note),
+            (true, _) => (
+                0.5,
+                Some(note.map_or_else(|| "long".to_owned(), |n| format!("long; {n}"))),
+            ),
+        };
+        let mut c = candidate(
+            Fact {
+                text: a.text().to_owned(),
+                confidence,
+                ..f
+            },
+            Some("memories"),
+            format!("memories/{}", file.id),
+            &d,
+            labeler,
+        );
+        c.note = note;
+        out.push(c);
+    }
+    account(&doc, &out, drops, first_drop, &repeats);
+    Ok(out)
+}
+
+/// Does `text` name a person none of whose words appear in the prose?
+fn invented_name(text: &str, prose_words: &std::collections::HashSet<String>) -> bool {
+    persons(text).iter().any(|p| {
+        p.split([' ', '-'])
+            .filter(|w| !w.is_empty())
+            .all(|w| !prose_words.contains(w.trim_end_matches("'s")))
+    })
+}
+
+/// `text` without a leading one-to-three-word label ending in a colon ("Career: …").
+fn strip_label(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.iter().take(3).position(|w| w.ends_with(':')) {
+        Some(i) if i + 1 < words.len() => words[i + 1..].join(" "),
+        _ => text.to_owned(),
+    }
+}
+
+/// Every sentence of the prose must be a candidate, inside one, a repeat, or a listed drop;
+/// any other is listed "not extracted" (an extractor that skipped it). Nothing leaves the
+/// pipeline unrecorded (SPEC-08 review I).
+fn account(
+    doc: &super::gate::Doc,
+    out: &[super::Candidate],
+    drops: &mut Drops,
+    first_drop: usize,
+    repeats: &[String],
+) {
+    let sentences: Vec<&String> = doc.paragraphs().iter().flatten().collect();
+    let mut hit = vec![false; sentences.len()];
+    let dropped: Vec<String> = drops.lines[first_drop..]
+        .iter()
+        .map(|(_, t)| t.clone())
+        .collect();
+    for t in out
+        .iter()
+        .map(|c| c.text.as_str())
+        .chain(dropped.iter().map(String::as_str))
+        .chain(repeats.iter().map(String::as_str))
+    {
+        if let Some(k) = doc.sentence_index(t) {
+            hit[k] = true;
+        }
+    }
+    let texts: Vec<String> = out.iter().map(|c| super::normalize(&c.text)).collect();
+    // A sentence a repaired or reworded fact came from: ≥ 70 % of its content words in it.
+    let held: Vec<std::collections::HashSet<String>> = out
+        .iter()
+        .map(|c| c.text.as_str())
+        .chain(dropped.iter().map(String::as_str))
+        .chain(repeats.iter().map(String::as_str))
+        .map(|t| super::gate::content_keys(t).into_iter().collect())
+        .collect();
+    let covered = |s: &str| {
+        let w = super::gate::content_keys(s);
+        !w.is_empty()
+            && held
+                .iter()
+                .any(|h| w.iter().filter(|x| h.contains(*x)).count() * 10 >= w.len() * 7)
+    };
+    drops.read += sentences.len();
+    for (k, s) in sentences.iter().enumerate() {
+        let n = super::normalize(s);
+        if hit[k] || texts.iter().any(|c| c.contains(&n)) || covered(s) {
+            drops.accounted += 1;
+        } else {
+            drops.add("not extracted", s);
+        }
+    }
 }
 
 /// Candidates from a conversation (SPEC-05b §3, only with `--conversations`):
@@ -605,6 +847,16 @@ pub fn conversation_candidates(
     conv: &Conversation,
     ex: &dyn Extractor,
     labeler: &dyn super::Labeler,
+) -> Result<Vec<super::Candidate>, ExtractError> {
+    conversation_candidates_counted(conv, ex, labeler, &mut Drops::default())
+}
+
+/// [`conversation_candidates`], counting what was dropped and why.
+pub fn conversation_candidates_counted(
+    conv: &Conversation,
+    ex: &dyn Extractor,
+    labeler: &dyn super::Labeler,
+    drops: &mut Drops,
 ) -> Result<Vec<super::Candidate>, ExtractError> {
     let d = conversations_derivation(ex);
     let user: String = conv
@@ -623,8 +875,30 @@ pub fn conversation_candidates(
         .conversation_facts(conv)?
         .into_iter()
         .filter_map(|f| {
-            let text = bounded(&f.text)?;
-            (grounded(&text, &user) && !excluded(&text)).then_some(Fact { text, ..f })
+            let Some(text) = bounded(&f.text) else {
+                drops.add("length", &f.text);
+                return None;
+            };
+            if !grounded(&text, &user) {
+                drops.add("ungrounded", &text);
+                return None;
+            }
+            if excluded(&text) {
+                drops.add("transient", &text);
+                return None;
+            }
+            match well_formed(&text, None) {
+                // SPEC-08 §6: conversation facts keep their v1 score, capped at 0.6.
+                Ok(text) => Some(Fact {
+                    text,
+                    confidence: f.confidence.min(0.6),
+                    ..f
+                }),
+                Err(m) => {
+                    drops.add(m.cause(), &text);
+                    None
+                }
+            }
         })
         .map(|f| candidate(f, None, origin.clone(), &d, labeler))
         .collect())
@@ -641,6 +915,177 @@ impl super::Labeler for NoLabels {
 mod tests {
     use super::super::Message;
     use super::*;
+
+    fn run(prose: &str, ex: &dyn Extractor) -> (Vec<super::super::Candidate>, Drops) {
+        let mut d = Drops::default();
+        let file = super::super::v2::MemoryFile {
+            id: "t".into(),
+            prose: prose.into(),
+        };
+        let c = memory_candidates_counted(&file, ex, &crate::import::KeywordLabeler, &mut d)
+            .expect("extract");
+        (c, d)
+    }
+
+    /// SPEC-08 review I: a sentence over MAX_FACT is split at its structure; else kept whole
+    /// up to MAX_LONG, marked; else listed "too long". Nothing is lost silently.
+    #[test]
+    fn long_sentences_are_split_kept_or_listed() {
+        let s = "Aitor owns three areas at Txalaparta Analytics: the nightly ingestion jobs that load bank and card data from twelve partner institutions, \
+                 the dbt models that turn those loads into the finance team's monthly reporting tables, and the alerting that pages the on-call engineer \
+                 when a load arrives late or incomplete; he also runs the quarterly capacity review with the platform group and writes the post-incident \
+                 notes whenever something breaks in production over a weekend";
+        assert!(s.chars().count() > 400);
+        // Its first part is a list over MAX_FACT: lists are never stitched, so no clean split.
+        assert_eq!(split_long(s), None);
+        // Through the pipeline: clause splits at the semicolon and ", and writes", each part a
+        // contiguous span of the sentence; the list part, over MAX_FACT, kept whole [long].
+        let (c, d) = run(s, &HeuristicExtractor);
+        assert_eq!((d.read, d.accounted), (1, 1));
+        assert!(
+            c.iter().any(|c| c.note.as_deref() == Some("long")),
+            "{c:#?}"
+        );
+        for c in &c {
+            let body = c.text.strip_prefix("Aitor ").unwrap_or(&c.text);
+            assert!(s.contains(body), "not one contiguous span: {}", c.text);
+        }
+        // Semicolons and ", and <verb>" give contiguous pieces.
+        let s2 = "Aitor runs the nightly ingestion jobs that load bank and card data from twelve partner \
+                  institutions into the warehouse before six every morning; he also reviews the dbt models \
+                  that turn those loads into reporting tables, and writes the post-incident notes whenever \
+                  something breaks in production over a weekend or during a holiday";
+        let parts = split_long(s2).expect("split");
+        assert!(parts.len() >= 2, "{parts:#?}");
+        assert!(
+            parts.iter().all(|p| p.chars().count() <= MAX_FACT),
+            "{parts:#?}"
+        );
+        for p in &parts {
+            let body = p.strip_prefix("Aitor ").unwrap_or(p);
+            assert!(s2.contains(body), "not one contiguous span: {p}");
+        }
+        // The stitched shapes of the owner's run 2 never come back (SPEC-08 review P).
+        let garbled = "Txori ideation was intense through March, which reached a detailed 6-week launch plan with \
+                       milestones for design, testing, outreach to twelve climbing gyms, a pricing page, two \
+                       onboarding emails, a referral scheme for members, a press kit and a small launch party at \
+                       the Bilbao gym where the first users had tried the beta in February";
+        assert!(split_long(garbled).is_none_or(|v| v.iter().all(|p| !p.contains("was which"))));
+        assert!(!super::super::gate::stands(
+            "Txori ideation was which reached a detailed 6-week plan"
+        ));
+        assert!(!super::super::gate::stands(
+            "Txori continued later having a frank exchange where the partners disagreed"
+        ));
+        // No structure to split at: kept whole, marked, 0.5.
+        let blob = format!(
+            "Aitor keeps {} in a blue notebook on the kitchen shelf.",
+            "small notes about the house and the garden "
+                .repeat(9)
+                .trim()
+        );
+        assert!((MAX_FACT..MAX_LONG).contains(&blob.chars().count()));
+        let (c, d) = run(&blob, &HeuristicExtractor);
+        assert_eq!(c.len(), 1, "{d:?}");
+        assert_eq!(c[0].note.as_deref(), Some("long"));
+        assert!((c[0].confidence - 0.5).abs() < 1e-6);
+        assert_eq!((d.read, d.accounted), (1, 1));
+        // Over MAX_LONG and unsplittable: listed with its cause.
+        let huge = format!(
+            "Aitor keeps {} in a blue notebook.",
+            "small notes about the house and the garden "
+                .repeat(16)
+                .trim()
+        );
+        assert!(huge.chars().count() > MAX_LONG);
+        let (c, d) = run(&huge, &HeuristicExtractor);
+        assert!(c.is_empty());
+        assert_eq!(d.lines.len(), 1);
+        assert_eq!(d.lines[0].0, "too long");
+        assert_eq!((d.read, d.accounted), (1, 1));
+    }
+
+    /// A model's invented name never becomes a fact; a glued heading label is stripped.
+    #[test]
+    fn invented_names_and_heading_labels() {
+        struct Canned;
+        impl Extractor for Canned {
+            fn id(&self) -> String {
+                "canned".into()
+            }
+            fn split_memories(&self, _: &str) -> Result<Vec<Fact>, ExtractError> {
+                Ok([
+                    "John Doe follows the markets closely every week",
+                    "Career: Alex runs half marathons every spring",
+                ]
+                .into_iter()
+                .map(|t| Fact {
+                    text: t.into(),
+                    confidence: 0.8,
+                    ..Fact::default()
+                })
+                .collect())
+            }
+            fn conversation_facts(&self, _: &Conversation) -> Result<Vec<Fact>, ExtractError> {
+                Ok(Vec::new())
+            }
+        }
+        let prose = "**Career**\n\nAlex follows the markets closely every week. Alex runs half marathons every spring.";
+        let (c, d) = run(prose, &Canned);
+        assert_eq!(
+            c.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["Alex runs half marathons every spring"]
+        );
+        assert_eq!(d.lines[0].0, "name not in the text");
+        assert_eq!((d.read, d.accounted), (2, 2), "{:?}", d.lines);
+    }
+
+    /// SPEC-08 review I: every sentence is a candidate, inside one, a repeat or a listed drop,
+    /// for any extractor: one that skips sentences gets them listed "not extracted".
+    #[test]
+    fn every_sentence_is_accounted_for_whatever_the_extractor() {
+        struct FirstOnly;
+        impl Extractor for FirstOnly {
+            fn id(&self) -> String {
+                "first_only".into()
+            }
+            fn split_memories(&self, prose: &str) -> Result<Vec<Fact>, ExtractError> {
+                Ok(prose_sentences(prose)
+                    .into_iter()
+                    .take(1)
+                    .map(|text| Fact {
+                        text,
+                        confidence: 0.8,
+                        ..Fact::default()
+                    })
+                    .collect())
+            }
+            fn conversation_facts(&self, _: &Conversation) -> Result<Vec<Fact>, ExtractError> {
+                Ok(Vec::new())
+            }
+        }
+        let prose =
+            "Alex lives in Bilbao. Alex runs half marathons.\n\nAlex is allergic to penicillin.";
+        let (c, d) = run(prose, &FirstOnly);
+        assert_eq!(c.len(), 1);
+        assert_eq!(d.read, 3);
+        assert_eq!(d.accounted, 1);
+        let missing: Vec<&str> = d
+            .lines
+            .iter()
+            .filter(|(c, _)| *c == "not extracted")
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                "Alex runs half marathons.",
+                "Alex is allergic to penicillin."
+            ]
+        );
+        let (_, d) = run(prose, &HeuristicExtractor);
+        assert_eq!((d.read, d.accounted), (3, 3));
+    }
 
     #[test]
     fn prose_splits_into_atomic_facts() {
@@ -661,8 +1106,8 @@ mod tests {
                 "Alex's dentist is Dr. Ruiz at Clínica Sonrisa",
                 "Prefers Rust for backend services",
                 "writes Python for data tooling",
-                "Alex lives with their partner Jordan",
-                "Alex runs half marathons",
+                // Two people named: not split (SPEC-08 §2 rule 5).
+                "Alex lives with their partner Jordan, and runs half marathons",
             ]
         );
     }
@@ -708,6 +1153,16 @@ mod tests {
             .conversation_facts(&rp)
             .expect("x")
             .is_empty());
+    }
+
+    #[test]
+    fn conversation_confidence_is_capped() {
+        let c = conv(&["I work at Acme Robotics as a robotics engineer."]);
+        let got = conversation_candidates(&c, &HeuristicExtractor, &NoLabels).expect("c");
+        assert!(
+            !got.is_empty() && got.iter().all(|c| c.confidence <= 0.6),
+            "{got:?}"
+        );
     }
 
     #[test]

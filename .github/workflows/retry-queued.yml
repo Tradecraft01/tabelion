@@ -4,6 +4,9 @@ name: retry-queued
 # can't loop through runner minutes; if attempt 2 is cancelled in the queue too, it stays
 # blocking for a person to re-run. A run with any job that started and failed is left alone:
 # that is a real red, and scripts/ci-status.sh reports it as blocking.
+# Only a *cancelled* run can be a queue cancellation, so any other conclusion (a failure, or a
+# run refused before any runner, e.g. billing) skips the job without starting a runner. A PR
+# run cancelled because a newer push superseded it (concurrency) is not re-run either.
 on:
   workflow_run:
     workflows: [ci, desktop-macos, fuzz]
@@ -13,7 +16,7 @@ permissions:
 jobs:
   retry:
     if: >-
-      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.conclusion == 'cancelled' &&
       github.event.workflow_run.run_attempt < 2
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -24,8 +27,14 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WF: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
+          latest=$(gh api "repos/$REPO/actions/workflows/$WF/runs?branch=$BRANCH&per_page=1" --jq '.workflow_runs[0].id')
+          if [[ "$latest" != "$RUN" ]]; then
+            echo "run $RUN was superseded by $latest on $BRANCH: nothing to retry"; exit 0
+          fi
           jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --jq '.jobs[]' | jq -s .)
           # Jobs that did not succeed (skipped counts as fine).
           bad=$(jq '[.[] | select(.conclusion != "success" and .conclusion != "skipped")]' <<<"$jobs")

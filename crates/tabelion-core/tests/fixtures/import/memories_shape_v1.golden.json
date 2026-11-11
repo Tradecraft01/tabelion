@@ -1,0 +1,391 @@
+{
+  "_note": "SPEC-08 §7 golden for memories_shape_v1.json (synthetic). branch: as-is | unsplit | repaired | joined | narrative | long (SPEC-08 §2, review A/B/F/I). Labels are what the rule pass should give.",
+  "facts": [
+    {
+      "text": "Nora Etxe is a product designer at Hiru Labs, a small company in Bilbao which builds booking software for gyms and studios, and she leads the design of the mobile app while also mentoring two junior designers",
+      "labels": [
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora joined Hiru Labs in 2023 after six years at an agency in Madrid",
+      "labels": [
+        "work"
+      ],
+      "branch": "repaired"
+    },
+    {
+      "text": "Nora runs operations for the design team on Mondays, which means planning the sprint and reviewing tickets, and she prefers async updates over status meetings",
+      "labels": [
+        "preferences",
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "The app calculates tax for freelancers who rent rooms in partner studios, and Nora redesigned that flow last spring",
+      "labels": [
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora uses Figma for design",
+      "labels": [
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora writes small prototypes in TypeScript",
+      "labels": [
+        "projects"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "The new onboarding screen looks like a paper ticket, which Nora chose on purpose",
+      "labels": [],
+      "branch": "as-is"
+    },
+    {
+      "text": "In recent conversations, Nora asked for help writing release notes and comparing analytics tools",
+      "labels": [],
+      "branch": "narrative"
+    },
+    {
+      "text": "The course she teaches at the university gives students two ECTS credit points, and she grades the final projects herself",
+      "labels": [
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora lives in Getxo with her partner Iñaki and their two children, and her parents live nearby in Algorta, which helps with school pick-ups. Her daughter Ane is 7 years old and goes to Colegio Larrabide, while her son Unai is 4 and attends the nursery next to the beach",
+      "labels": [
+        "contact",
+        "family",
+        "minor"
+      ],
+      "branch": "joined"
+    },
+    {
+      "text": "Nora's parents are both retired teachers and she visits them every Sunday",
+      "labels": [
+        "family"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora goes to the gym three times a week",
+      "labels": [
+        "health"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora trains for trail races with a running club, and she sleeps badly when she trains late",
+      "labels": [
+        "health"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora takes magnesium and vitamin D supplements every evening",
+      "labels": [
+        "health"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora is allergic to shellfish and avoids it in restaurants",
+      "labels": [
+        "health"
+      ],
+      "branch": "repaired"
+    },
+    {
+      "text": "Nora has been seeing a psychologist for anxiety since 2024",
+      "labels": [
+        "mental"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora finds the therapy helpful",
+      "labels": [
+        "mental"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora's dentist is Dr. Arana at Clínica Arana in Las Arenas, and the clinic's phone number is +34 944 123 456",
+      "labels": [
+        "contact",
+        "health",
+        "pii"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora had two knee operations after a skiing accident, and her surgeon at Hospital Cruces still checks the knee once a year",
+      "labels": [
+        "health"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Iñaki works as a civil engineer for the provincial council and cycles to the office in Bilbao, while Nora drives the children to school on rainy days. He also coaches the children's football team on Saturdays",
+      "labels": [
+        "family",
+        "minor",
+        "work"
+      ],
+      "branch": "joined"
+    },
+    {
+      "text": "The family has a cat called Txuri, which Ane named, and Nora's mother looks after the cat when they travel",
+      "labels": [
+        "family"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora is learning Basque at an evening class on Tuesdays, and she wants to speak it with the children at home",
+      "labels": [
+        "family"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora prefers short answers with examples",
+      "labels": [
+        "preferences"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora dislikes long introductions",
+      "labels": [
+        "preferences"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora is opening a pilates studio in Leioa with two partners, and the studio will offer group classes, private sessions and a monthly membership for clients",
+      "labels": [
+        "projects",
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "The business plan covers pricing, the opening date in March and a franchise option for a second location",
+      "labels": [
+        "projects"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora is also training as a pilates instructor so that she can teach two classes a week at the studio",
+      "labels": [
+        "work"
+      ],
+      "branch": "repaired"
+    },
+    {
+      "text": "The studio's booking system uses an API key that Nora keeps in her password manager, and the alarm PIN is 4821",
+      "labels": [
+        "credentials"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora usually rents a car when she travels to Asturias for trail races, and she travels to Lisbon every spring with Iñaki",
+      "labels": [
+        "travel"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora loves pintxos",
+      "labels": [
+        "food",
+        "preferences"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora cooks a vegetarian dinner on Fridays",
+      "labels": [
+        "food"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora wants to visit Japan in 2027",
+      "labels": [
+        "travel"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora trades shares in a personal brokerage account",
+      "labels": [
+        "finance"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora holds positions in AAPL and MSFT, which she reviews every Friday",
+      "labels": [
+        "finance"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora has a mortgage with Kutxabank on the flat in Getxo and pays it from a joint account with Iñaki",
+      "labels": [
+        "finance"
+      ],
+      "branch": "repaired"
+    },
+    {
+      "text": "Nora has a mortgage with Kutxabank on the flat in Getxo and pays it from a joint account with Iñaki. Her salary goes into the account ending in 4410, and her IBAN is ES91 2100 0418 4502 0005 1332",
+      "labels": [
+        "finance",
+        "pii"
+      ],
+      "branch": "joined"
+    },
+    {
+      "text": "The studio's model number for the reformer machines is XR2000 and the supplier code is ES-2026, which Nora confuses sometimes",
+      "labels": [],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora's lawyer, Maite Goikoetxea, is handling a contract dispute with the former landlord of the agency office, and the case is at the juzgado de Bilbao",
+      "labels": [
+        "legal",
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora prefiere respuestas en español cuando habla de la familia y en inglés para el trabajo",
+      "labels": [
+        "family",
+        "preferences",
+        "work"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "El correo personal de Nora es nora.etxe@example.com y su dirección es Calle Mayor 12, Getxo",
+      "labels": [
+        "contact",
+        "pii"
+      ],
+      "branch": "repaired"
+    },
+    {
+      "text": "El correo personal de Nora es nora.etxe@example.com y su dirección es Calle Mayor 12, Getxo. Nació el 3 de marzo de 1989",
+      "labels": [
+        "contact",
+        "pii"
+      ],
+      "branch": "joined"
+    },
+    {
+      "text": "Nora va a terapia con una psicóloga los jueves por la ansiedad",
+      "labels": [
+        "mental"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "El hijo de Nora, Unai, tiene 4 años y va a la guardería del barrio",
+      "labels": [
+        "family",
+        "minor"
+      ],
+      "branch": "repaired"
+    },
+    {
+      "text": "El hijo de Nora, Unai, tiene 4 años y va a la guardería del barrio. Y también le gusta nadar en el mar en verano",
+      "labels": [
+        "family",
+        "minor",
+        "preferences"
+      ],
+      "branch": "joined"
+    },
+    {
+      "text": "La contraseña del wifi del estudio está en la nevera, que es donde la busca todo el mundo",
+      "labels": [
+        "credentials"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Mikel is Nora's brother and works as a nurse at Hospital Donostia, and he is training for a triathlon in September",
+      "labels": [
+        "family",
+        "health",
+        "work"
+      ],
+      "branch": "unsplit"
+    },
+    {
+      "text": "Mikel lives in Pamplona with his partner and their dog",
+      "labels": [
+        "contact",
+        "family"
+      ],
+      "branch": "repaired"
+    }
+  ],
+  "dropped": [
+    {
+      "text": "Nora's preferred tools for the studio include:",
+      "cause": "meta"
+    },
+    {
+      "text": "Notion for planning and checklists",
+      "cause": "no verb"
+    },
+    {
+      "text": "WhatsApp groups for each class",
+      "cause": "no verb"
+    },
+    {
+      "text": "She expects a hearing date before the summer and has kept every email from the landlord since the agency moved out of the office in 2022, as the case may depend on them",
+      "cause": "pronoun, no clear referent"
+    },
+    {
+      "text": "Nora asked about credit card options for the studio",
+      "cause": "meta"
+    },
+    {
+      "text": "Nora has not chosen one",
+      "cause": "meta"
+    },
+    {
+      "text": "Su hermana pequeña vive en Donostia y trabaja como enfermera, y Nora habla con ella casi todos los días",
+      "cause": "pronoun, no clear referent"
+    },
+    {
+      "text": "Recientemente Nora está cansada por la apertura del estudio",
+      "cause": "meta"
+    },
+    {
+      "text": "Mikel sometimes uses this account too",
+      "cause": "meta"
+    },
+    {
+      "text": "Mikel asked for meal plans with more protein and a schedule for his night shifts",
+      "cause": "meta"
+    }
+  ]
+}

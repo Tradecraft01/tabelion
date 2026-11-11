@@ -16,8 +16,8 @@ use std::path::Path;
 use anyhow::Result;
 use serde_json::json;
 use tabelion_core::import::attribution::Tag;
-use tabelion_core::import::is_near_duplicate;
 use tabelion_core::import::sensitivity::{group_of, group_rank};
+use tabelion_core::import::Likely;
 use tabelion_core::{Label, MemoryId, MemoryStatus};
 
 use crate::args::{parse_labels, Args};
@@ -47,6 +47,8 @@ pub enum Key {
     Quit,
     /// `?` or `h`.
     Help,
+    /// Enter: the default action (skip, for a likely duplicate or a conflict).
+    Enter,
     /// Anything else.
     Other,
 }
@@ -63,6 +65,7 @@ pub fn key_of(b: u8) -> Key {
         b's' | b'S' | b' ' | b'n' | b'N' => Key::Skip,
         b'q' | b'Q' | 0x03 | 0x04 | 0x1b => Key::Quit,
         b'?' | b'h' | b'H' => Key::Help,
+        b'\r' | b'\n' => Key::Enter,
         _ => Key::Other,
     }
 }
@@ -79,7 +82,8 @@ struct Item {
     from: String,
     origin: Option<String>,
     confidence: f32,
-    dup: bool,
+    /// Likely duplicate of, or conflict with, another memory (SPEC-08 §5).
+    dup: Option<(Likely, String)>,
     done: bool,
 }
 
@@ -117,14 +121,17 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         let st = v
             .state(&crate::unlock::space(&cfg, &v))
             .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-        let accepted: Vec<&str> = st
+        let accepted: Vec<(String, &str)> = st
             .memories
             .values()
             .filter(|m| m.status == MemoryStatus::Accepted)
-            .filter_map(|m| m.content.as_deref())
+            .filter_map(|m| Some((short(&m.id), m.content.as_deref()?)))
             .collect();
-        crate::review::pending(st)
-            .into_iter()
+        let waiting = crate::review::pending(st);
+        let mut flags = crate::review::likely_flags(&accepted, &waiting);
+        waiting
+            .iter()
+            .copied()
             .filter(|m| crate::review::matches(m, label.as_ref(), a.flag("from")))
             .map(|m| {
                 let text = m.content.clone().unwrap_or_default();
@@ -132,7 +139,7 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
                     id: m.id,
                     group: group_of(&m.labels),
                     labels: m.labels.clone(),
-                    dup: is_near_duplicate(&text, accepted.iter().copied()),
+                    dup: flags.remove(&m.id),
                     from: display_source(&cfg, m),
                     origin: m.provenance.origin_ref.clone(),
                     confidence: m.confidence,
@@ -146,8 +153,14 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         println!("Nothing waiting for review.");
         return Ok(());
     }
-    // Stable: within a group, the waiting order.
-    items.sort_by_key(|i| group_rank(&i.group));
+    // Within a group: likely duplicates and conflicts last, then lower confidence later
+    // (SPEC-08 §5, §6); otherwise the waiting order.
+    items.sort_by(|a, b| {
+        group_rank(&a.group)
+            .cmp(&group_rank(&b.group))
+            .then(a.dup.is_some().cmp(&b.dup.is_some()))
+            .then(b.confidence.total_cmp(&a.confidence))
+    });
     let mut owner = Owner::open(dir).await?;
     let mut input = stdin_input();
     run(&mut items, &mut owner, input.as_mut()).await
@@ -199,14 +212,23 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
             labels_str(&it.labels),
             it.from,
             it.confidence,
-            if it.dup {
-                format!("  {}", yellow("dup? close to something you accepted"))
-            } else {
-                String::new()
+            match &it.dup {
+                None => String::new(),
+                Some((Likely::Duplicate, id)) =>
+                    format!("  {}", yellow(&format!("likely duplicate of {id}"))),
+                Some((Likely::Conflict, id)) =>
+                    format!("  {}", yellow(&format!("conflicts with {id}"))),
             }
         );
         println!("  {}", clean(&it.text));
-        print!("{} ", dim("[a/r/l/A/R/t/s/q]"));
+        print!(
+            "{} ",
+            dim(if it.dup.is_some() {
+                "[a/r/l/A/R/t/S/q] (Enter skips)"
+            } else {
+                "[a/r/l/A/R/t/s/q]"
+            })
+        );
         flush()?;
         let Some(b) = input.key()? else {
             println!();
@@ -229,8 +251,11 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
             }
             k @ (Key::AcceptGroup | Key::RejectGroup) => {
                 let accept = k == Key::AcceptGroup;
+                // Accepting the rest leaves likely duplicates and conflicts waiting (their
+                // default is skip); rejecting the rest includes them.
                 let rest: Vec<usize> = (i..n)
                     .filter(|&j| !items[j].done && items[j].group == group)
+                    .filter(|&j| !accept || items[j].dup.is_none())
                     .collect();
                 print!(
                     "{} {} proposals in {group}{}? [y/N] ",
@@ -369,7 +394,12 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
                 println!("q");
                 break;
             }
-            Key::Help | Key::Other => println!("{}", dim(KEYS)),
+            Key::Enter if items[i].dup.is_some() => {
+                t.skipped += 1;
+                println!("skipped");
+                i += 1;
+            }
+            Key::Help | Key::Other | Key::Enter => println!("{}", dim(KEYS)),
         }
     }
     let left = items.iter().filter(|x| !x.done).count();
@@ -400,6 +430,11 @@ mod tests {
         }
         assert_eq!(key_of(b'?'), Key::Help);
         assert_eq!(key_of(b'x'), Key::Other);
+        assert_eq!(
+            key_of(b'\r'),
+            Key::Enter,
+            "Enter: skip for a likely duplicate"
+        );
     }
 
     #[test]

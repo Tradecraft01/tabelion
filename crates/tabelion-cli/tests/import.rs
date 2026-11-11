@@ -75,8 +75,8 @@ fn import_review_and_what_agents_see() {
     let dentist = id_of(&e.ok(&["review"]), "dentist");
     assert!(e.ok(&["review", "accept", &dentist]).contains("(health)"));
     let tea = id_of(&e.ok(&["review"]), "I prefer green tea");
-    let out = e.ok(&["review", "accept", &tea, "--labels", "food,preferences"]);
-    assert!(out.contains("(food,preferences)"), "{out}");
+    let out = e.ok(&["review", "accept", &tea, "--labels", "preferences"]);
+    assert!(out.contains("(preferences)"), "{out}");
     let new_tea = out.split_whitespace().nth(1).expect("id").to_owned();
     let shown = e.ok(&["show", &new_tea]);
     assert!(
@@ -300,14 +300,18 @@ fn import_v2_memories_attribution_and_sensitivity() {
     assert!(out.contains("Conversations were not read"), "{out}");
     assert!(out.contains("Extractor: heuristic_v1."), "{out}");
     assert!(err.contains("no local model answered"), "{err}");
-    assert!(out.contains("20 candidate memories proposed"), "{out}");
+    assert!(
+        out.contains("19 candidate memories proposed")
+            && out.contains("about Jordan, who has a job of their own"),
+        "{out}"
+    );
     assert!(
         out.contains("Sensitive: ") && out.contains("pii") && out.contains("health"),
         "{out}"
     );
     let r = pending_texts(&e);
     assert!(
-        r.contains("import:claude:memories") && r.contains("20 waiting"),
+        r.contains("import:claude:memories") && r.contains("19 waiting"),
         "{r}"
     );
     assert!(!r.contains("Secret Corp"));
@@ -368,9 +372,11 @@ fn import_v2_memories_attribution_and_sensitivity() {
         "heuristic",
         "--tag",
         "c0000004=other:Jordan",
+        "--tag",
+        "memories/7f3c1a2e-5b6d-4e8f-9a01-23456789abcd#about:jordan=other:Jordan",
     ]);
     assert!(
-        out.contains("Not yours, so not imported: 3 about Jordan"),
+        out.contains("Not yours, so not imported: 4 about Jordan"),
         "{out}"
     );
     assert!(!out.contains("held back"), "{out}");
@@ -389,7 +395,7 @@ fn import_v2_memories_attribution_and_sensitivity() {
         "heuristic",
     ]);
     assert!(
-        out.contains("Not yours, so not imported: 3 about Jordan")
+        out.contains("Not yours, so not imported: 4 about Jordan")
             && !out.contains("held back")
             && out.contains("decided in an earlier import"),
         "{out}"
@@ -399,7 +405,7 @@ fn import_v2_memories_attribution_and_sensitivity() {
     e.fails(&["review", "clear-attribution"], 1); // needs --yes off a TTY
     assert!(e
         .ok(&["review", "clear-attribution", "--yes"])
-        .contains("Cleared 1 attribution"));
+        .contains("Cleared 2 attribution"));
     let out = e.ok(&[
         "import",
         &v2("export"),
@@ -408,7 +414,7 @@ fn import_v2_memories_attribution_and_sensitivity() {
         "heuristic",
     ]);
     assert!(
-        out.contains("held back") && !out.contains("about Jordan"),
+        out.contains("held back") && !out.contains("Not yours"),
         "{out}"
     );
     e.fails(
@@ -437,7 +443,8 @@ fn import_v2_memories_attribution_and_sensitivity() {
         "--tag",
         "c0000004=me",
     ]);
-    assert!(out.contains("25 candidate memories proposed"), "{out}");
+    // 25 less the partner's job in the memories file, which is asked about on its own.
+    assert!(out.contains("24 candidate memories proposed"), "{out}");
     assert!(pending_texts(&e2).contains("tea to coffee"));
 }
 
@@ -468,7 +475,7 @@ fn review_tags_a_conversation_as_someone_elses() {
     assert!(o.status.success(), "{out}");
     assert!(out.contains("rejected: the conversation is Sam's"), "{out}");
     assert!(
-        out.contains("rejected 20") && out.contains("0 still waiting"),
+        out.contains("rejected 19") && out.contains("0 still waiting"),
         "{out}"
     );
     assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
@@ -476,7 +483,7 @@ fn review_tags_a_conversation_as_someone_elses() {
     e.ok(&["review", "clear-rejected", "--yes"]);
     let out = e.ok(&["import", &v2("export"), "--extractor", "heuristic"]);
     assert!(
-        out.contains("Not yours, so not imported: 20 about Sam")
+        out.contains("Not yours, so not imported: 19 about Sam")
             && out.contains("0 candidate memories proposed"),
         "{out}"
     );
@@ -508,7 +515,7 @@ fn a_failed_import_points_at_older_candidates() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "{out}\n{err}");
     assert!(
-        out.contains("Nothing from this import was added. 20 older candidates are still waiting"),
+        out.contains("Nothing from this import was added. 19 older candidates are still waiting"),
         "{out}\n{err}"
     );
     assert!(err.contains("not reachable"), "{err}");
@@ -600,4 +607,244 @@ fn verbose_reports_token_counts_per_request() {
         out.contains("1 candidate memories proposed"),
         "merged, no duplicates: {out}"
     );
+}
+
+/// SPEC-08 §1: `--dry-run` lists every candidate with its labels and why, proposes nothing,
+/// writes no event and no ledger entry, and ignores (but counts) rejection fingerprints.
+#[test]
+fn dry_run_writes_nothing_and_counts_ignored_rejections() {
+    let e = Env::new();
+    e.init();
+    let zip = v2("export/memories-000.zip");
+    let ledger = ledger_now(&e);
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(out.contains("Alex is allergic to penicillin"), "{out}");
+    assert!(
+        out.contains("health←allergic"),
+        "the term behind a label: {out}"
+    );
+    assert!(out.contains("pii←email"), "the detector behind pii: {out}");
+    assert!(out.contains("Dry run: nothing was proposed"), "{out}");
+    assert!(out.contains("Rejected before: 0"), "{out}");
+    assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
+    assert_eq!(ledger_now(&e), ledger, "no ledger entry");
+
+    // After a real import and one rejection: the rejected text is shown, counted and not
+    // dropped; everything else is an exact duplicate of a waiting proposal.
+    e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    let id = id_of(&pending_texts(&e), "penicillin");
+    e.ok(&["review", "reject", &id]);
+    let waiting = pending_texts(&e);
+    let ledger = ledger_now(&e);
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(out.contains("Alex is allergic to penicillin"), "{out}");
+    assert!(out.contains("[rejected before: ignored]"), "{out}");
+    assert!(out.contains("Rejected before: 1"), "{out}");
+    assert!(out.contains("[duplicate of proposal "), "{out}");
+    assert!(out.contains("(0 would be proposed)"), "{out}");
+    assert!(out.contains("[asked about first: about Jordan"), "{out}");
+    assert_eq!(pending_texts(&e), waiting);
+    assert_eq!(ledger_now(&e), ledger, "no ledger entry");
+}
+
+/// The ledger as `ledger tail` shows it (or its "no ledger yet" refusal).
+fn ledger_now(e: &Env) -> String {
+    let o = e.out(&["ledger", "tail", "-n", "200"]);
+    format!(
+        "{:?}\n{}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout)
+    )
+}
+
+/// The synthetic memories fixture (SPEC-08) as a memories part zip in `dir`.
+fn shape_zip(dir: &std::path::Path) -> String {
+    fixture_zip(dir, "memories_shape_v1.json")
+}
+
+/// A memories fixture as `memories/shape.json` in a part zip in `dir`.
+fn fixture_zip(dir: &std::path::Path, name: &str) -> String {
+    use std::io::Write as _;
+    let path = dir.join("memories-000.zip");
+    let f = std::fs::File::create(&path).expect("create");
+    let mut z = zip::ZipWriter::new(f);
+    z.start_file(
+        "memories/shape.json",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .expect("start");
+    z.write_all(&std::fs::read(fixture(name)).expect("fixture"))
+        .expect("write");
+    z.finish().expect("finish");
+    path.display().to_string()
+}
+
+/// SPEC-08 acceptance 3: in a memories file, facts about another person with a job of their
+/// own (a shared account) go to the attribution path, never straight into the owner's space.
+#[test]
+fn another_persons_job_in_the_memories_file_is_asked_about() {
+    let e = Env::new();
+    e.init();
+    let zip = shape_zip(&e.dir());
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert!(
+        out.contains("about Mikel, who has a job of their own"),
+        "{out}"
+    );
+    assert!(
+        out.contains("about Iñaki, who has a job of their own"),
+        "{out}"
+    );
+    let r = pending_texts(&e);
+    assert!(!r.contains("Mikel"), "held back, not proposed: {r}");
+    let out = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--tag",
+        "memories/shape#about:mikel=other:Mikel",
+        "--tag",
+        "memories/shape#about:inaki=me",
+    ]);
+    assert!(
+        out.contains("Not yours, so not imported: 2 about Mikel"),
+        "{out}"
+    );
+    let r = pending_texts(&e);
+    assert!(!r.contains("Mikel") && r.contains("Iñaki works"), "{r}");
+    // The grouping key's name never leaves the CLI as text (ADR-0018): not in the ledger, not in
+    // the proposals' provenance (origin stays `memories/shape`), not in the daemon's log.
+    let out = e.tmp.path().join("ledger.jsonl");
+    e.ok(&["ledger", "export", "--out", &out.display().to_string()]);
+    let ledger = std::fs::read_to_string(&out).expect("ledger");
+    let log = std::fs::read_to_string(e.dir().join("daemon.log")).unwrap_or_default();
+    for hay in [&ledger, &log] {
+        let low = hay.to_lowercase();
+        for name in ["mikel", "inaki", "iñaki", "#about", "about:"] {
+            assert!(!low.contains(name), "{name}: {hay}");
+        }
+    }
+    assert!(ledger.contains("attribution_set"), "{ledger}");
+    let ina = r
+        .lines()
+        .find(|l| l.contains("Iñaki works"))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("Iñaki's proposal");
+    let show = e.ok(&["show", ina]);
+    let origin = show
+        .lines()
+        .find(|l| l.trim_start().starts_with("origin"))
+        .expect("origin line");
+    assert!(origin.trim_end().ends_with("memories/shape"), "{show}");
+}
+
+/// SPEC-08 §5: a proposal that likely duplicates or conflicts with a memory is flagged with
+/// that memory's id and listed last in its review group.
+#[test]
+fn likely_duplicates_and_conflicts_are_flagged_and_listed_last() {
+    let e = Env::new();
+    e.init();
+    e.ok(&[
+        "remember",
+        "Nora goes to the gym four times a week",
+        "--labels",
+        "health",
+    ]);
+    let zip = shape_zip(&e.dir());
+    let dry = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(dry.contains("[conflicts with accepted "), "{dry}");
+    e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    let list = e.ok(&["review", "list", "--by-label"]);
+    let health: Vec<&str> = list.lines().filter(|l| l.starts_with("health")).collect();
+    let last = health.last().expect("health rows");
+    assert!(
+        last.contains("conflicts with") && last.contains("gym three times"),
+        "{list}"
+    );
+    assert_eq!(
+        health
+            .iter()
+            .filter(|l| l.contains("conflicts with"))
+            .count(),
+        1,
+        "{list}"
+    );
+}
+
+/// SPEC-08 review D, E: the document subject is treated as the owner (one line, never asked
+/// about; --tag overrides), another named person with a job is asked about, every dropped line
+/// is listed with its cause, and narrative is kept and marked.
+#[test]
+fn the_document_subject_is_you_and_every_drop_is_listed() {
+    let e = Env::new();
+    e.init();
+    // A longer version of a short dated fact in the file is already accepted.
+    e.ok(&[
+        "remember",
+        "Aitor joined the company in 2021 after five years at a consultancy in Bilbao",
+        "--labels",
+        "work",
+    ]);
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let dry = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(dry.contains("Treating 'Aitor Zubia' as you"), "{dry}");
+    // SPEC-08 review I: every sentence accounted for.
+    assert!(
+        dry.contains("30 sentences read, 30 accounted for."),
+        "{dry}"
+    );
+    // SPEC-08 review M: a value in one fact and not the other is a likely duplicate.
+    let short = dry
+        .lines()
+        .position(|l| l.trim_end().ends_with("Aitor joined the company in 2021"))
+        .expect("short fact");
+    let flags = dry.lines().nth(short + 1).unwrap_or_default();
+    assert!(
+        flags.contains("[likely duplicate of accepted") && !flags.contains("conflicts"),
+        "{flags}"
+    );
+    let asked: Vec<&str> = dry
+        .lines()
+        .filter(|l| l.contains("[asked about first"))
+        .collect();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|l| l.contains("about Mikel")),
+        "only the cousin is asked about: {dry}"
+    );
+    assert!(dry.contains("dropped before review"), "{dry}");
+    assert!(
+        dry.contains("[inside a kept sentence]  Mikel is Aitor's cousin"),
+        "{dry}"
+    );
+    assert!(dry.contains("[narrative]"), "{dry}");
+    let lines: Vec<&str> = dry.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("Sagrada Família on a trip"))
+        .expect("Sagrada row");
+    assert!(
+        lines[at + 1].contains("travel") && !lines[at + 1].contains("family"),
+        "a proper name gives no family label: {}",
+        lines[at + 1]
+    );
+    // Overridden: not treated as you.
+    let dry = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--dry-run",
+        "--tag",
+        "memories/shape=other:Aitor",
+    ]);
+    assert!(!dry.contains("Treating"), "{dry}");
+    // A real import says it once, and proposes the subject's facts.
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert_eq!(
+        out.matches("Treating 'Aitor Zubia' as you").count(),
+        1,
+        "{out}"
+    );
+    assert!(pending_texts(&e).contains("Aitor drinks green tea"));
 }

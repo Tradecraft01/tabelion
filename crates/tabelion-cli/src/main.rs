@@ -11,6 +11,7 @@ mod args;
 mod client;
 mod clients;
 mod doctor;
+mod dry_run;
 mod home;
 mod import_cmd;
 mod keys;
@@ -52,13 +53,15 @@ Your memories
 
 Bring in what other assistants learned
   tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama]
-                       [--tag REF=me|other:NAME|roleplay]... [--verbose]
+                       [--tag REF=me|other:NAME|roleplay]... [--verbose] [--dry-run]
                                          a ChatGPT or Claude export: a .zip, conversations.json, or a
                                          Claude manifest.json / its folder / a zip of its parts. The
                                          memories file is read first; conversations only with
                                          --conversations. A local model (Ollama) splits facts when one
                                          answers. Conversations that look like another person are
-                                         asked about (or held back; --tag decides them)
+                                         asked about (or held back; --tag decides them). --dry-run
+                                         lists every candidate with its labels and why, proposes
+                                         nothing and writes nothing
   tabelion review [--label X] [--from SOURCE] [--by-label]
                                          proposals waiting for you (imports and agents); on a terminal,
                                          grouped by label, one key each: a accept · r reject · l relabel

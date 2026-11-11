@@ -26,3 +26,7 @@ zeroize = { version = "1", features = ["derive"] }
 # Argon2id (64 MiB, t=3) and other libsodium primitives are slow unoptimised; tests use them.
 [profile.dev.package.libsodium-sys-stable]
 opt-level = 3
+
+# The import pipeline is fuzzed in-repo (tests/import_fuzz.rs): optimise it under `cargo test`.
+[profile.test.package.tabelion-core]
+opt-level = 1

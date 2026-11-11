@@ -4,10 +4,20 @@ name: desktop-macos
 # cancelled after 15 min in the queue, with no runner and no step run, and main showed red).
 # A run cancelled before any step started is re-run once by retry-queued.yml; a failing
 # step is never retried.
+# macOS minutes cost 10x Linux ones: it runs on main, on PRs that touch the app or its
+# packaging, and by hand (workflow_dispatch) on a PR that changes the door or the app protocol.
 on:
   push:
+    branches: [main]
   pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "scripts/package-macos.sh"
+      - ".github/workflows/desktop-macos.yml"
   workflow_dispatch:
+concurrency:
+  group: desktop-macos-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   desktop-macos:
     runs-on: macos-latest

@@ -1,0 +1,168 @@
+{"text": "I go to the gym four mornings a week", "labels": ["health"], "lang": "en"}
+{"text": "Sam takes vitamin D and iron supplements", "labels": ["health"], "lang": "en"}
+{"text": "I usually sleep badly before long flights", "labels": ["health", "travel"], "lang": "en"}
+{"text": "Priya is allergic to peanuts", "labels": ["health"], "lang": "en"}
+{"text": "Leo had knee surgery in 2023", "labels": ["health"], "lang": "en"}
+{"text": "My GP prescribed medication for my migraines", "labels": ["health"], "lang": "en"}
+{"text": "Ana trains for a marathon with her running club", "labels": ["health"], "lang": "en"}
+{"text": "Tengo alergia al marisco", "labels": ["health"], "lang": "es"}
+{"text": "Va al gimnasio tres veces por semana", "labels": ["health"], "lang": "es"}
+{"text": "Mi médico dice que tengo el colesterol alto", "labels": ["health"], "lang": "es"}
+{"text": "I have been seeing a therapist for a year", "labels": ["mental"], "lang": "en"}
+{"text": "Sam struggles with anxiety before presentations", "labels": ["mental"], "lang": "en"}
+{"text": "I was diagnosed with ADHD as an adult", "labels": ["health", "mental"], "lang": "en"}
+{"text": "Priya had burnout last spring", "labels": ["mental"], "lang": "en"}
+{"text": "My psychologist suggested journaling", "labels": ["mental"], "lang": "en"}
+{"text": "Voy a terapia los martes", "labels": ["mental"], "lang": "es"}
+{"text": "Mi psicóloga me ayuda con la ansiedad", "labels": ["mental"], "lang": "es"}
+{"text": "Leo had depression in his twenties", "labels": ["mental"], "lang": "en"}
+{"text": "Ana sees a psychiatrist every month", "labels": ["mental"], "lang": "en"}
+{"text": "My lawyer is preparing the custody papers", "labels": ["family", "legal"], "lang": "en"}
+{"text": "We are in a contract dispute with our old landlord", "labels": ["legal"], "lang": "en"}
+{"text": "Sam was sued by a former client", "labels": ["legal", "work"], "lang": "en"}
+{"text": "Priya's divorce is going through the courts", "labels": ["family", "legal"], "lang": "en"}
+{"text": "Tengo un juicio en el juzgado de Bilbao en marzo", "labels": ["legal"], "lang": "es"}
+{"text": "Mi abogada lleva la demanda contra la constructora", "labels": ["legal"], "lang": "es"}
+{"text": "Leo's attorney filed the lawsuit last week", "labels": ["legal"], "lang": "en"}
+{"text": "The court hearing is set for June", "labels": ["legal"], "lang": "en"}
+{"text": "Ana pidió la custodia de su hija", "labels": ["family", "legal", "minor"], "lang": "es"}
+{"text": "I pay the mortgage from a joint account", "labels": ["finance"], "lang": "en"}
+{"text": "Sam's salary is paid on the 25th", "labels": ["finance"], "lang": "en"}
+{"text": "I trade shares in a brokerage account", "labels": ["finance"], "lang": "en"}
+{"text": "Priya is saving for a deposit on a flat", "labels": ["finance"], "lang": "en"}
+{"text": "Leo invests in index funds every month", "labels": ["finance"], "lang": "en"}
+{"text": "Ana has a student loan of twenty thousand euros", "labels": ["finance"], "lang": "en"}
+{"text": "Tengo una hipoteca con el banco desde 2019", "labels": ["finance"], "lang": "es"}
+{"text": "Ahorra cada mes para la jubilación y su pensión", "labels": ["finance"], "lang": "es"}
+{"text": "Mi sueldo entra en la cuenta conjunta", "labels": ["finance"], "lang": "es"}
+{"text": "I keep my savings in a high-interest savings account", "labels": ["finance"], "lang": "en"}
+{"text": "I live with my partner and our two kids", "labels": ["family"], "lang": "en"}
+{"text": "My parents live near the coast", "labels": ["family"], "lang": "en"}
+{"text": "Sam's brother works in Lyon", "labels": ["family", "work"], "lang": "en"}
+{"text": "Priya's mother visits every Sunday", "labels": ["family"], "lang": "en"}
+{"text": "Leo is married to Ana", "labels": ["family"], "lang": "en"}
+{"text": "Mis padres viven en el pueblo", "labels": ["family"], "lang": "es"}
+{"text": "Mi hermana es enfermera", "labels": ["family", "work"], "lang": "es"}
+{"text": "Ana and her husband share the cooking", "labels": ["family", "food"], "lang": "en"}
+{"text": "My grandmother turned ninety this year", "labels": ["family"], "lang": "en"}
+{"text": "Su pareja trabaja desde casa", "labels": ["family", "work"], "lang": "es"}
+{"text": "My daughter Lucia is 6 years old", "labels": ["family", "minor"], "lang": "en"}
+{"text": "Our son goes to primary school near home", "labels": ["family", "minor"], "lang": "en"}
+{"text": "Sam's kids attend the nursery on Calle Luna", "labels": ["family", "minor"], "lang": "en"}
+{"text": "Mi hijo Pablo tiene 9 años", "labels": ["family", "minor"], "lang": "es"}
+{"text": "La niña va a la guardería por las mañanas", "labels": ["family", "minor"], "lang": "es"}
+{"text": "Priya's son Arjun is 12", "labels": ["family", "minor"], "lang": "en"}
+{"text": "My children's school is Colegio Arenal", "labels": ["family", "minor"], "lang": "en"}
+{"text": "Su hija va al colegio en bici", "labels": ["family", "minor"], "lang": "es"}
+{"text": "Leo picks up his daughter from kindergarten", "labels": ["family", "minor"], "lang": "en"}
+{"text": "My email is sam.example@example.org", "labels": ["contact", "pii"], "lang": "en"}
+{"text": "Call me on +34 611 222 333", "labels": ["contact", "pii"], "lang": "en"}
+{"text": "My IBAN is DE89 3704 0044 0532 0130 00", "labels": ["finance", "pii"], "lang": "en"}
+{"text": "My passport number is X7654321", "labels": ["pii"], "lang": "en"}
+{"text": "I was born on 14 February 1987", "labels": ["pii"], "lang": "en"}
+{"text": "Our address is 22 Elm Street", "labels": ["pii"], "lang": "en"}
+{"text": "Nací el 2 de mayo de 1990", "labels": ["pii"], "lang": "es"}
+{"text": "Mi DNI es 12345678Z", "labels": ["pii"], "lang": "es"}
+{"text": "Vivo en la Calle Mayor 8, Leioa", "labels": ["contact", "pii"], "lang": "es"}
+{"text": "Mi correo es ana.ejemplo@example.com", "labels": ["contact", "pii"], "lang": "es"}
+{"text": "The wifi password is on the fridge", "labels": ["credentials"], "lang": "en"}
+{"text": "My API key for the weather service is in the vault", "labels": ["credentials"], "lang": "en"}
+{"text": "The alarm PIN is 2580", "labels": ["credentials"], "lang": "en"}
+{"text": "I keep recovery codes in a drawer", "labels": ["credentials"], "lang": "en"}
+{"text": "La contraseña del router es la de siempre", "labels": ["credentials"], "lang": "es"}
+{"text": "Sam stores the access token in an env file", "labels": ["credentials"], "lang": "en"}
+{"text": "My passphrase for the disk is long", "labels": ["credentials"], "lang": "en"}
+{"text": "La clave del wifi la tiene mi hermano", "labels": ["credentials", "family"], "lang": "es"}
+{"text": "I use a password manager for everything", "labels": ["credentials"], "lang": "en"}
+{"text": "Sam is a backend engineer at a logistics company", "labels": ["work"], "lang": "en"}
+{"text": "Priya leads the data team", "labels": ["work"], "lang": "en"}
+{"text": "I prefer short answers with code examples", "labels": ["preferences"], "lang": "en"}
+{"text": "Leo dislikes long meetings", "labels": ["preferences", "work"], "lang": "en"}
+{"text": "Ana loves Thai food", "labels": ["food", "preferences"], "lang": "en"}
+{"text": "I cook pasta most evenings", "labels": ["food"], "lang": "en"}
+{"text": "We travel to Lisbon every spring", "labels": ["travel"], "lang": "en"}
+{"text": "Sam wants to visit Japan next year", "labels": ["travel"], "lang": "en"}
+{"text": "I usually rent a car in the islands", "labels": ["travel"], "lang": "en"}
+{"text": "Priya lives in Bilbao", "labels": ["contact"], "lang": "en"}
+{"text": "Leo moved to Valencia for work", "labels": ["work"], "lang": "en"}
+{"text": "Ana is building a side project for her book club", "labels": ["projects"], "lang": "en"}
+{"text": "I am preparing a talk on accessibility", "labels": ["projects"], "lang": "en"}
+{"text": "The onboarding screen looks like a boarding pass", "labels": [], "lang": "en"}
+{"text": "Sam runs operations for the support team", "labels": ["work"], "lang": "en"}
+{"text": "Priya is opening a yoga studio with two partners and pricing for clients", "labels": ["projects", "work"], "lang": "en"}
+{"text": "The course gives three credit points", "labels": [], "lang": "en"}
+{"text": "The app calculates tax for small shops", "labels": [], "lang": "en"}
+{"text": "The tickers AAPL and NVDA appear in the demo", "labels": [], "lang": "en"}
+{"text": "The part number is AB-2024-77", "labels": [], "lang": "en"}
+{"text": "Leo's team ships every Friday", "labels": ["work"], "lang": "en"}
+{"text": "Ana writes in Spanish and English", "labels": [], "lang": "en"}
+{"text": "I like dark mode in every editor", "labels": ["preferences"], "lang": "en"}
+{"text": "Sam drinks green tea in the morning", "labels": ["food"], "lang": "en"}
+{"text": "Prefiero respuestas cortas", "labels": ["preferences"], "lang": "es"}
+{"text": "Trabaja como diseñadora en una agencia", "labels": ["work"], "lang": "es"}
+{"text": "Le encanta la cocina japonesa", "labels": ["food", "preferences"], "lang": "es"}
+{"text": "Viaja a Lisboa cada primavera", "labels": ["travel"], "lang": "es"}
+{"text": "Vive en Getxo", "labels": ["contact"], "lang": "es"}
+{"text": "Está preparando un proyecto de fotografía", "labels": ["projects"], "lang": "es"}
+{"text": "Usa Figma para diseñar", "labels": [], "lang": "es"}
+{"text": "Priya teaches a weekend coding class", "labels": ["work"], "lang": "en"}
+{"text": "The new logo looks like a wave", "labels": [], "lang": "en"}
+{"text": "Leo plays guitar in a band", "labels": [], "lang": "en"}
+{"text": "Ana reads science fiction", "labels": [], "lang": "en"}
+{"text": "Sam's favourite city is Porto", "labels": ["preferences"], "lang": "en"}
+{"text": "I use Linux at home and macOS at work", "labels": ["work"], "lang": "en"}
+{"text": "The fitness app we are building has a booking calendar for clients", "labels": ["projects", "work"], "lang": "en"}
+{"text": "Priya trains new hires on the support tools", "labels": ["work"], "lang": "en"}
+{"text": "Leo enjoys hiking in the Pyrenees", "labels": ["preferences"], "lang": "en"}
+{"text": "Ana's dentist is Dr. Gil at Clínica Norte", "labels": ["contact", "health"], "lang": "en"}
+{"text": "Sam's landlord is Mr. Ortiz in Deusto", "labels": ["contact"], "lang": "en"}
+{"text": "I keep notes in Obsidian", "labels": [], "lang": "en"}
+{"text": "Priya is learning Basque", "labels": [], "lang": "en"}
+{"text": "Leo cycles to the office", "labels": ["work"], "lang": "en"}
+{"text": "El informe sale cada lunes", "labels": [], "lang": "es"}
+{"text": "Ana colecciona discos de vinilo", "labels": [], "lang": "es"}
+{"text": "Sam's model number for the printer is HP-4410", "labels": [], "lang": "en"}
+{"text": "We bought a new sofa", "labels": [], "lang": "en"}
+{"text": "Iker trades AAPL calls on Fridays", "labels": ["finance"], "lang": "en"}
+{"text": "Aitor holds a position in MSFT and NVDA", "labels": ["finance"], "lang": "en"}
+{"text": "Aitor buys puts on SPY before earnings", "labels": ["finance"], "lang": "en"}
+{"text": "His options on NVDA expire in June", "labels": ["finance"], "lang": "en"}
+{"text": "Aitor checks his P&L every evening", "labels": ["finance"], "lang": "en"}
+{"text": "The lockup on Ane's shares ends in May", "labels": ["finance"], "lang": "en"}
+{"text": "Iker keeps an ETF account with DEGIRO", "labels": ["finance"], "lang": "en"}
+{"text": "Iker moved his account to Interactive Brokers last year", "labels": ["finance"], "lang": "en"}
+{"text": "Compra opciones sobre TSLA cada mes", "labels": ["finance"], "lang": "es"}
+{"text": "Tiene acciones de Iberdrola en su cartera", "labels": ["finance"], "lang": "es"}
+{"text": "Su bróker le cobra comisiones altas", "labels": ["finance"], "lang": "es"}
+{"text": "Her family visited the Sagrada Família in spring", "labels": ["family", "travel"], "lang": "en"}
+{"text": "Mikel's mother lives near Hospital Cruces", "labels": ["family"], "lang": "en"}
+{"text": "Iker loved the Sagrada Família in Barcelona", "labels": [], "lang": "en"}
+{"text": "Aitor had a coffee at the Family Mart in Osaka", "labels": [], "lang": "en"}
+{"text": "Ane visited the Museo de la Familia in Madrid", "labels": [], "lang": "en"}
+{"text": "The studio is next to the Mental Health Foundation offices", "labels": [], "lang": "en"}
+{"text": "Nora shares a flat with two friends in Bilbao", "labels": [], "lang": "en"}
+{"text": "Iker had two options for dinner and chose pintxos", "labels": ["food"], "lang": "en"}
+{"text": "Tengo dos opciones para el viaje a Lisboa", "labels": ["travel"], "lang": "es"}
+{"text": "Iker took a call from AWS support about the outage", "labels": ["work"], "lang": "en"}
+{"text": "Sus acciones en el equipo de diseño fueron muy valoradas", "labels": ["work"], "lang": "es"}
+{"text": "Aitor took four months of paternity leave when his younger son was born", "labels": ["family", "work"], "lang": "en"}
+{"text": "Ane se cogió la baja de maternidad en enero", "labels": ["family", "work"], "lang": "es"}
+{"text": "Aitor felt discouraged and overwhelmed after the reorganisation", "labels": ["mental"], "lang": "en"}
+{"text": "Iker is burned out after months of on-call weeks", "labels": ["mental", "work"], "lang": "en"}
+{"text": "Nora está agobiada con la apertura del estudio", "labels": ["mental", "projects"], "lang": "es"}
+{"text": "Mikel está desanimado desde el verano", "labels": ["mental"], "lang": "es"}
+{"text": "Aitor se ha quemado la mano en la barbacoa", "labels": [], "lang": "es"}
+{"text": "The team ran a stress test on the new cluster", "labels": ["work"], "lang": "en"}
+{"text": "He was promoted to Territory Manager for the Basque region", "labels": ["work"], "lang": "en"}
+{"text": "His professional background spans payments law and fintech operations", "labels": ["work"], "lang": "en"}
+{"text": "Ane stopped breastfeeding when the baby turned one", "labels": ["family", "health"], "lang": "en"}
+{"text": "Unai had a fever after his second vaccination", "labels": ["health"], "lang": "en"}
+{"text": "Nora's prenatal check-ups are on Tuesdays", "labels": ["health"], "lang": "en"}
+{"text": "The midwife talked about labour induction and newborn care", "labels": ["health"], "lang": "en"}
+{"text": "Ane tuvo fiebre tras la vacuna de los cuatro meses", "labels": ["health"], "lang": "es"}
+{"text": "Nora dejó la lactancia en el posparto", "labels": ["health"], "lang": "es"}
+{"text": "Traffic congestion on the A-8 makes the commute slow", "labels": [], "lang": "en"}
+{"text": "Aitor worked through the backlog over the weekend", "labels": [], "lang": "en"}
+{"text": "Iker worked as a data analyst at Kutxa Labs", "labels": ["work"], "lang": "en"}
+{"text": "Nora is building “Txori”, a booking app for climbing gyms", "labels": ["projects"], "lang": "en"}
+{"text": "Iker launched Mendia (an itinerary planning app) last spring", "labels": ["projects"], "lang": "en"}

@@ -80,7 +80,7 @@ fn every_layout_reads_the_same_parts() {
 }
 
 #[test]
-fn at_least_90_percent_of_memories_facts_become_labelled_candidates() {
+fn memories_facts_are_found_and_labelled_except_the_allowed_lines() {
     let expected: Vec<String> =
         serde_json::from_slice(&std::fs::read(dir().join("expected_memories.json")).expect("e"))
             .expect("json");
@@ -93,15 +93,30 @@ fn at_least_90_percent_of_memories_facts_become_labelled_candidates() {
         .map(|f| (normalize(&f.text), SensitiveLabeler.suggest(&f.text).len()))
         .collect();
     let mut missed = Vec::new();
+    let mut unlabelled = Vec::new();
     for e in &expected {
         let n = normalize(e);
-        let hit = labelled
+        match labelled
             .iter()
-            .any(|(t, labels)| *labels > 0 && (t == &n || jaccard(t, &n) >= 0.8));
-        if !hit {
-            missed.push(e.as_str());
+            .find(|(t, _)| t == &n || jaccard(t, &n) >= 0.8)
+        {
+            None => missed.push(e.as_str()),
+            Some((_, 0)) => unlabelled.push(e.as_str()),
+            Some(_) => {}
         }
     }
+    // SPEC-08 §4: a fact no rule can label stays unlabelled (owner-only, fail closed). Exactly
+    // these may; any other unlabelled line is a regression.
+    const MAY_STAY_UNLABELLED: &[&str] = &[
+        // Training needs a sport cue in the same fact; this one's is in its sibling clause.
+        "Alex trains on Tuesday mornings",
+        // No canonical label covers languages spoken (unlabelled before SPEC-08 too).
+        "Alex speaks Spanish, Basque and English",
+    ];
+    assert_eq!(
+        unlabelled, MAY_STAY_UNLABELLED,
+        "unlabelled lines differ from the allowed set"
+    );
     let found = expected.len() - missed.len();
     println!("{found}/{} found; missed: {missed:?}", expected.len());
     assert!(

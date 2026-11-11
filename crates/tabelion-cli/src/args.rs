@@ -38,6 +38,7 @@ const BOOL_FLAGS: &[&str] = &[
     "passphrase-stdin",
     "once",
     "conversations",
+    "dry-run",
     "by-label",
     "verbose",
 ];

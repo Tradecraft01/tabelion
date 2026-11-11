@@ -10,6 +10,21 @@
 - Published: threat model, conformance tests, docs site
 - Filed: NGI Zero application; SL incorporated
 
+### v0.1 share bar (nobody else sees a build before all nine hold)
+1. Fresh `.dmg` install on a clean Mac following QUICKSTART only
+2. One Tabelion prompt per new label, the same call completes
+3. A `contact` memory returns its email
+4. Claude asks Tabelion first, unprompted, 3 times out of 3
+5. Import → review of 20+ facts in under 15 minutes
+6. Login item; the prompt still appears after a reboot
+7. Lock, auto-lock and unlock without a Keychain storm
+8. Record screen correct (rows, By column)
+9. Clean uninstall
+
+Testers (two engineers in the family) only when one of Iker's own sessions finds nothing new.
+
+- Record report export: per-agent weekly/monthly report (requests, allowed, denied, reads by label) as PDF and signed JSON; self-reported actions marked 'reported by the agent, not verified'. First item of the spec after SPEC-08.
+
 ## v0.2 — sync & Personal tier (spring 2027)
 - Zero-knowledge EU sync, multi-device
 - Imports: Gemini, Copilot; connectors (mail, drive) read-only
@@ -21,6 +36,7 @@
 - First-run onboarding in the desktop app (setup without the terminal; v0.1 keeps `tabelion init`)
 - Edit a memory's text (SPEC-07 review): edit = a new memory with `provenance.supersedes` = the old one, which is forgotten. Needs a `ForgetReason` beyond `relabel` (event schema bump, ADR). v0.1 edits labels only
 - `share_history`: optionally give a new space member the retired key generations so they can read history. Default: new members see no history
+- Action receipts: accept signed receipts from agents or gateways (booking, payment, message sent) with amount and counterparty; follows the IETF receipts work (ADR-0015).
 
 ## v0.3 — Teams (when individual traction is proven)
 - Team spaces, admin console, SSO/SCIM, policies, company-wide ledger export
