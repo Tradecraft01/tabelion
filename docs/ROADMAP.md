@@ -10,6 +10,19 @@
 - Published: threat model, conformance tests, docs site
 - Filed: NGI Zero application; SL incorporated
 
+### v0.1 share bar (nobody else sees a build before all nine hold)
+1. Fresh `.dmg` install on a clean Mac following QUICKSTART only
+2. One Tabelion prompt per new label, the same call completes
+3. A `contact` memory returns its email
+4. Claude asks Tabelion first, unprompted, 3 times out of 3
+5. Import → review of 20+ facts in under 15 minutes
+6. Login item; the prompt still appears after a reboot
+7. Lock, auto-lock and unlock without a Keychain storm
+8. Record screen correct (rows, By column)
+9. Clean uninstall
+
+Testers (two engineers in the family) only when one of Iker's own sessions finds nothing new.
+
 ## v0.2 — sync & Personal tier (spring 2027)
 - Zero-knowledge EU sync, multi-device
 - Imports: Gemini, Copilot; connectors (mail, drive) read-only

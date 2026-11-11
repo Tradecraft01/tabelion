@@ -1,28 +1,76 @@
-# SPEC-08 — Classification and labelling (the moat)
+# SPEC-08 — Extraction and labelling quality (classification, phase 1)
 
-Crates: `tabelion-core` (module `classify`), CLI, app. Estimated: 2 weeks, benchmark first. Depends on: SPEC-05b. Design: docs/PROTECTED-LABELS.md, ARCHITECTURE §"Layered labelling".
+Crates: `tabelion-core` (`import::extract2`, `import::labeler`, `import::sensitivity`, `import::dedup`, `vocabulary`), CLI (`import_cmd`, `adapters/ollama`, review). Estimated: 3–4 days. Depends on: SPEC-05b, SPEC-07.2 (vocabulary). Design: docs/PROTECTED-LABELS.md, ARCHITECTURE §6 (this spec adds the subsection "Labelling layers" there).
 
-## Goal
-Labels decide what is protected and what is reachable. Be measurably good at both failure modes: sensitive under-labelled (irreversible) and benign over-labelled (abandonment). The model proposes; detectors and the owner decide; corrections make each vault's labelling better over time, locally.
+Rewritten 2026-11-11 from the extractor benchmark of 2026-11-10. The first draft (seven layers, 500-item benchmark, learning loop, two weeks) is now phase 2 at the end of this file. Phase 1 is what blocks the v0.1 share bar: an import whose review costs the owner under 15 minutes and leaves nothing sensitive unlabelled.
 
-## Layers (in order; later layers may add labels, never remove protected ones)
-1. **Source**: connector/import origin implies default labels and sensitivity (HR → protected; mail → `contact` candidates).
-2. **Pattern detectors** (deterministic, auditable): identifiers (IBAN, DNI/NIE, passport, card numbers, phone, email), money (salaries, balances), health terms (conditions, medications, appointments), mental-health terms, legal (case, lawsuit, contract terms), minors (ages, school, child names if known), credentials. ES and EN from v0.1; dictionary files versioned.
-3. **Model proposer**: local model (Ollama / Apple FM when available) suggests topic labels with confidence; grounded-in-text check as in SPEC-05b.
-4. **Owner confirmation**: new labels and any protected label require explicit accept in review; bulk by group.
-5. **Policy** (spaces): per-label visibility rules as data; Teams admin rules; enforced by per-label keys (NEVER-BREAK §4, §9).
-6. **Fail-closed defaults**: unlabelled/low-confidence → owner-only.
-7. **Explainability**: every label carries `why` (source / pattern:<id> / model:<conf> / owner) shown in review and app; one-tap relabel; relabel = receipt.
+## Why (benchmark, same real memories file, owner-scored)
+| | heuristic | llama3.1:8b | llama3.2 |
+|---|---|---|---|
+| candidates | 22 | 67 | 17 |
+| clean standalone facts | ~18 | ~22 | ~5 |
+| fragments / narrative | 4 | ~30 | ~12 |
+| missed duplicates of accepted | ~2 | ~8 | ~4 |
+| labels right | 15/22 | ~half | worse |
 
-## Learning loop (local, private)
-- Owner corrections (accept/relabel/reject) are stored as examples in the vault (sealed); the proposer uses them as few-shot context first; small per-vault adapters later (v0.3). Nothing leaves the device. Pooled, consented, anonymised policy for Teams (v0.3).
+Heuristic stays the default extractor. A model is worth switching to only when it beats the heuristic on this table after the fixes below.
 
-## Benchmark (first deliverable)
-- `bench/labels/`: ≥ 500 synthetic memories (ES/EN) with ground-truth labels, built from the fixture generator plus de-identified patterns from real imports (never real text).
-- Metrics in CI: precision/recall per label; **protected-class recall is the headline** (target ≥ 0.95 at v0.1 for pattern-detectable classes); over-labelling rate for benign classes (target ≤ 0.10).
-- Any PR that lowers protected-class recall fails CI.
+## Non-goals
+No event-schema, ledger, door or Store change (no ADR expected; if one turns out to be needed, stop and ask). No embeddings or model dependency in the core. No learning loop. No app UI beyond what review already shows.
+
+## 0. Diagnose before fixing (first commit, in the report)
+The handoff attributed fragments ("and …") to 1,200-character cuts. The code says otherwise: `memory_chunks`/`pack` already cut at sentence ends, and `HeuristicExtractor` splits sentences into `clauses()`. Find the real source of each fragment class on the synthetic fixture (§6) before changing anything: clause splitting, model output, or a hard cut of a sentence longer than the chunk. Report the count per cause.
+
+## 1. `tabelion import <path> --dry-run`
+Reads, extracts, labels and de-duplicates exactly as a real import, proposes nothing, writes no event and no ledger entry. Ignores rejection fingerprints (says how many it ignored). Prints to the owner's terminal only: one line per candidate with text, labels, the term or detector that produced each label, confidence, and a duplicate/conflict flag with the id of the accepted memory; then a summary (candidates, dropped as malformed by cause, exact duplicates, likely duplicates, per-label counts). `--extractor` and `TABELION_EXTRACT_MODEL` apply. This is the measuring tool for the acceptance run and for every later extractor change. Nothing of it goes to `tracing`.
+
+## 2. Atomic-fact gate (core, applied to every extractor's output)
+`extract2::well_formed(text, parent_sentence) -> Result<String, Malformed>`, called in `memory_candidates` and `conversation_candidates` after `bounded`/`grounded`. A fact must:
+- start with a subject: a capitalised name, "I"/"My"/"Mi"/"Yo", or a noun phrase; never a conjunction or connector (and, but, or, which, who, that, because, while, also; y, e, o, pero, que, porque, mientras, también) and never a bare pronoun (he, she, they, it; él, ella, ellos);
+- contain a finite verb (extend `VERBS` with ES forms) and at least three content words;
+- hold one statement: no dangling end (", and", ":", "such as", "including");
+- not be a heading, meta or narrative line ("The user asked…", "In this conversation…", "Recently…/Recientemente…" time-bound states, list intros).
+Repair before reject: a clause that fails only on its opening gets the subject of its parent sentence (`subject()`), once; if the repaired text is not grounded or still fails, keep the **unsplit sentence** when it passes the gate, else drop. Dropped facts are counted by cause in the summary. Rule: an unsplit sentence is better than a fragment.
+
+## 3. Chunking (Ollama adapter)
+Keep the sentence-boundary packing; remove the hard cut for a sentence longer than the chunk (send it alone, cap `num_predict` accordingly). Each chunk after the first of a paragraph is prefixed with a one-line context header ("About: <subject of the paragraph's first sentence>") that is excluded from grounding. Model facts go through §2 like any other.
+
+## 4. Labels: one vocabulary, a separate rule pass
+- One source of truth: `vocabulary::CANONICAL` (14 names). `extract2::KNOWN_LABELS`, the adapter's `LABELS` and the label list in both prompts are derived from it or deleted. `sensitivity::SENSITIVE` becomes the whole protected tier plus `contact`, most sensitive first: credentials, pii, minor, mental, health, legal, finance, family, contact.
+- Labels come only from the rule pass (`SensitiveLabeler` and its detectors). Labels proposed by a model are ignored in phase 1 (half were wrong); the prompts stop asking for them, which also shortens the output. A candidate with no label stays unlabelled, which is owner-only (fail closed).
+- Dictionaries per language, EN and ES from now, as versioned const tables (`labeler/en.rs`, `labeler/es.rs`); accents folded before matching.
+- New detectors, minimal and deterministic: `mental` (therapy, therapist, psychologist, anxiety, depression, burnout; terapia, psicólogo, ansiedad, depresión), `legal` (lawsuit, court, contract dispute, lawyer as *my* lawyer; demanda, juzgado, abogado), `minor` (a child's name or age when a `family` child term is present, school, nursery; colegio, guardería, "años" next to hijo/hija), `credentials` (password, passcode, API key, token, recovery code, PIN followed by a value; contraseña, clave). `food` and `travel` get small maps (allergies stay `health`).
+- Precision rules (the over-firing found on the real import):
+  - `pii` only from a value, never from a word alone: an email, a phone, an IBAN, an ID number, a full date of birth, a street **with a number**. A town or region ("lives in Bilbao") is `contact`, not `pii`. Uppercase tickers and codes (AAPL, ES-2026, model numbers) are not IBANs: require a valid IBAN length for the country prefix and the mod-97 check.
+  - `health` needs a medical or body term. Ambiguous words fire only with a cue in the same fact: "operation(s)" needs surgery/hospital/doctor nearby, else no label; "training/trains" needs gym/run/workout; fitness and wellness as a **business or product** (studio, opening, clients, pricing, franchise) is `work`/`projects`, not `health`. First-person body facts (gym routine, sleep, supplements, diet for a condition) remain `health`.
+  - `finance` needs money, an instrument or an account: "credit" alone, "rent a car", "tax" in a product description do not fire.
+  - `contact`: drop "number", "address", "@" and "live in" as bare triggers; fire on an email/phone value, or a named person or business with a role (dentist, landlord, school) plus a way to reach them or a place.
+  - `preferences`: "like" as a comparison ("like a…", "looks like") does not fire.
+  Each rule ships with positive and negative lines in the fixture (§6). When precision and protection conflict on an unambiguous sensitive term, protection wins.
+
+## 5. Duplicates and conflicts
+`dedup` gains `likely_duplicate(a, b)`: content words (stop words EN/ES removed, accents folded, plural folded), both sides ≥ 3 words, containment `|A∩B| / min(|A|,|B|) ≥ 0.75`. Guard: facts that differ in a number or in a negation are a **conflict**, not a duplicate ("has two children" / "has three children"), and are flagged as such. Checked against accepted memories, against pending proposals, and within the batch across sources (memories file vs conversations vs ChatGPT). Exact duplicates are dropped as today; likely duplicates and conflicts are proposed, flagged with the other memory's id, and listed last in their review group with skip as the default action. This is lexical; it is called "likely duplicate", not "semantic", in code and copy. The Jaccard flag in review is replaced by it.
+
+## 6. Confidence
+No uniform value. Whole sentence kept verbatim 0.8; clause after subject repair 0.6; model fact that is a verbatim span 0.7; model fact that only passes grounding 0.5; conversation facts keep their v1 score capped at 0.6. Review lists lower confidence later within a group. The field's meaning is documented in ARCHITECTURE §6.
+
+## 7. Fixtures and CI
+- `crates/tabelion-core/tests/fixtures/import/memories_shape_v1.json`: synthetic, never real text, in the shape of a real Claude memories file: bold headings, 600–2,000-character paragraphs, compound sentences joined by "and/while/which", a list intro, ES and EN mixed, a shared-account paragraph about another person, and every trap in §4 (towns, tickers, "operations", a pilates studio as a business, "credit", "rent a car", "looks like").
+- Golden file beside it: the expected facts and labels. Test: heuristic extractor on the fixture yields no malformed fact, ≥ 90 % of the golden facts, labels equal to golden on ≥ 90 % of facts, and every golden protected label present (protected recall 1.0 on the fixture).
+- `bench/labels/seed.jsonl`: ≥ 120 synthetic labelled lines (ES/EN, at least 8 per protected label, at least 40 benign). CI test prints precision/recall per label and fails under protected-class recall 0.95 or over benign over-labelling 0.10. Phase 2 grows this file; it never shrinks.
+- Ollama adapter tests with the fake server: context header not grounded against, fragments from the model dropped and counted, no label field requested.
 
 ## Acceptance
-- Benchmark in CI with the targets above.
-- Day-3 import replayed through SPEC-08: gym/sleep/supplements → `health`; "My parents…" → `family`; trading → `finance`; another person's employer → attribution path; "I'm uploading…" → dropped.
-- Protected labels never appear in context packs (test); never in standing grants unless the owner opts in per label (test).
+1. CI green on the merge commit (ci, desktop-macos, fuzz), tests above included.
+2. Owner run, real memories file, `tabelion import <export> --dry-run` with the heuristic extractor, scored by Iker against the 2026-11-10 table: **≥ 20 clean standalone facts, ≤ 1 fragment or narrative line, 0 missed duplicates of accepted memories, labels right on ≥ 85 % of candidates, no sensitive fact without its protected label**. The same run with `TABELION_EXTRACT_MODEL=llama3.1:8b` is reported next to it; the default changes only if the model wins on clean facts **and** has ≤ 2 fragments.
+3. Day-3 cases through the new pass: gym/sleep/supplements → `health`; "My parents…" → `family`; trading → `finance`; another person's employer → attribution path; "I'm uploading…" → dropped.
+4. Docs: ARCHITECTURE §6 "Labelling layers" (rule pass, vocabulary, fail closed, confidence, likely duplicates); FRICTION-LOG rows for the 2026-11-10 findings marked fixed; `docs/specs/SPEC-08-REPORT.md` with the §0 diagnosis.
+
+## Phase 2 (SPEC-08b, after the share bar; not in this PR)
+1. Source layer: connector/import origin implies default labels.
+2. Model proposer for topic labels with confidence, never removing a protected label; chosen by the bench.
+3. `why` stored with each label (source / pattern:<id> / model:<conf> / owner), shown in review and app; one-tap relabel as a receipt. Needs a schema bump and an ADR.
+4. Policy per label for spaces and Teams, enforced by per-label keys (NEVER-BREAK §4, §9).
+5. Learning loop: owner corrections sealed in the vault as few-shot examples; per-vault adapters and pooled consented policy at v0.3.
+6. Bench at ≥ 500 items with de-identified patterns from real imports; any PR that lowers protected-class recall fails CI.
+7. Tests that protected labels never appear in context packs or standing grants without a per-label opt-in.
