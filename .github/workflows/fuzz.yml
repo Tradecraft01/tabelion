@@ -23,6 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      # Each job spent ~8–9 min compiling before its 60 s run (SPEC-08 review). Cache the fuzz
+      # build's dependencies and the cargo-fuzz binary, one cache per target. The key carries
+      # the rustc version, so a new nightly misses once a day; the nightly run on main seeds
+      # the cache every PR branch can read.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          key: ${{ matrix.target }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Seed corpus from the synthetic fixtures
