@@ -15,7 +15,7 @@
 2. One Tabelion prompt per new label, the same call completes
 3. A `contact` memory returns its email
 4. Claude asks Tabelion first, unprompted, 3 times out of 3
-5. Import → review of 20+ facts in under 15 minutes
+5. Import to done in under 5 minutes with at most 5 questions, and no sensitive fact left in the ready-to-use group (SPEC-09)
 6. Login item; the prompt still appears after a reboot
 7. Lock, auto-lock and unlock without a Keychain storm
 8. Record screen correct (rows, By column)
@@ -23,7 +23,8 @@
 
 Testers (two engineers in the family) only when one of Iker's own sessions finds nothing new.
 
-- Record report export: per-agent weekly/monthly report (requests, allowed, denied, reads by label) as PDF and signed JSON; self-reported actions marked 'reported by the agent, not verified'. First item of the spec after SPEC-08.
+- Quick setup (SPEC-09): automatic labelling and locking, a wizard that asks only about doubts, "Always for this app" on general labels, "This isn't sensitive" on the prompt, first run without the terminal (moved up from v0.2)
+- Record report export: per-agent weekly/monthly report (requests, allowed, denied, reads by label) as PDF and signed JSON; self-reported actions marked 'reported by the agent, not verified'. SPEC-10, after quick setup.
 
 ## v0.2 — sync & Personal tier (spring 2027)
 - Zero-knowledge EU sync, multi-device
@@ -34,7 +35,6 @@ Testers (two engineers in the family) only when one of Iker's own sessions finds
 - External cryptography review
 - Key epochs: object keys wrapped under per-epoch keys that are destroyed when the epoch ends, so `forget` also holds against disk remnants and old backups (see SECURITY.md, known limitations)
 - Owner channel authentication: peer-credential check on the daemon socket (`getpeereid`/`SO_PEERCRED`) and a per-app token issued by the tray app, so an arbitrary process running as the user can no longer act as the owner (SECURITY.md, known limitations)
-- First-run onboarding in the desktop app (setup without the terminal; v0.1 keeps `tabelion init`)
 - Edit a memory's text (SPEC-07 review): edit = a new memory with `provenance.supersedes` = the old one, which is forgotten. Needs a `ForgetReason` beyond `relabel` (event schema bump, ADR). v0.1 edits labels only
 - `share_history`: optionally give a new space member the retired key generations so they can read history. Default: new members see no history
 - Action receipts: accept signed receipts from agents or gateways (booking, payment, message sent) with amount and counterparty; follows the IETF receipts work (ADR-0015).

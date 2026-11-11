@@ -1,0 +1,80 @@
+# SPEC-09 — Quick setup: import without homework, prompts without fatigue
+
+Crates: `tabelion-core` (`import`, new module `import::triage`), `tabelion-door` (requests, policy), CLI (`import_cmd`, dry-run), `apps/desktop` (wizard, prompt, settings, record). Estimated: 2 weeks in two phases. Depends on: SPEC-08. Design: docs/PROTECTED-LABELS.md (rule 1 is reworded by this spec), ARCHITECTURE §4 and §6.
+
+Written 2026-11-11 from Iker's product call: a user who must spend 20 minutes reviewing facts before anything works will leave. Tabelion labels automatically, locks what looks sensitive, and asks the owner only about real doubts, as a short wizard. Over-protection is the accepted error: it costs one prompt later. A sensitive fact going out unchecked is the error that cannot be undone.
+
+## Goal and measure
+From export file to "done" in **under 5 minutes with at most 5 questions** on a memories-file import, with **no sensitive fact placed in the ready-to-use group**. This replaces share-bar item 5.
+
+## Non-goals
+No change to `tabelion.v1` tool schemas. No cloud model: nothing leaves the device. No conversations-import tuning (still opt-in). Record report export moves to SPEC-10.
+
+## Principle
+A protected fact is safe without review: protected labels are never served without a per-request approval. So setup review protects nothing extra for facts already locked. The only facts that need a person are those the system cannot place.
+
+---
+## Phase 1 (week 1): triage, wizard, prompt
+
+### 1. Triage: every candidate lands in one of three groups
+`import::triage(candidate, signals) -> Locked | Ready | Ask`, deterministic given its inputs.
+
+- **Locked**: any protected label from the rule pass (SPEC-08 §4), or the veto (below) says sensitive. Accepted automatically with its labels. Never asked about.
+- **Ready**: at least one general label, no protected label, confidence ≥ 0.6, not [long], not [narrative], no duplicate or conflict flag, about the owner, **and** the veto agrees it is harmless. Accepted automatically.
+- **Ask**: everything else that is not dropped: unlabelled, low confidence, [long] or [narrative] without a protected label, conflicts, facts about another named person, and any disagreement between the rule pass and the veto that did not resolve to Locked.
+- Exact and likely duplicates are skipped as today and counted. Rejected-before fingerprints still apply.
+- **Veto (second, independent check).** A sensitivity-only question to a local model when one answers ("does this sentence reveal health, mental state, money, legal trouble, family or children, identifiers or credentials about a person? yes/no/unsure"). yes → Locked with the label `pii` if the rule pass gave none of the protected labels (owner can relabel); unsure → Ask. The model never moves a fact toward Ready on its own and never removes a label. Without a local model the veto is a stricter rule pass: a wider cue list (bench-tested) and a lower bar for Ask; the summary says which veto ran.
+- When in doubt between Locked and Ask, choose Locked. When in doubt between Ready and Ask, choose Ask.
+
+### 2. Dry-run shows the triage (ships first, measuring tool)
+`tabelion import --dry-run` prints the three groups with counts and, per fact, why it landed there. Summary line: `locked N, ready N, ask N, skipped N`. This is how every later change is judged.
+
+### 3. The wizard (app)
+Import moves into the desktop app; the CLI keeps working and gains `--quick` with the same behaviour.
+1. **Drop the file** (or folder). Parsing uses the same core functions as the CLI; conversations stay off unless ticked.
+2. **Summary**: "Found N facts. X locked as sensitive (health a, finance b, …). Y ready to use. Z need you." Two expandable lists (locked, ready) to skim; nothing to decide there.
+3. **Doubts**, one card at a time: the fact, the suggested label if any, why it is being asked ("no label fits", "long sentence", "may be about someone else", "differs from what you saved before"). Buttons: **Sensitive** (asks which protected label, default the suggestion) · **Fine** (keeps the general label or picks one) · **Delete**. A "decide the rest later" exit leaves the remainder proposed and unserved.
+4. **Done**: counts, and "change any of this in Context".
+- Recording: choosing quick setup is one owner decision in the ledger. Automatic accepts are ordinary `MemoryAccepted` events by the owner-import actor carrying a channel marker for the wizard (ADR-0018 pattern), so the record shows which facts the owner decided and which Tabelion placed. If that needs a new marker value, it is add-only.
+- Fail closed: if the app or daemon stops mid-wizard, undecided facts stay proposed.
+
+### 4. First-use check
+The first time a memory is served to any agent, the Record screen lists it under "Shared for the first time" for 7 days with one tap: **This is sensitive** (relabel to a protected label; receipt as today). The copy is honest that what was already sent cannot be recalled; the point is to stop the next read and to correct the labeller.
+
+### 5. Prompt changes
+- **"Always for this app"** next to once / 10 min / 1 h, **only when every requested label is general** (work, projects, preferences, food, travel, contact). It issues a standing grant for that agent and those labels with no further prompts. Listed and revocable in Agents; every read still recorded. This lets the owner grant longer than the agent asked (today the prompt can only shorten): the owner's choice, recorded as such.
+- **"This isn't sensitive"**: when a prompt is raised because matching memories carry a protected label, the owner-only part of the prompt lists those memories (≤ 5) with a per-fact "not sensitive" action. It relabels that fact only (existing relabel path), then re-evaluates the request. The label itself stays locked. Purpose: an over-protected fact never forces "always share health".
+- Protected labels never show "Always" in the prompt.
+
+### 6. Corrections feed the labeller
+Every owner correction (Sensitive on a Ready or Ask fact; "not sensitive" on a Locked fact) is counted locally by direction. `tabelion doctor` and the dry-run summary print the two counters. The number that matters: **facts placed in Ready that the owner later marked sensitive**. Target 0. No text leaves the device; storing the examples for learning stays in SPEC-08 phase 2.
+
+---
+## Phase 2 (week 2): setup without the terminal, standing permissions
+
+### 7. First run in the app
+On first launch with no Tabelion home: choose a passphrase (or Keychain only), show the recovery code and require typing two of its words back, connect detected clients (Claude Desktop, Cursor) with one click each using the existing `--install` logic, then offer the import wizard. `tabelion init` and the CLI path remain. QUICKSTART is rewritten around the app; the terminal becomes the alternative.
+
+### 8. Standing permissions for protected labels (settings only)
+Agents screen → an agent → "Always allow" per protected label, behind a confirmation that names the label and the agent. Such a grant expires after 90 days; 7 days before, the app asks "Keep it?" once. Never offered in the prompt. PROTECTED-LABELS.md rule 1 is reworded: "never in a standing grant by default; the owner may add one per agent and label from settings, renewed every 90 days."
+
+---
+## ADRs expected (stop and ask if more are needed)
+- Standing grant issued from the prompt beyond the agent's requested TTL, and what "no further prompts" means in the grant model (a grant without expiry is an event-schema change; a long TTL renewed silently by the daemon is not: choose the smaller change and say why).
+- Renewal rule for protected standing grants.
+- Wizard channel marker and the quick-setup decision entry, if new values are needed.
+
+## Fixtures and CI
+- Triage golden on `memories_shape_v2`: expected group per fact. Bench (`bench/labels/seed.jsonl`) gains a `sensitive: true|false` column; CI fails if any `sensitive: true` line lands in Ready (**false-safe rate must be 0**) and reports the Ask rate (target ≤ 20 % of non-duplicate facts) and the wrongly-locked rate (reported, no threshold in this spec).
+- App flow tests: wizard happy path, quit mid-wizard leaves the rest proposed, "Always" absent for protected labels, "not sensitive" relabels one fact and leaves the label locked, protected standing grant expires and is asked about.
+- Door tests: standing grant from the prompt serves without a prompt; a new protected label still prompts.
+
+## Acceptance
+1. CI green on the merge commit; desktop-macos green on main.
+2. Owner run on the real export with a stopwatch, fresh home: file dropped → Done in under 5 minutes, at most 5 questions, and Iker finds **no sensitive fact in Ready**. The dry-run summary of the same file is pasted in the report.
+3. Second run of the same file: 0 questions (everything is duplicate or decided).
+4. Phase 2: a clean macOS user account, QUICKSTART only, no terminal: installed, connected to Claude Desktop, imported, first question answered through one prompt.
+5. Docs: PROTECTED-LABELS rule 1, ARCHITECTURE §6 (triage) and §4 (prompt choices), QUICKSTART, FRICTION-LOG, `docs/specs/SPEC-09-REPORT.md`.
+
+## Open question for the report (not to build)
+Sorting with the vendor's own model as an opt-in ("Claude produced this export; let it help sort it") would label better than a small local model and discloses nothing that vendor does not already hold. It changes the product message. Collect the Ask and wrongly-locked rates first; decide with numbers.
