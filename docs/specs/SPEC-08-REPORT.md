@@ -23,12 +23,12 @@ The 1,200-char cut was not the cause: **0 hard cuts** (longest sentence 209 char
 - §4 One vocabulary, rule pass only: EN/ES dictionaries, value-only `pii` (IBAN mod-97), cue rules, `mental`/`legal`/`minor`/`credentials`. §5 Lexical likely duplicates and conflicts. §6 Confidence 0.8/0.7/0.6/0.5, conversations capped at 0.6. §7 Fixture, golden file, label bench (125 lines).
 
 **After, same fixture (dry-run, re-run after the "as" fix):**
-| | candidates | problem lines | likely dups flagged |
-|---|---|---|---|
-| heuristic | 45 | 0; golden labels 45/45 | 0 |
-| llama3.1:8b | 56 | 1 garbled ("Nora's parents visits them") | 5 |
-| llama3.2 | 61 | 3 at 0.5–0.7: "Bilbao builds booking software", "Nora's parents visits them", "Nora redesigned that flow" | 3 |
-No connector, pronoun or meta opener left in any column. Label bench: protected recall and precision 1.0, benign over-labelling 0.00.
+| | candidates | golden recall | problem lines | likely dups flagged |
+|---|---|---|---|---|
+| heuristic | 45 | 45/45 | 0; golden labels 45/45 | 0 |
+| llama3.1:8b | 56 | 32/45 | 1 garbled ("Nora's parents visits them") | 5 |
+| llama3.2 | 61 | 31/45 | 3 at 0.5–0.7: "Bilbao builds booking software", "Nora's parents visits them", "Nora redesigned that flow" | 3 |
+Golden recall uses the fixture test's rule (same text after normalising, or token Jaccard ≥ 0.8), so a model's reworded or split version of a golden fact counts as missed. No connector, pronoun or meta opener left in any column. Label bench: protected recall and precision 1.0, benign over-labelling 0.00.
 
 ## Review items (2026-11-11)
 1. **`#about:<name>` key**: verified, no change needed. The door hashes every origin (KeyStore record name `<space>/<SHA-256 hash>`, value sealed; `AttributionSet.content_hash` = the digest). Tests: `tabelion-door/tests/about_key.rs` (KeyStore names and values, ledger as JSONL/CSV/CBOR, and every span and event field through a capturing global subscriber) and the CLI test (ledger export, `daemon.log`, `show` origin = `memories/shape`).
@@ -42,9 +42,9 @@ No connector, pronoun or meta opener left in any column. Label bench: protected 
 | desktop-macos | 2 / ~3 min macOS | 0 unless `apps/desktop/**`, packaging or its workflow (or by hand) / 2.5 min |
 | fuzz | 1 per PR push + every push to main / ~16 min (2 jobs) | 1 only if core `import/` or `fuzz/` / ~21 min |
 | retry-queued | 1 per non-green run / ≤ 1 min | only for cancelled runs |
-A typical PR push (no app or parser change) goes from ~45 Linux + 6 macOS minutes (≈ 105 billed-equivalent) to one ci run. Also: a superseded PR run is cancelled, `Swatinem/rust-cache`, and the apt step is bounded at 8 min (two runs on 2026-11-11 crawled to the 60-min timeout on "Temporary failure resolving archive.ubuntu.com"). CLAUDE.md now says: every workflow that ran is green, and desktop-macos green on main after the merge.
+A typical PR push (no app or parser change) goes from ~45 Linux + 6 macOS minutes (≈ 105 billed-equivalent) to one ci run. Also: a superseded PR run is cancelled, `Swatinem/rust-cache`, the fuzz build is cached per target (each job compiled for ~8–9 min before its 60 s run; a new nightly misses once a day), and the apt step is bounded at 8 min (two runs on 2026-11-11 crawled to the 60-min timeout on "Temporary failure resolving archive.ubuntu.com"). CLAUDE.md now says: every workflow that ran is green, and desktop-macos green on main after the merge.
 
 ## Open questions
 1. Acceptance 2: the owner's run on the real file with both extractors, and the default-extractor decision.
 2. The label bench and the rules have one author; phase 2 should add de-identified real patterns.
-3. Phase 2: compound facts with unrelated labels (union of labels kept), cues from a sibling clause, a "languages" label or not, model facts grounded but wrong, an unsplit sentence kept beside its joined pair (flagged as a likely duplicate today), caching the fuzz build in the fuzz workflow (each job compiles the target for ~8–9 min before its 60 s run).
+3. Phase 2: compound facts with unrelated labels (union of labels kept), cues from a sibling clause, a "languages" label or not, model facts grounded but wrong, an unsplit sentence kept beside its joined pair (flagged as a likely duplicate today).
