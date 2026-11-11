@@ -184,6 +184,9 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "fiance",
             "fiancee",
             "in laws",
+            "custody",
+            "divorce",
+            "divorced",
         ],
     ),
     (

@@ -84,7 +84,8 @@ pub const TERMS: &[(&str, &[&str])] = &[
         &[
             "pareja", "marido", "esposo", "esposa", "hijo", "hija", "hijos", "hijas", "madre",
             "padre", "padres", "hermano", "hermana", "hermanos", "hermanas", "familia", "abuelo",
-            "abuela", "abuelos", "novio", "novia", "bebe", "ninos", "ninas",
+            "abuela", "abuelos", "novio", "novia", "bebe", "nino", "nina", "ninos", "ninas",
+            "custodia", "divorcio",
         ],
     ),
     (

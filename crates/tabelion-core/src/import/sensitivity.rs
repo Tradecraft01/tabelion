@@ -453,6 +453,10 @@ fn minor(text: &str) -> Option<&'static str> {
     if toks.iter().any(|w| SCHOOL.contains(w)) {
         return Some("child+school");
     }
+    // Custody is decided over minors.
+    if toks.iter().any(|w| matches!(*w, "custody" | "custodia")) {
+        return Some("child+custody");
+    }
     let age = toks.windows(3).any(|p| {
         p[0].parse::<u32>().is_ok_and(|n| n < 18)
             && (matches!((p[1], p[2]), ("years", "old") | ("year", "old")) || p[1] == "anos")
