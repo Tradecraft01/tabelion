@@ -1,12 +1,18 @@
 name: fuzz
 # SPEC-05 review: run each cargo-fuzz target for 60 s on nightly. Targets live in fuzz/
 # (outside the workspace); the stable in-repo fuzzer runs with `cargo test` in ci.yml.
+# PRs that touch the parsers or the fuzz targets, and every night on main.
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths:
+      - "crates/tabelion-core/src/import/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
   schedule:
     - cron: "17 3 * * *"
+concurrency:
+  group: fuzz-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   fuzz:
     runs-on: ubuntu-latest

@@ -1,5 +1,13 @@
 name: ci
-on: [push, pull_request]
+# Push only for main: a PR branch is tested once, by its pull_request run. A newer push to a PR
+# cancels the older run; on main every merge commit keeps its own run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   rust:
     runs-on: ubuntu-latest
@@ -9,6 +17,7 @@ jobs:
       # Same compiler and clippy as rust-toolchain.toml (keep the two in step).
       - uses: dtolnay/rust-toolchain@1.99.0
         with: { components: clippy, rustfmt }
+      - uses: Swatinem/rust-cache@v2
       # The desktop app (Tauri 2, SPEC-07) must compile on Linux: WebKitGTK, GTK, tray.
       - name: Linux desktop libraries
         run: |
