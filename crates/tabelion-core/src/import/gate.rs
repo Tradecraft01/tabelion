@@ -34,6 +34,9 @@ pub enum Malformed {
     Dangling,
     /// A heading, list intro or meta line ("The user…", "…this account…").
     Meta,
+    /// A malformed verb group ("was which reached", "continued later having"): the sign of
+    /// words stitched together (SPEC-08 review P).
+    VerbGroup,
     /// Narrative about conversations ("Several one-off conversations covered…"): kept,
     /// marked, at the lowest confidence (SPEC-08 review F); dropped from conversations.
     Narrative,
@@ -52,6 +55,7 @@ impl Malformed {
             Malformed::Meta => "meta",
             Malformed::Narrative => "narrative",
             Malformed::Lowercase => "lowercase opening",
+            Malformed::VerbGroup => "malformed verb group",
         }
     }
 
@@ -962,7 +966,10 @@ pub fn persons(sentence: &str) -> Vec<String> {
             first_up
                 && !rest.is_empty()
                 && rest.iter().all(|c| !c.is_uppercase())
-                && rest.iter().all(|c| c.is_alphabetic() || *c == '-')
+                // A hyphenated word with a lowercase part ("Career-strategy", "Work-related")
+                // is a common compound, never a name ("Jean-Luc" capitalises both parts and
+                // fails the check above) (SPEC-08 review O).
+                && rest.iter().all(|c| c.is_alphabetic())
                 && !STOP_CAPS.contains(&key(c).as_str())
                 && !is_finite_verb(c)
         };
@@ -1139,6 +1146,22 @@ pub fn stands(text: &str) -> bool {
     }
 }
 
+/// "was which reached", "continued later having": a finite verb directly followed by a relative
+/// pronoun, or by a time adverb and then an -ing form.
+fn verb_group_broken(words: &[&str]) -> bool {
+    let k: Vec<String> = words.iter().map(|w| key(w)).collect();
+    (0..k.len()).any(|i| {
+        let verb = is_finite_verb(words[i]) && !words[i].ends_with(',');
+        verb && match k.get(i + 1).map(String::as_str) {
+            Some("which" | "who" | "whom" | "whose") => true,
+            Some("later" | "then" | "afterwards" | "earlier" | "again") => k
+                .get(i + 2)
+                .is_some_and(|w| w.len() > 4 && w.ends_with("ing")),
+            _ => false,
+        }
+    })
+}
+
 /// The checks, without repair.
 fn check(text: &str) -> Result<(), Malformed> {
     let t = tidy(text);
@@ -1180,6 +1203,9 @@ fn check(text: &str) -> Result<(), Malformed> {
     }
     if !words.iter().any(|w| is_finite_verb(w)) {
         return Err(Malformed::NoVerb);
+    }
+    if verb_group_broken(&words) {
+        return Err(Malformed::VerbGroup);
     }
     let content = words
         .iter()

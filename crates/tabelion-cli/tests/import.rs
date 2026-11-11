@@ -791,7 +791,7 @@ fn the_document_subject_is_you_and_every_drop_is_listed() {
     assert!(dry.contains("Treating 'Aitor Zubia' as you"), "{dry}");
     // SPEC-08 review I: every sentence accounted for.
     assert!(
-        dry.contains("25 sentences read, 25 accounted for."),
+        dry.contains("30 sentences read, 30 accounted for."),
         "{dry}"
     );
     // SPEC-08 review M: a value in one fact and not the other is a likely duplicate.

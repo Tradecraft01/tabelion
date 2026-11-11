@@ -454,35 +454,6 @@ fn cut(s: &str, at: &[usize], skip: usize) -> Vec<String> {
     out.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
-/// A list item without its leading conjunction ("and the alerting…" → "the alerting…").
-fn item(x: &str) -> String {
-    ["and ", "y ", "or ", "o "]
-        .iter()
-        .find_map(|c| x.strip_prefix(c))
-        .unwrap_or(x)
-        .to_owned()
-}
-
-/// `intro` followed by `items`, packed into pieces of at most [`MAX_FACT`] characters.
-fn grouped(intro: &str, items: &[String], open: &str, close: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
-    let piece = |c: &[&str]| format!("{intro}{open}{}{close}", c.join(", "));
-    for it in items {
-        let it = it.as_str();
-        cur.push(it);
-        if cur.len() > 1 && piece(&cur).chars().count() > MAX_FACT {
-            cur.pop();
-            out.push(piece(&cur));
-            cur = vec![it];
-        }
-    }
-    if !cur.is_empty() {
-        out.push(piece(&cur));
-    }
-    out
-}
-
 /// Ways to split a sentence over [`MAX_FACT`] at its own structure, most natural first.
 fn long_splits(s: &str) -> Vec<Vec<String>> {
     let mut ways = Vec::new();
@@ -513,57 +484,14 @@ fn long_splits(s: &str) -> Vec<Vec<String>> {
             ways.push(vec![first, second]);
         }
     }
-    // A colon followed by a list.
-    if let Some(&c) = top_level(s, ": ").first() {
-        let items: Vec<String> = cut(&s[c + 2..], &top_level(&s[c + 2..], ", "), 2)
-            .iter()
-            .map(|x| item(x))
-            .collect();
-        if items.len() >= 2 {
-            ways.push(grouped(&s[..=c], &items, " ", ""));
-        }
-    }
-    // A parenthesised list: the words before it repeated with each group of items.
-    if let (Some(open), Some(close)) = (s.find('('), s.find(')')) {
-        if open < close && close - open >= 60 {
-            let inner = &s[open + 1..close];
-            let items: Vec<String> = cut(inner, &top_level(inner, ", "), 2)
-                .iter()
-                .map(|x| item(x))
-                .collect();
-            if items.len() >= 2 {
-                let mut g = grouped(s[..open].trim_end(), &items, " (", ")");
-                let tail = s[close + 1..].trim();
-                if tail.trim_matches(|c: char| !c.is_alphanumeric()).is_empty() {
-                    ways.push(g);
-                } else if let Some(last) = g.last_mut() {
-                    last.push(' ');
-                    last.push_str(tail);
-                    ways.push(g);
-                }
-            }
-        }
-    }
-    // A plain list: subject and verb repeated ("His background spans A, B, C and D").
-    let commas = top_level(s, ", ");
-    if commas.len() >= 2 {
-        let segs = cut(s, &commas, 2);
-        let words: Vec<&str> = segs[0].split_whitespace().collect();
-        if let Some(v) = words.iter().position(|w| is_verb(w)) {
-            if v + 1 < words.len() {
-                let head = words[..=v].join(" ");
-                let rest: Vec<String> = segs[1..].iter().map(|x| item(x)).collect();
-                let mut items = vec![words[v + 1..].join(" ")];
-                items.extend(rest);
-                ways.push(grouped(&format!("{head} "), &items, "", ""));
-            }
-        }
-    }
+    // Lists are never split: a piece would repeat the words before the list in front of later
+    // items, removing the middle (SPEC-08 review P). Such a sentence is kept whole, [long].
     ways
 }
 
 /// A sentence over [`MAX_FACT`] split at its own structure into pieces that each pass the gate
-/// (their opening is repaired later, with the document's context), or `None`.
+/// (their opening is repaired later, with the document's context), or `None`. A piece is one
+/// contiguous span of the sentence, at most with its subject carried in front: never stitched.
 pub fn split_long(s: &str) -> Option<Vec<String>> {
     fn go(s: &str, depth: usize) -> Option<Vec<String>> {
         let s = s.trim().trim_end_matches(['.', ';', ',']).trim();
@@ -845,7 +773,8 @@ pub fn memory_candidates_counted(
 /// Does `text` name a person none of whose words appear in the prose?
 fn invented_name(text: &str, prose_words: &std::collections::HashSet<String>) -> bool {
     persons(text).iter().any(|p| {
-        p.split(' ')
+        p.split([' ', '-'])
+            .filter(|w| !w.is_empty())
             .all(|w| !prose_words.contains(w.trim_end_matches("'s")))
     })
 }
@@ -1007,18 +936,47 @@ mod tests {
                  when a load arrives late or incomplete; he also runs the quarterly capacity review with the platform group and writes the post-incident \
                  notes whenever something breaks in production over a weekend";
         assert!(s.chars().count() > 400);
-        let parts = split_long(s).expect("split");
-        assert!(parts.len() >= 3, "{parts:#?}");
+        // Its first part is a list over MAX_FACT: lists are never stitched, so no clean split.
+        assert_eq!(split_long(s), None);
+        // Through the pipeline: clause splits at the semicolon and ", and writes", each part a
+        // contiguous span of the sentence; the list part, over MAX_FACT, kept whole [long].
+        let (c, d) = run(s, &HeuristicExtractor);
+        assert_eq!((d.read, d.accounted), (1, 1));
+        assert!(
+            c.iter().any(|c| c.note.as_deref() == Some("long")),
+            "{c:#?}"
+        );
+        for c in &c {
+            let body = c.text.strip_prefix("Aitor ").unwrap_or(&c.text);
+            assert!(s.contains(body), "not one contiguous span: {}", c.text);
+        }
+        // Semicolons and ", and <verb>" give contiguous pieces.
+        let s2 = "Aitor runs the nightly ingestion jobs that load bank and card data from twelve partner \
+                  institutions into the warehouse before six every morning; he also reviews the dbt models \
+                  that turn those loads into reporting tables, and writes the post-incident notes whenever \
+                  something breaks in production over a weekend or during a holiday";
+        let parts = split_long(s2).expect("split");
+        assert!(parts.len() >= 2, "{parts:#?}");
         assert!(
             parts.iter().all(|p| p.chars().count() <= MAX_FACT),
             "{parts:#?}"
         );
-        assert!(
-            parts
-                .iter()
-                .any(|p| p
-                    .starts_with("Aitor owns three areas at Txalaparta Analytics: the alerting"))
-        );
+        for p in &parts {
+            let body = p.strip_prefix("Aitor ").unwrap_or(p);
+            assert!(s2.contains(body), "not one contiguous span: {p}");
+        }
+        // The stitched shapes of the owner's run 2 never come back (SPEC-08 review P).
+        let garbled = "Txori ideation was intense through March, which reached a detailed 6-week launch plan with \
+                       milestones for design, testing, outreach to twelve climbing gyms, a pricing page, two \
+                       onboarding emails, a referral scheme for members, a press kit and a small launch party at \
+                       the Bilbao gym where the first users had tried the beta in February";
+        assert!(split_long(garbled).is_none_or(|v| v.iter().all(|p| !p.contains("was which"))));
+        assert!(!super::super::gate::stands(
+            "Txori ideation was which reached a detailed 6-week plan"
+        ));
+        assert!(!super::super::gate::stands(
+            "Txori continued later having a frank exchange where the partners disagreed"
+        ));
         // No structure to split at: kept whole, marked, 0.5.
         let blob = format!(
             "Aitor keeps {} in a blue notebook on the kitchen shelf.",
