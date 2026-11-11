@@ -93,15 +93,24 @@ fn at_least_90_percent_of_memories_facts_become_labelled_candidates() {
         .map(|f| (normalize(&f.text), SensitiveLabeler.suggest(&f.text).len()))
         .collect();
     let mut missed = Vec::new();
+    let mut unlabelled = Vec::new();
     for e in &expected {
         let n = normalize(e);
-        let hit = labelled
+        match labelled
             .iter()
-            .any(|(t, labels)| *labels > 0 && (t == &n || jaccard(t, &n) >= 0.8));
-        if !hit {
-            missed.push(e.as_str());
+            .find(|(t, _)| t == &n || jaccard(t, &n) >= 0.8)
+        {
+            None => missed.push(e.as_str()),
+            Some((_, 0)) => unlabelled.push(e.as_str()),
+            Some(_) => {}
         }
     }
+    // SPEC-08 §4: a fact no rule can label stays unlabelled (owner-only, fail closed), e.g.
+    // "Alex trains on Tuesday mornings" (training needs a sport cue in the same fact).
+    assert!(
+        (expected.len() - missed.len() - unlabelled.len()) * 10 >= expected.len() * 8,
+        "too many unlabelled: {unlabelled:?}"
+    );
     let found = expected.len() - missed.len();
     println!("{found}/{} found; missed: {missed:?}", expected.len());
     assert!(

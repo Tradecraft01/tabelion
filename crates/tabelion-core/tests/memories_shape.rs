@@ -141,3 +141,48 @@ fn gate_branches_are_exact() {
         );
     }
 }
+
+/// SPEC-08 §7: labels equal to golden on ≥ 90 % of facts, and every golden protected label
+/// present (protected recall 1.0 on the fixture).
+#[test]
+fn labels_match_golden_and_protected_recall_is_total() {
+    let (cands, _, golden) = heuristic();
+    let mut equal = 0;
+    let mut wrong = Vec::new();
+    let mut missing_protected = Vec::new();
+    let facts = golden_facts(&golden);
+    for (t, want, _) in &facts {
+        let Some(c) = cands.iter().find(|c| normalize(&c.text) == normalize(t)) else {
+            continue;
+        };
+        let got: Vec<String> = c.labels.iter().map(|l| l.as_str().to_owned()).collect();
+        let mut w = want.clone();
+        w.sort();
+        if got == w {
+            equal += 1;
+        } else {
+            wrong.push(format!("{t}\n    want {w:?} got {got:?}"));
+        }
+        for l in want {
+            if tabelion_core::vocabulary::is_protected(l) && !got.contains(l) {
+                missing_protected.push(format!("{l}: {t}"));
+            }
+        }
+    }
+    assert!(
+        missing_protected.is_empty(),
+        "protected label missing:\n{}",
+        missing_protected.join("\n")
+    );
+    assert!(
+        equal * 10 >= facts.len() * 9,
+        "labels equal on {equal}/{}:\n{}",
+        facts.len(),
+        wrong.join("\n")
+    );
+    println!(
+        "labels equal on {equal}/{}; differing:\n{}",
+        facts.len(),
+        wrong.join("\n")
+    );
+}

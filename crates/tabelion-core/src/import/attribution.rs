@@ -261,6 +261,53 @@ pub fn profile_names<'a>(memories_facts: impl IntoIterator<Item = &'a str>) -> B
         .collect()
 }
 
+/// Facts of a memories file that are about another named person who has a job there (a
+/// shared account, a partner's employer): per fact, that person's name (SPEC-08 acceptance 3).
+/// The subject must be a bare name other than the profile name ("Mikel works as a nurse…");
+/// "Her daughter Ane…" and "Nora's dentist…" stay the owner's. These facts go to the
+/// attribution path instead of straight into the owner's space.
+pub fn memories_others(facts: &[&str]) -> Vec<Option<String>> {
+    let names = profile_names(facts.iter().copied());
+    let about: Vec<Option<String>> = facts
+        .iter()
+        .map(|f| {
+            let subj = super::gate::subject(f)?;
+            let first = subj.split_whitespace().next()?;
+            if !first.chars().next().is_some_and(char::is_uppercase) {
+                return None;
+            }
+            let ps = super::gate::persons(&subj);
+            let [p] = ps.as_slice() else {
+                return None;
+            };
+            let head = p.split(' ').next()?;
+            let first_key = super::gate::fold(first.trim_end_matches("'s").trim_end_matches("’s"));
+            (first_key == head && !names.contains(head) && !first.ends_with("'s"))
+                .then(|| head.to_owned())
+        })
+        .collect();
+    let has_job = |f: &str| {
+        let w = words(f);
+        w.iter().any(|x| {
+            let l = x.to_lowercase();
+            matches!(
+                l.as_str(),
+                "works" | "worked" | "working" | "employed" | "trabaja" | "trabajaba"
+            ) || PROFESSIONS.contains(&l.as_str())
+        })
+    };
+    let with_job: BTreeSet<&String> = facts
+        .iter()
+        .zip(&about)
+        .filter(|(f, a)| a.is_some() && has_job(f))
+        .filter_map(|(_, a)| a.as_ref())
+        .collect();
+    about
+        .iter()
+        .map(|a| a.as_ref().filter(|p| with_job.contains(p)).cloned())
+        .collect()
+}
+
 /// A group of candidates from one origin.
 #[derive(Clone, Debug)]
 pub struct Group<'a> {
@@ -465,5 +512,36 @@ mod tests {
             &["Alex works at Acme", "Alex works at Globex"],
         )]);
         assert_eq!(f.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod spec08 {
+    use super::memories_others;
+
+    #[test]
+    fn another_persons_job_in_a_memories_file_goes_to_attribution() {
+        let facts = [
+            "Nora is a product designer at Hiru Labs",
+            "Nora goes to the gym three times a week",
+            "Mikel is Nora's brother and works as a nurse at Hospital Donostia",
+            "Mikel lives in Pamplona with his partner and their dog",
+            "Her daughter Ane is 7 years old",
+            "Nora's dentist is Dr. Arana",
+            "Jordan likes jazz",
+        ];
+        let got = memories_others(&facts);
+        assert_eq!(
+            got,
+            [
+                None,
+                None,
+                Some("mikel".into()),
+                Some("mikel".into()),
+                None,
+                None,
+                None
+            ]
+        );
     }
 }

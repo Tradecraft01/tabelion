@@ -227,10 +227,10 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     }
 
     // Attribution: group by origin, flag incompatible identity facts, apply the owner's tags.
+    let keys = attribution_keys(&cands);
     let mut order: Vec<String> = Vec::new();
     let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, c) in cands.iter().enumerate() {
-        let o = c.origin_ref();
+    for (i, o) in keys.into_iter().enumerate() {
         if !by.contains_key(&o) {
             order.push(o.clone());
         }
@@ -240,14 +240,37 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         .iter()
         .map(|o| Group {
             origin: o.clone(),
-            is_memories: o.starts_with("memories/"),
+            is_memories: o.starts_with("memories/") && !o.contains(ABOUT_KEY),
             facts: by[o].iter().map(|&i| cands[i].text.as_str()).collect(),
         })
         .collect();
-    let flags = detect(&groups);
+    let mut flags = detect(&groups);
+    // A memories file's facts about another person with a job of their own (SPEC-08).
+    for o in &order {
+        if o.contains(ABOUT_KEY) && !flags.iter().any(|f| &f.origin == o) {
+            // The name as written in the export (the key is folded).
+            let name = by[o]
+                .first()
+                .and_then(|&i| cands[i].text.split_whitespace().next())
+                .unwrap_or("someone")
+                .trim_matches(|c: char| !c.is_alphanumeric());
+            flags.push(Flag {
+                origin: o.clone(),
+                reasons: vec![format!("about {name}, who has a job of their own")],
+            });
+        }
+    }
     if dry {
         // Nothing below this point runs: no attribution prompt or decision, no proposal.
-        return crate::dry_run::report(dir, &cands, &drops.into_inner(), repeats, &flags).await;
+        // Stored decisions are not read (that needs the daemon): every flagged group is shown
+        // as asked about first.
+        let mut asked: Vec<Option<String>> = vec![None; cands.len()];
+        for f in &flags {
+            for &i in &by[&f.origin] {
+                asked[i] = Some(f.reasons.join("; "));
+            }
+        }
+        return crate::dry_run::report(dir, &cands, &drops.into_inner(), repeats, &asked).await;
     }
     // Decisions made in an earlier import (or review `t`) apply without asking again.
     let mut owner = Owner::open(dir).await?;
@@ -346,6 +369,34 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         println!("None of them is visible to any agent until you accept it: tabelion review");
     }
     Ok(())
+}
+
+/// Marks an attribution group of a memories file's facts about another person.
+const ABOUT_KEY: &str = "#about:";
+
+/// The attribution group of each candidate: its origin, or for a memories file's facts about
+/// another named person with a job there, `memories/<id>#about:<name>` (only a grouping and
+/// decision key: the proposal's `origin_ref` stays `memories/<id>`).
+fn attribution_keys(cands: &[Candidate]) -> Vec<String> {
+    let mut keys: Vec<String> = cands.iter().map(Candidate::origin_ref).collect();
+    let mut memories: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if k.starts_with("memories/") {
+            memories.entry(k.clone()).or_default().push(i);
+        }
+    }
+    for (origin, idx) in memories {
+        let texts: Vec<&str> = idx.iter().map(|&i| cands[i].text.as_str()).collect();
+        for (&i, who) in idx
+            .iter()
+            .zip(tabelion_core::import::attribution::memories_others(&texts))
+        {
+            if let Some(w) = who {
+                keys[i] = format!("{origin}{ABOUT_KEY}{w}");
+            }
+        }
+    }
+    keys
 }
 
 /// Attribution decisions stored for these origins (SPEC-05b review).
@@ -493,11 +544,23 @@ fn summary(
             "  Decide, then import again: tabelion import {}{} --tag {}=me|other:NAME|roleplay",
             tilde(path),
             if want_conv { " --conversations" } else { "" },
-            excerpt(&held[0], 12).trim_end_matches('…')
+            if held[0].contains(ABOUT_KEY) {
+                clean(&held[0])
+            } else {
+                excerpt(&held[0], 12).trim_end_matches('…').to_owned()
+            }
         );
     }
     if !others.is_empty() || roleplay > 0 {
-        let mut parts: Vec<String> = others
+        // One entry per name (a person's conversation and their facts in the memories file).
+        let mut merged: Vec<(String, String, usize)> = Vec::new();
+        for (o, name, n) in others {
+            match merged.iter_mut().find(|(_, m, _)| m == name) {
+                Some(e) => e.2 += n,
+                None => merged.push((o.clone(), name.clone(), *n)),
+            }
+        }
+        let mut parts: Vec<String> = merged
             .iter()
             .map(|(_, name, n)| {
                 format!(

@@ -15,8 +15,6 @@ pub struct Fact {
     pub text: String,
     /// 0–1.
     pub confidence: f32,
-    /// Labels the extractor suggests (merged with the sensitivity labeler's).
-    pub labels: Vec<Label>,
     /// Message time (conversations; 0 if unknown).
     pub ts: i64,
 }
@@ -424,7 +422,6 @@ impl Extractor for HeuristicExtractor {
                 out.push(Fact {
                     text,
                     confidence: 0.7,
-                    labels: Vec::new(),
                     ts: 0,
                 });
             }
@@ -446,25 +443,12 @@ impl Extractor for HeuristicExtractor {
                 .map(|c| Fact {
                     text: c.text,
                     confidence: c.confidence,
-                    labels: Vec::new(),
                     ts: c.message_ts,
                 })
                 .collect(),
         )
     }
 }
-
-/// Labels a candidate may carry from an extractor (anything else a model says is dropped).
-pub const KNOWN_LABELS: &[&str] = &[
-    "work",
-    "family",
-    "health",
-    "finance",
-    "contact",
-    "preferences",
-    "projects",
-    "pii",
-];
 
 fn candidate(
     f: Fact,
@@ -473,12 +457,8 @@ fn candidate(
     derivation: &str,
     labeler: &dyn super::Labeler,
 ) -> super::Candidate {
+    // Labels come only from the rule pass (SPEC-08 §4); an extractor proposes none.
     let mut labels = labeler.suggest(&f.text);
-    labels.extend(
-        f.labels
-            .into_iter()
-            .filter(|l| KNOWN_LABELS.contains(&l.as_str())),
-    );
     labels.sort();
     labels.dedup();
     super::Candidate {

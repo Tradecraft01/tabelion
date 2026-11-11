@@ -1,14 +1,35 @@
-//! Sensitivity (SPEC-05b §5): candidates are auto-labelled `health`, `finance`, `family`,
-//! `contact` (the keyword map) and `pii` (identifiers: emails, phone numbers, IBANs, ID and
-//! passport numbers, dates of birth, street addresses). A memory is served only when *all* its
-//! labels are granted (ADR-0009), so a `pii` memory needs a grant that includes `pii`.
-//! Review groups proposals by their most sensitive label.
+//! Sensitivity: the rule pass that labels import candidates (SPEC-05b §5, SPEC-08 §4).
+//! Labels come only from here: the EN/ES dictionaries ([`KeywordLabeler`]) plus deterministic
+//! detectors for what a word alone cannot decide:
+//! - `pii` only from a value: an email, a phone number, a valid IBAN (length for its country
+//!   and mod-97), an ID number next to its name, a full date of birth, a street with a number,
+//!   a postcode with digits;
+//! - `contact` from an email or phone value, a place someone lives in ("lives in Bilbao"), or a
+//!   role (dentist, landlord, school…) with a way to reach them or a place;
+//! - `minor` when a child term comes with a name, an age or a school;
+//! - `credentials` also for a PIN followed by a value;
+//! - `health` precision: "operation(s)" needs a medical cue, "training/trains" a sport cue, and
+//!   fitness words in a business context (studio, clients, pricing…) are not health.
+//!
+//! A candidate with no label stays unlabelled, which is owner-only (fail closed). A memory is
+//! served only when *all* its labels are granted (ADR-0009). Review groups proposals by their
+//! most sensitive label.
 
-use super::labeler::{KeywordLabeler, Labeler};
+use super::labeler::{padded, KeywordLabeler, Labeler};
 use crate::model::Label;
 
-/// Most sensitive first: the order review groups by.
-pub const SENSITIVE: [&str; 5] = ["pii", "health", "finance", "family", "contact"];
+/// Most sensitive first: the order review groups by. The protected tier plus `contact`.
+pub const SENSITIVE: [&str; 9] = [
+    "credentials",
+    "pii",
+    "minor",
+    "mental",
+    "health",
+    "legal",
+    "finance",
+    "family",
+    "contact",
+];
 
 /// The review group of a memory with `labels`: its most sensitive label, else its first
 /// label, else `unlabelled`.
@@ -36,17 +57,9 @@ fn digits(s: &str) -> usize {
     s.chars().filter(char::is_ascii_digit).count()
 }
 
-/// Whether `text` carries a personal identifier.
-pub fn has_pii(text: &str) -> bool {
-    pii_detector(text).is_some()
-}
-
-/// The detector that finds a personal identifier in `text` (`email`, `phone`, `iban`,
-/// `id-word`, `street-number`), if any.
-pub fn pii_detector(text: &str) -> Option<&'static str> {
-    let lower = text.to_lowercase();
-    // Email: local@domain.tld
-    let email = text.split_whitespace().any(|w| {
+/// An email address in `text`.
+fn email(text: &str) -> bool {
+    text.split_whitespace().any(|w| {
         let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '.');
         match w.split_once('@') {
             Some((a, d)) => {
@@ -54,92 +67,513 @@ pub fn pii_detector(text: &str) -> Option<&'static str> {
             }
             None => false,
         }
-    });
-    // Phone: a run of digits, spaces, dashes, dots, parentheses and a leading + with ≥ 9 digits.
-    let phone = {
-        let mut best = 0;
-        let mut run = String::new();
-        for c in text.chars().chain(std::iter::once('x')) {
-            if c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')' | '+') {
-                run.push(c);
-            } else {
-                best = best.max(digits(&run));
-                run.clear();
-            }
+    })
+}
+
+/// A run of digits, spaces, dashes, dots, parentheses and `+` with ≥ 9 digits.
+fn phone(text: &str) -> bool {
+    let mut best = 0;
+    let mut run = String::new();
+    for c in text.chars().chain(std::iter::once('x')) {
+        if c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')' | '+') {
+            run.push(c);
+        } else {
+            best = best.max(digits(&run));
+            run.clear();
         }
-        best >= 9
+    }
+    best >= 9
+}
+
+/// IBAN length per country (ISO 13616 registry, the SEPA countries).
+const IBAN_LEN: &[(&str, usize)] = &[
+    ("AD", 24),
+    ("AT", 20),
+    ("BE", 16),
+    ("BG", 22),
+    ("CH", 21),
+    ("CY", 28),
+    ("CZ", 24),
+    ("DE", 22),
+    ("DK", 18),
+    ("EE", 20),
+    ("ES", 24),
+    ("FI", 18),
+    ("FR", 27),
+    ("GB", 22),
+    ("GI", 23),
+    ("GR", 27),
+    ("HR", 21),
+    ("HU", 28),
+    ("IE", 22),
+    ("IS", 26),
+    ("IT", 27),
+    ("LI", 21),
+    ("LT", 20),
+    ("LU", 20),
+    ("LV", 21),
+    ("MC", 27),
+    ("MT", 31),
+    ("NL", 18),
+    ("NO", 15),
+    ("PL", 28),
+    ("PT", 25),
+    ("RO", 24),
+    ("SE", 24),
+    ("SI", 19),
+    ("SK", 24),
+    ("SM", 27),
+];
+
+/// The ISO 7064 mod-97 check of a compact IBAN.
+fn iban_checks(iban: &[u8]) -> bool {
+    let mut rem: u32 = 0;
+    for &c in iban[4..].iter().chain(&iban[..4]) {
+        let v = match c {
+            b'0'..=b'9' => u32::from(c - b'0'),
+            b'A'..=b'Z' => u32::from(c - b'A') + 10,
+            _ => return false,
+        };
+        rem = if v >= 10 {
+            (rem * 100 + v) % 97
+        } else {
+            (rem * 10 + v) % 97
+        };
+    }
+    rem == 1
+}
+
+/// A valid IBAN in `text` (spaces allowed), starting at a word. Tickers and codes (AAPL,
+/// ES-2026) are not.
+fn iban(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .collect();
+    (0..words.len()).any(|w| {
+        let compact: Vec<u8> = words[w..].iter().flat_map(|x| x.bytes()).take(40).collect();
+        let i = 0;
+        let Some(cc) = compact.get(i..i + 2) else {
+            return false;
+        };
+        let Some(&(_, len)) = IBAN_LEN.iter().find(|(c, _)| c.as_bytes() == cc) else {
+            return false;
+        };
+        let Some(cand) = compact.get(i..i + len) else {
+            return false;
+        };
+        cand[2..4].iter().all(u8::is_ascii_digit)
+            && cand[4..]
+                .iter()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+            && compact
+                .get(i + len)
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+            && iban_checks(cand)
+    })
+}
+
+const MONTHS: &[&str] = &[
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "dec",
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+];
+
+/// A full date of birth: a birth cue followed by day, month and year (or d/m/yyyy).
+fn birth_date(text: &str) -> bool {
+    let t = padded(text);
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let cue = |w: &str| {
+        matches!(
+            w,
+            "born" | "birth" | "birthday" | "dob" | "nacio" | "naci" | "nacimiento" | "cumpleanos"
+        )
     };
-    // IBAN: two letters, two digits, then ≥ 10 alphanumerics (spaces allowed).
-    let iban = {
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        let b = compact.as_bytes();
-        (0..b.len().saturating_sub(14)).any(|i| {
-            b[i].is_ascii_uppercase()
-                && b[i + 1].is_ascii_uppercase()
-                && b[i + 2].is_ascii_digit()
-                && b[i + 3].is_ascii_digit()
-                && b[i + 4..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .count()
-                    >= 10
-                && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
-        })
-    };
+    let year = |w: &str| w.len() == 4 && w.parse::<u32>().is_ok_and(|y| (1900..2100).contains(&y));
+    let day = |w: &str| w.parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+    toks.iter().enumerate().any(|(i, w)| {
+        if !cue(w) {
+            return false;
+        }
+        let win = &toks[i + 1..(i + 10).min(toks.len())];
+        let words = win.iter().any(|w| day(w))
+            && win.iter().any(|w| MONTHS.contains(w))
+            && win.iter().any(|w| year(w));
+        words
+            || raw.iter().any(|r| {
+                let parts: Vec<&str> = r
+                    .trim_matches(|c: char| !c.is_ascii_digit())
+                    .split(['/', '-', '.'])
+                    .collect();
+                parts.len() == 3 && day(parts[0]) && day(parts[1]) && year(parts[2])
+            })
+    })
+}
+
+/// An identity document number: its name and a value (≥ 5 digits, or letters and digits).
+fn id_number(text: &str) -> bool {
     const ID_WORDS: &[&str] = &[
         "passport",
         "dni",
-        "nie ",
+        "nie",
         "nif",
         "ssn",
         "social security",
         "national id",
         "id number",
         "id card",
-        "driver's licence",
-        "driver's license",
+        "driver s licence",
+        "driver s license",
         "driving licence",
         "tax id",
-        "date of birth",
-        "born on",
-        "birthday is",
-        "was born",
-        "address is",
-        "home address",
-        "lives at ",
-        "live at ",
+        "pasaporte",
+        "seguridad social",
     ];
-    let id = ID_WORDS.iter().any(|w| lower.contains(w));
-    // Street address: a number next to a street word.
+    let t = padded(text);
+    ID_WORDS.iter().any(|w| t.contains(&format!(" {w} ")))
+        && text.split_whitespace().any(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            digits(w) >= 5 || (digits(w) >= 3 && w.chars().any(char::is_alphabetic))
+        })
+}
+
+/// A street word with a house number (up to four words before it, or two after).
+fn street_number(text: &str) -> bool {
     const STREET: &[&str] = &[
         "street", "st.", "avenue", "ave", "road", "rd.", "lane", "calle", "kalea", "avenida",
-        "plaza", "strasse", "straße", "rue",
+        "plaza", "strasse", "straße", "rue", "paseo", "kalea,",
     ];
+    let lower = text.to_lowercase();
     let words: Vec<&str> = lower.split_whitespace().collect();
     let num = |s: &str| {
-        let s = s.trim_matches(',');
+        let s = s.trim_matches(|c: char| !c.is_ascii_alphanumeric());
         !s.is_empty() && s.len() <= 5 && s.chars().all(|c| c.is_ascii_digit())
     };
     let street = |s: &str| STREET.contains(&s.trim_matches(','));
-    // A house number up to four words before a street word, or two after it.
-    let address = (0..words.len()).any(|j| {
-        street(words[j])
-            && (j.saturating_sub(4)..(j + 3).min(words.len())).any(|k| k != j && num(words[k]))
-    }) || lower.contains("postcode")
-        || lower.contains("zip code")
-        || lower.contains("postal code");
+    let postcode = [
+        "postcode",
+        "zip code",
+        "postal code",
+        "codigo postal",
+        "código postal",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        && text.split_whitespace().any(|w| digits(w) >= 4);
+    postcode
+        || (0..words.len()).any(|j| {
+            street(words[j])
+                && (j.saturating_sub(4)..(j + 3).min(words.len())).any(|k| k != j && num(words[k]))
+        })
+}
+
+/// Whether `text` carries a personal identifier.
+pub fn has_pii(text: &str) -> bool {
+    pii_detector(text).is_some()
+}
+
+/// The detector that finds a personal identifier in `text` (`email`, `iban`, `phone`,
+/// `id-number`, `birth-date`, `street-number`), if any.
+pub fn pii_detector(text: &str) -> Option<&'static str> {
     [
-        (email, "email"),
-        (iban, "iban"),
-        (phone, "phone"),
-        (id, "id-word"),
-        (address, "street-number"),
+        (email(text), "email"),
+        (iban(text), "iban"),
+        (phone(text), "phone"),
+        (id_number(text), "id-number"),
+        (birth_date(text), "birth-date"),
+        (street_number(text), "street-number"),
     ]
     .into_iter()
     .find_map(|(hit, name)| hit.then_some(name))
 }
 
-/// The import labeler: [`KeywordLabeler`] plus `pii` (SPEC-05b §5).
+/// Roles that make a named person or business a contact.
+const ROLES: &[&str] = &[
+    "dentist",
+    "doctor",
+    "gp",
+    "physio",
+    "physiotherapist",
+    "landlord",
+    "landlady",
+    "school",
+    "vet",
+    "plumber",
+    "electrician",
+    "accountant",
+    "hairdresser",
+    "mechanic",
+    "nanny",
+    "babysitter",
+    "cleaner",
+    "pediatrician",
+    "paediatrician",
+    "dentista",
+    "medico",
+    "medica",
+    "casero",
+    "casera",
+    "veterinario",
+    "fontanero",
+    "gestor",
+    "gestora",
+    "peluquera",
+    "peluquero",
+    "canguro",
+    "pediatra",
+];
+
+/// A capitalised word right after one of `before` (a place or a name).
+fn capitalised_after(text: &str, before: &[&str]) -> bool {
+    let w: Vec<&str> = text.split_whitespace().collect();
+    w.windows(2).any(|p| {
+        before.contains(
+            &super::gate::fold(p[0].trim_matches(|c: char| !c.is_alphanumeric())).as_str(),
+        ) && p[1].chars().next().is_some_and(char::is_uppercase)
+    })
+}
+
+/// `contact`: a value, where someone lives, or a role with a way to reach them or a place.
+fn contact(text: &str) -> Option<&'static str> {
+    if email(text) {
+        return Some("email");
+    }
+    if phone(text) && !iban(text) {
+        return Some("phone");
+    }
+    let w: Vec<String> = text
+        .split_whitespace()
+        .map(|w| super::gate::fold(w.trim_matches(|c: char| !c.is_alphanumeric())))
+        .collect();
+    let lives = w.windows(3).any(|p| {
+        matches!(
+            p[0].as_str(),
+            "lives" | "live" | "living" | "vive" | "vivo" | "viven" | "resides" | "reside"
+        ) && matches!(p[1].as_str(), "in" | "en" | "at")
+    }) && capitalised_after(text, &["in", "en", "at"]);
+    if lives {
+        return Some("lives-in");
+    }
+    // A role, then within eight words a place or a business ("dentist is Dr. X at Clínica Y").
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let place_at = |j: usize| {
+        matches!(w[j].as_str(), "at" | "in" | "en")
+            && raw
+                .get(j + 1)
+                .is_some_and(|n| n.chars().next().is_some_and(char::is_uppercase))
+    };
+    let role_place = (0..w.len())
+        .any(|i| ROLES.contains(&w[i].as_str()) && (i + 1..(i + 9).min(w.len())).any(place_at));
+    role_place.then_some("role-at-place")
+}
+
+const CHILD: &[&str] = &[
+    "son",
+    "sons",
+    "daughter",
+    "daughters",
+    "child",
+    "children",
+    "kid",
+    "kids",
+    "baby",
+    "hijo",
+    "hija",
+    "hijos",
+    "hijas",
+    "nino",
+    "nina",
+    "ninos",
+    "ninas",
+    "bebe",
+];
+const SCHOOL: &[&str] = &[
+    "school",
+    "nursery",
+    "kindergarten",
+    "preschool",
+    "daycare",
+    "colegio",
+    "guarderia",
+    "ikastola",
+    "escuela",
+    "instituto",
+];
+
+/// `minor`: a child term with a name, an age or a school (a nursery fires alone).
+fn minor(text: &str) -> Option<&'static str> {
+    let t = padded(text);
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    let has_child = toks.iter().any(|w| CHILD.contains(w));
+    if toks.iter().any(|w| {
+        matches!(
+            *w,
+            "nursery" | "kindergarten" | "preschool" | "daycare" | "guarderia"
+        )
+    }) {
+        return Some("nursery");
+    }
+    if !has_child {
+        return None;
+    }
+    if toks.iter().any(|w| SCHOOL.contains(w)) {
+        return Some("child+school");
+    }
+    let age = toks.windows(3).any(|p| {
+        p[0].parse::<u32>().is_ok_and(|n| n < 18)
+            && (matches!((p[1], p[2]), ("years", "old") | ("year", "old")) || p[1] == "anos")
+    }) || toks
+        .windows(2)
+        .any(|p| p[0] == "is" && p[1].parse::<u32>().is_ok_and(|n| n < 18));
+    if age {
+        return Some("child+age");
+    }
+    // "her son Unai", "su hija Ane"
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let named = raw.windows(2).any(|p| {
+        CHILD.contains(
+            &super::gate::fold(p[0].trim_matches(|c: char| !c.is_alphanumeric())).as_str(),
+        ) && p[1].chars().next().is_some_and(char::is_uppercase)
+    });
+    named.then_some("child+name")
+}
+
+/// A PIN followed by a value ("the alarm PIN is 4821").
+fn pin(text: &str) -> bool {
+    let w: Vec<&str> = text.split_whitespace().collect();
+    w.iter().enumerate().any(|(i, x)| {
+        let x = x.trim_matches(|c: char| !c.is_alphanumeric());
+        (x == "PIN" || x.eq_ignore_ascii_case("pin code") || x == "pin")
+            && w[i + 1..(i + 4).min(w.len())].iter().any(|v| {
+                let v = v.trim_matches(|c: char| !c.is_alphanumeric());
+                v.len() >= 4 && v.chars().all(|c| c.is_ascii_digit())
+            })
+    })
+}
+
+const MEDICAL_CUE: &[&str] = &[
+    "surgery", "surgeon", "hospital", "doctor", "knee", "medical", "clinic", "cirugia", "medico",
+];
+const SPORT_CUE: &[&str] = &[
+    "gym",
+    "run",
+    "runs",
+    "running",
+    "workout",
+    "race",
+    "races",
+    "marathon",
+    "triathlon",
+    "gimnasio",
+    "carrera",
+];
+/// Fitness words that are health only outside a business context.
+const FITNESS: &[&str] = &[
+    "gym", "gyms", "fitness", "workout", "workouts", "exercise", "wellness", "yoga", "gimnasio",
+];
+const BUSINESS: &[&str] = &[
+    "studio",
+    "studios",
+    "opening",
+    "clients",
+    "pricing",
+    "franchise",
+    "membership",
+    "business",
+    "customers",
+    "software",
+    "company",
+    "booking",
+    "estudio",
+    "clientes",
+];
+
+/// `health` beyond the dictionary: cue-dependent words, and the business guard.
+fn health(text: &str, dictionary_term: Option<&str>) -> Option<String> {
+    let t = padded(text);
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    let has = |set: &[&str]| toks.iter().any(|w| set.contains(w));
+    let business = has(BUSINESS);
+    // The dictionary's own hit stands unless it is a fitness word in a business context.
+    let dict = dictionary_term.filter(|d| !(FITNESS.contains(d) && business));
+    let dict = dict.or_else(|| {
+        // Another, non-fitness health term may still be present.
+        super::labeler::en::TERMS
+            .iter()
+            .chain(super::labeler::es::TERMS)
+            .filter(|(l, _)| *l == "health")
+            .flat_map(|(_, terms)| terms.iter())
+            .find(|k| !FITNESS.contains(k) && t.contains(&format!(" {k} ")))
+            .copied()
+    });
+    if let Some(d) = dict {
+        return Some(d.to_owned());
+    }
+    let operation = toks
+        .iter()
+        .any(|w| matches!(*w, "operation" | "operations" | "operacion" | "operaciones"));
+    if operation && has(MEDICAL_CUE) {
+        return Some("operation+medical".into());
+    }
+    let training = toks.iter().any(|w| {
+        matches!(
+            *w,
+            "training" | "trains" | "train" | "trained" | "entrena" | "entrenar"
+        )
+    });
+    if training && has(SPORT_CUE) && !business {
+        return Some("training+sport".into());
+    }
+    None
+}
+
+/// `travel`: visiting a named place ("wants to visit Japan").
+fn visit(text: &str) -> bool {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    raw.windows(2).any(|p| {
+        matches!(
+            super::gate::fold(p[0].trim_matches(|c: char| !c.is_alphanumeric())).as_str(),
+            "visit" | "visits" | "visiting" | "visited" | "visitar" | "visita"
+        ) && p[1].chars().next().is_some_and(char::is_uppercase)
+            && super::gate::persons(&format!("visit {}", p[1])).is_empty()
+    })
+}
+
+/// The import labeler: the dictionaries plus the detectors (SPEC-05b §5, SPEC-08 §4).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SensitiveLabeler;
 
@@ -149,15 +583,37 @@ impl Labeler for SensitiveLabeler {
     }
 
     fn explain(&self, text: &str) -> Vec<(Label, String)> {
-        let mut v = KeywordLabeler.explain(text);
-        if let Some(d) = pii_detector(text) {
-            if let Ok(l) = Label::new("pii") {
-                v.push((l, d.to_owned()));
-            }
+        let mut v: Vec<(String, String)> = KeywordLabeler
+            .explain(text)
+            .into_iter()
+            .map(|(l, t)| (l.as_str().to_owned(), t))
+            .collect();
+        let dict_health = v
+            .iter()
+            .position(|(l, _)| l == "health")
+            .map(|i| v.remove(i).1);
+        if let Some(t) = health(text, dict_health.as_deref()) {
+            v.push(("health".into(), t));
         }
-        v.sort();
-        v.dedup_by(|a, b| a.0 == b.0);
-        v
+        let mut add = |l: &str, why: Option<&str>| {
+            if let Some(w) = why {
+                if !v.iter().any(|(x, _)| x == l) {
+                    v.push((l.to_owned(), w.to_owned()));
+                }
+            }
+        };
+        add("pii", pii_detector(text));
+        add("contact", contact(text));
+        add("minor", minor(text));
+        add("credentials", pin(text).then_some("pin+value"));
+        add("travel", visit(text).then_some("visit+place"));
+        let mut out: Vec<(Label, String)> = v
+            .into_iter()
+            .filter_map(|(l, w)| Some((Label::new(l).ok()?, w)))
+            .collect();
+        out.sort();
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
     }
 }
 
@@ -174,13 +630,24 @@ mod tests {
     }
 
     #[test]
-    fn identifiers_are_pii() {
+    fn sensitive_is_the_protected_tier_plus_contact() {
+        let mut a: Vec<&str> = SENSITIVE.to_vec();
+        let mut b: Vec<&str> = crate::vocabulary::PROTECTED.to_vec();
+        b.push("contact");
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn pii_only_from_a_value() {
         for t in [
             "My email is alex.doe@example.com",
             "Call me on +34 600 123 456",
             "My IBAN is ES91 2100 0418 4502 0005 1332",
             "My passport number is X1234567",
             "I was born on 3 March 1990",
+            "Nació el 3 de marzo de 1989",
             "I live at 12 Gran Via street",
             "Alex's address is Calle Mayor 5",
         ] {
@@ -192,11 +659,86 @@ mod tests {
             "Alex is 34",
             "The meeting is at 10.30",
             "Version 2.0.1 shipped in 2024",
+            "Alex lives in Bilbao",
+            "Holds positions in AAPL and MSFT",
+            "The supplier code is ES-2026 and the model is XR2000",
+            "My passport is in the drawer",
+            "My birthday is in March",
         ] {
             assert!(!has_pii(t), "{t}");
         }
         assert_eq!(s("My email is a@b.es"), ["contact", "pii"]);
-        assert_eq!(s("My dentist is Dr Ruiz"), ["health"]);
+        // A failed mod-97 is not an IBAN (a long number is still caught as a phone-like value).
+        assert!(!iban("ES12 3456 7890 1234 5678 9012"));
+        assert!(iban("Her IBAN is ES91 2100 0418 4502 0005 1332."));
+        assert!(!iban("Holds AAPL and MSFT"));
+    }
+
+    #[test]
+    fn precision_rules() {
+        assert_eq!(s("Nora lives in Getxo"), ["contact"]);
+        assert!(s("I'd love to live in a big city").contains(&"preferences".into()));
+        assert!(!s("I'd love to live in a big city").contains(&"contact".into()));
+        assert_eq!(
+            s("Nora had two knee operations after a skiing accident"),
+            ["health"]
+        );
+        assert!(s("Nora runs operations for the design team")
+            .iter()
+            .all(|l| l != "health"));
+        assert_eq!(
+            s("Nora trains for trail races with a running club"),
+            ["health"]
+        );
+        assert!(s("She is training as a pilates instructor")
+            .iter()
+            .all(|l| l != "health"));
+        assert!(s("Booking software for gyms and studios")
+            .iter()
+            .all(|l| l != "health"));
+        assert_eq!(s("Nora goes to the gym three times a week"), ["health"]);
+        assert!(s("The course gives students two ECTS credit points").is_empty());
+        assert!(s("Nora usually rents a car in Asturias")
+            .iter()
+            .all(|l| l != "finance"));
+        assert!(s("The app calculates tax for freelancers")
+            .iter()
+            .all(|l| l != "finance"));
+        assert_eq!(
+            s("The onboarding screen looks like a paper ticket"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            s("Nora's dentist is Dr. Arana at Clínica Arana"),
+            ["contact", "health"]
+        );
+    }
+
+    #[test]
+    fn protected_detectors() {
+        assert_eq!(s("Her daughter Ane is 7 years old"), ["family", "minor"]);
+        assert_eq!(s("Su hijo Unai tiene 4 años"), ["family", "minor"]);
+        assert!(s("Unai goes to the nursery").contains(&"minor".into()));
+        assert!(!s("Nora wants to speak Basque with the children").contains(&"minor".into()));
+        assert_eq!(s("The alarm PIN is 4821"), ["credentials"]);
+        assert!(s("Pin the tab to the left").is_empty());
+        assert_eq!(
+            s("La contraseña del wifi está en la nevera"),
+            ["credentials"]
+        );
+        assert_eq!(s("Nora's lawyer is handling a contract dispute"), ["legal"]);
+        assert_eq!(s("Nora va a terapia por la ansiedad"), ["mental"]);
+    }
+
+    /// SPEC-08 acceptance 3: the day-3 cases (2026-11-10 import) through the rule pass.
+    #[test]
+    fn day_three_cases() {
+        let has = |t: &str, l: &str| s(t).contains(&l.to_owned());
+        assert!(has("I go to the gym four times a week", "health"));
+        assert!(has("I sleep about six hours a night", "health"));
+        assert!(has("I take creatine and magnesium supplements", "health"));
+        assert!(has("My parents live in Algorta", "family"));
+        assert!(has("I do swing trading with a small account", "finance"));
     }
 
     #[test]
@@ -208,6 +750,8 @@ mod tests {
         };
         assert_eq!(group_of(&l(&["contact", "pii"])), "pii");
         assert_eq!(group_of(&l(&["family", "health"])), "health");
+        assert_eq!(group_of(&l(&["credentials", "pii"])), "credentials");
+        assert_eq!(group_of(&l(&["minor", "family"])), "minor");
         assert_eq!(group_of(&l(&["preferences", "work"])), "preferences");
         assert_eq!(group_of(&[]), "unlabelled");
         assert!(group_rank("pii") < group_rank("contact"));

@@ -264,14 +264,17 @@
     {
       "text": "Nora's lawyer, Maite Goikoetxea, is handling a contract dispute with the former landlord of the agency office, and the case is at the juzgado de Bilbao",
       "labels": [
-        "legal"
+        "legal",
+        "work"
       ],
       "branch": "as-is"
     },
     {
       "text": "Nora prefiere respuestas en español cuando habla de la familia y en inglés para el trabajo",
       "labels": [
-        "preferences"
+        "family",
+        "preferences",
+        "work"
       ],
       "branch": "as-is"
     },

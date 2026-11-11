@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use tabelion_core::import::attribution::Flag;
 use tabelion_core::import::extract2::Drops;
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
 use tabelion_core::import::{is_near_duplicate, normalize, Candidate, Labeler};
@@ -71,6 +70,8 @@ struct Row<'a> {
     why: Vec<String>,
     dup: Dup,
     rejected: bool,
+    /// In a group a real import asks about first (possibly another person): why.
+    asked: Option<&'a str>,
 }
 
 /// The whole dry-run report (pure, so it is tested without a vault).
@@ -78,35 +79,25 @@ pub fn render(
     cands: &[Candidate],
     known: &[Known],
     rejected: &[bool],
+    asked: &[Option<String>],
     drops: &Drops,
     repeats: usize,
-    flags: &[Flag],
 ) -> String {
     let mut out = String::new();
     let mut rows: Vec<Row<'_>> = cands
         .iter()
-        .zip(rejected.iter().copied().chain(std::iter::repeat(false)))
-        .map(|(c, rejected)| {
-            let mut why: Vec<String> = SensitiveLabeler
+        .enumerate()
+        .map(|(i, c)| Row {
+            c,
+            why: SensitiveLabeler
                 .explain(&c.text)
                 .into_iter()
                 .filter(|(l, _)| c.labels.contains(l))
                 .map(|(l, t)| format!("{}←{}", l.as_str(), clean(&t)))
-                .collect();
-            for l in &c.labels {
-                if !why
-                    .iter()
-                    .any(|w| w.starts_with(&format!("{}←", l.as_str())))
-                {
-                    why.push(format!("{}←model", l.as_str()));
-                }
-            }
-            Row {
-                c,
-                why,
-                dup: classify(&c.text, known),
-                rejected,
-            }
+                .collect(),
+            dup: classify(&c.text, known),
+            rejected: rejected.get(i).copied().unwrap_or(false),
+            asked: asked.get(i).and_then(|a| a.as_deref()),
         })
         .collect();
     // Review order: most sensitive group first; within a group, flagged ones last, then lower
@@ -135,11 +126,14 @@ pub fn render(
                 .as_deref()
                 .map(|n| format!("  [{}]", clean(n)))
                 .unwrap_or_default();
-        let rej = if r.rejected {
-            "  [rejected before: ignored]"
+        let mut rej = if r.rejected {
+            "  [rejected before: ignored]".to_owned()
         } else {
-            ""
+            String::new()
         };
+        if let Some(a) = r.asked {
+            rej.push_str(&format!("  [asked about first: {}]", clean(a)));
+        }
         out.push_str(&format!(
             "  {:.1}  {}\n       {}{}{}{}\n",
             r.c.confidence,
@@ -173,8 +167,9 @@ pub fn render(
 
     let proposed = rows
         .iter()
-        .filter(|r| !r.rejected && !matches!(r.dup, Dup::Exact(_)))
+        .filter(|r| !r.rejected && r.asked.is_none() && !matches!(r.dup, Dup::Exact(_)))
         .count();
+    let asked_n = rows.iter().filter(|r| r.asked.is_some()).count();
     out.push_str(&format!(
         "\n{} candidates ({proposed} would be proposed).\n",
         rows.len()
@@ -203,10 +198,9 @@ pub fn render(
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    if !flags.is_empty() {
+    if asked_n > 0 {
         out.push_str(&format!(
-            "Possibly more than one person: {} source(s); a real import asks before proposing them.\n",
-            flags.len()
+            "Possibly more than one person: {asked_n} candidate(s); a real import asks before proposing them.\n"
         ));
     }
     out.push_str(&format!(
@@ -222,7 +216,7 @@ pub async fn report(
     cands: &[Candidate],
     drops: &Drops,
     repeats: usize,
-    flags: &[Flag],
+    asked: &[Option<String>],
 ) -> Result<()> {
     let cfg = crate::unlock::config(dir)?;
     let v = crate::unlock::open_vault(dir).await?;
@@ -246,7 +240,7 @@ pub async fn report(
     }
     print!(
         "{}",
-        render(cands, &known, &rejected, drops, repeats, flags)
+        render(cands, &known, &rejected, asked, drops, repeats)
     );
     Ok(())
 }
