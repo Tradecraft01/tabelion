@@ -27,6 +27,7 @@ Testers (two engineers in the family) only when one of Iker's own sessions finds
 
 ## v0.2 — sync & Personal tier (spring 2027)
 - Zero-knowledge EU sync, multi-device
+- Remote door for browser and phone clients (claude.ai, ChatGPT): a private address on the EU relay that tunnels, encrypted end to end, to the door on the owner's device (Streamable HTTP + OAuth 2.1, ARCHITECTURE §4). Keys and plaintext stay on the device; the relay carries ciphertext only; approval prompt on the device, `owner_away` when nobody answers. No hosted door that can read content, no browser extension. Companion phone app for approvals comes after
 - Imports: Gemini, Copilot; connectors (mail, drive) read-only
 - Personal €6/mo, Family €12/mo (shared spaces, roles)
 - Non-owner material from shared-account imports goes to a separate space (Family). v0.1 drops it before proposal; the import summary reports how many facts and whose (SPEC-05b review)
@@ -37,6 +38,7 @@ Testers (two engineers in the family) only when one of Iker's own sessions finds
 - Edit a memory's text (SPEC-07 review): edit = a new memory with `provenance.supersedes` = the old one, which is forgotten. Needs a `ForgetReason` beyond `relabel` (event schema bump, ADR). v0.1 edits labels only
 - `share_history`: optionally give a new space member the retired key generations so they can read history. Default: new members see no history
 - Action receipts: accept signed receipts from agents or gateways (booking, payment, message sent) with amount and counterparty; follows the IETF receipts work (ADR-0015).
+- `tabelion wrap` (experimental, behind a flag): local MCP servers routed through the door; one record joining reads and actions; data-flow check (a tool call carrying text from a protected memory the agent read asks the owner first). Tabelion never holds upstream credentials. Kill criterion and design in the gateway note of 2026-11-11. Ranked after the remote door
 
 ## v0.3 — Teams (when individual traction is proven)
 - Team spaces, admin console, SSO/SCIM, policies, company-wide ledger export

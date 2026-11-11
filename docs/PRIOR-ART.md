@@ -27,6 +27,8 @@ Properties: **K** keys held only by user · **G** per-agent scoped grants w/ own
 | Supermemory, MemoryPlugin, Plurality, MemoryBox, Basic Memory, Zep, Letta, Cognee, Pieces | mixed | ✗ | ✗ | ✅ | mixed | Portable memory; no grants, no verifiable ledger |
 | 1Password for Agents, Agent Vault, Wundervault, svault, DCP | ✅ | ◐ | ◐ | ◐ | mixed | Same UX pattern for **secrets/wallets**, not context |
 | MCP gateways (Metorial, ContextForge, Obot, Archestra, agentgateway, Docker, Bifrost, Kuadrant, Microsoft, Lunar/Boomi, MCPJungle) | ✗ | ◐ | ◐ | ✅ | mostly | Govern tool calls; hold no context. Integrate, don't compete |
+| Local single-user audit proxies (mcp-gatekeeper, mcp-glp-audit-proxy, auditmcp, P4ST4S/mcp-audit, mcp-audit-gateway, firatmio/mcp-audit, scoped-mcp, Signet) — seen 2026-11-11 | ✗ | ◐ | ✅ | ✅ | ✅ | Wrap a local MCP server: hash-chained or signed log of every tool call, several with allow/deny policy and CLI approval. Plain tool-call logging with approval is free and common; none link actions to what the agent read, none hold context |
+| Consumer agents and the services they call (Meta Muse approval agent, Perplexity session audit, OpenAI auto-review; Descope Envoy / Personal Agent Protocol) — seen 2026-11-11 | ✗ | ◐ | ◐ | ✗ | ✗ | Approval and audit built in by the agent vendor or the merchant; each log stays with them. No neutral record held by the person |
 
 ## Vendors
 - No lab exposes its memory to third-party agents over MCP, scopes it per external app, or shows an audit log of what agents read (checked Nov 2026).
