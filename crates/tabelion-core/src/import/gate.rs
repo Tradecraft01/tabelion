@@ -1187,6 +1187,33 @@ impl Doc {
         }
     }
 
+    /// Confidence of a fact that passed as extracted (SPEC-08 §6): the whole sentence 0.8, a
+    /// verbatim span of it 0.7, a span with its sentence's subject carried over 0.6, anything
+    /// else that is only grounded 0.5.
+    pub fn as_is_confidence(&self, fact: &str) -> f32 {
+        let n = super::normalize(fact);
+        let Some((p, i)) = self.locate(fact) else {
+            return 0.5;
+        };
+        let parent = &self.paras[p][i];
+        let pn = super::normalize(parent);
+        if n == pn {
+            return 0.8;
+        }
+        if pn.contains(&n) {
+            return 0.7;
+        }
+        if let Some(subj) = subject(parent) {
+            let s = super::normalize(&subj);
+            if let Some(rest) = n.strip_prefix(&format!("{s} ")) {
+                if pn.contains(rest) {
+                    return 0.6;
+                }
+            }
+        }
+        0.5
+    }
+
     /// Paragraphs of sentences.
     pub fn paragraphs(&self) -> &[Vec<String>] {
         &self.paras
@@ -1428,6 +1455,22 @@ mod tests {
             Err(Malformed::Pronoun),
             "never across paragraphs"
         );
+    }
+
+    /// SPEC-08 §6: confidence says how much of the source the fact is.
+    #[test]
+    fn confidence_of_a_fact_as_extracted() {
+        let doc = Doc::new("Nora uses Figma for design and writes prototypes in TypeScript.");
+        assert!(
+            (doc.as_is_confidence(
+                "Nora uses Figma for design and writes prototypes in TypeScript"
+            ) - 0.8)
+                .abs()
+                < 1e-6
+        );
+        assert!((doc.as_is_confidence("Nora uses Figma for design") - 0.7).abs() < 1e-6);
+        assert!((doc.as_is_confidence("Nora writes prototypes in TypeScript") - 0.6).abs() < 1e-6);
+        assert!((doc.as_is_confidence("Nora designs in Figma and TypeScript") - 0.5).abs() < 1e-6);
     }
 
     #[test]

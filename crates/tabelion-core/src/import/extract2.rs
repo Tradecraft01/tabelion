@@ -556,7 +556,8 @@ pub fn memory_candidates_counted(
             super::gate::Admitted::Joined(_) => {
                 (0.7, Some("joined with the previous sentence".to_owned()))
             }
-            _ => (f.confidence, None),
+            super::gate::Admitted::Unsplit(_) => (0.8, None),
+            super::gate::Admitted::AsIs(t) => (doc.as_is_confidence(t), None),
         };
         let mut c = candidate(
             Fact {
@@ -622,7 +623,12 @@ pub fn conversation_candidates_counted(
                 return None;
             }
             match well_formed(&text, None) {
-                Ok(text) => Some(Fact { text, ..f }),
+                // SPEC-08 §6: conversation facts keep their v1 score, capped at 0.6.
+                Ok(text) => Some(Fact {
+                    text,
+                    confidence: f.confidence.min(0.6),
+                    ..f
+                }),
                 Err(m) => {
                     drops.add(m.cause());
                     None
@@ -711,6 +717,16 @@ mod tests {
             .conversation_facts(&rp)
             .expect("x")
             .is_empty());
+    }
+
+    #[test]
+    fn conversation_confidence_is_capped() {
+        let c = conv(&["I work at Acme Robotics as a robotics engineer."]);
+        let got = conversation_candidates(&c, &HeuristicExtractor, &NoLabels).expect("c");
+        assert!(
+            !got.is_empty() && got.iter().all(|c| c.confidence <= 0.6),
+            "{got:?}"
+        );
     }
 
     #[test]
