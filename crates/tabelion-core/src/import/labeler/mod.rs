@@ -50,6 +50,80 @@ pub fn has_phrase(padded: &str, phrase: &str) -> bool {
     })
 }
 
+/// Words that may sit inside a proper name ("Museo del Prado", "Bank of America").
+const NAME_PARTICLES: &[&str] = &[
+    "de", "del", "la", "las", "los", "el", "of", "the", "y", "i", "da", "do", "di", "du", "van",
+    "von", "le",
+];
+
+/// `text` with every capitalised multi-word proper name that is not at a sentence start
+/// blanked out, so dictionary words inside it never match ("visited the Sagrada Família" gives
+/// no `family`; SPEC-08 review C). All-caps tokens (tickers, acronyms) are not name words.
+pub fn mask_proper_names(text: &str) -> String {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let core = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_owned();
+    let cap = |w: &str| {
+        let c = core(w);
+        let mut ch = c.chars();
+        ch.next().is_some_and(char::is_uppercase)
+            && c.chars().count() >= 2
+            && c.chars().any(char::is_lowercase)
+    };
+    let ends = |w: &str| w.ends_with([',', ';', ':', '.', '!', '?', ')']);
+    let mut masked = vec![false; toks.len()];
+    let mut i = 0;
+    while i < toks.len() {
+        if !cap(toks[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let opener = start == 0
+            || toks[start - 1].ends_with(['.', '!', '?', ':'])
+            || matches!(toks[start - 1], "-" | "*" | "•");
+        let (mut j, mut caps) = (i, 0);
+        let mut end = i;
+        while j < toks.len() {
+            if cap(toks[j]) {
+                caps += 1;
+                end = j;
+                if ends(toks[j]) {
+                    break;
+                }
+                j += 1;
+            } else if NAME_PARTICLES.contains(&super::gate::fold(&core(toks[j])).as_str())
+                && !ends(toks[j])
+            {
+                // One or more particles, then a capitalised word ("Museo de la Familia").
+                let mut k = j;
+                while k < toks.len()
+                    && NAME_PARTICLES.contains(&super::gate::fold(&core(toks[k])).as_str())
+                    && !ends(toks[k])
+                {
+                    k += 1;
+                }
+                if !toks.get(k).is_some_and(|n| cap(n)) {
+                    break;
+                }
+                j = k;
+            } else {
+                break;
+            }
+        }
+        if caps >= 2 && !opener {
+            for m in masked.iter_mut().take(end + 1).skip(start) {
+                *m = true;
+            }
+        }
+        i = end + 1;
+    }
+    toks.iter()
+        .zip(&masked)
+        .map(|(t, m)| if *m { "|" } else { t })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The first term of `label` in `text` (already [`padded`]), after its negative phrases.
 /// The reference reading of the tables; [`KeywordLabeler`] gets the same answer through an index.
 pub fn term(text: &str, label: &str) -> Option<&'static str> {
@@ -110,7 +184,7 @@ impl Labeler for KeywordLabeler {
     }
 
     fn explain(&self, text: &str) -> Vec<(Label, String)> {
-        let t = padded(text);
+        let t = padded(&mask_proper_names(text));
         // A label with a negative phrase in this text takes the reference path.
         let negated: Vec<&str> = en::NEGATIVES
             .iter()
@@ -218,7 +292,7 @@ mod tests {
         );
         assert!(lines.len() > 100);
         for text in &lines {
-            let t = padded(text);
+            let t = padded(&mask_proper_names(text));
             let mut want: Vec<(Label, String)> = dictionary_labels()
                 .into_iter()
                 .filter_map(|l| Some((Label::new(l).ok()?, term(&t, l)?.to_owned())))
@@ -226,6 +300,36 @@ mod tests {
             want.sort();
             assert_eq!(KeywordLabeler.explain(text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn proper_names_never_give_a_dictionary_label() {
+        assert_eq!(
+            mask_proper_names("Iker loved the Sagrada Família in Barcelona."),
+            "Iker loved the | | in Barcelona."
+        );
+        assert_eq!(
+            mask_proper_names("They walked to the Museo del Prado, then ate."),
+            "They walked to the | | | then ate."
+        );
+        assert_eq!(
+            mask_proper_names("Sagrada Família is his favourite building"),
+            "Sagrada Família is his favourite building",
+            "a sentence start is left alone"
+        );
+        assert_eq!(
+            mask_proper_names("He holds AAPL MSFT"),
+            "He holds AAPL MSFT"
+        );
+        let s = |t: &str| -> Vec<String> {
+            KeywordLabeler
+                .suggest(t)
+                .into_iter()
+                .map(|l| l.as_str().to_owned())
+                .collect()
+        };
+        assert!(!s("Iker loved the Sagrada Família in Barcelona").contains(&"family".into()));
+        assert!(s("His family visited the Sagrada Família").contains(&"family".into()));
     }
 
     #[test]

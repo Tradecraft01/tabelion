@@ -123,3 +123,25 @@
 {"text": "Ana colecciona discos de vinilo", "labels": [], "lang": "es"}
 {"text": "Sam's model number for the printer is HP-4410", "labels": [], "lang": "en"}
 {"text": "We bought a new sofa", "labels": [], "lang": "en"}
+{"text": "Iker trades AAPL calls on Fridays", "labels": ["finance"], "lang": "en"}
+{"text": "Aitor holds a position in MSFT and NVDA", "labels": ["finance"], "lang": "en"}
+{"text": "Aitor buys puts on SPY before earnings", "labels": ["finance"], "lang": "en"}
+{"text": "His options on NVDA expire in June", "labels": ["finance"], "lang": "en"}
+{"text": "Aitor checks his P&L every evening", "labels": ["finance"], "lang": "en"}
+{"text": "The lockup on Ane's shares ends in May", "labels": ["finance"], "lang": "en"}
+{"text": "Iker keeps an ETF account with DEGIRO", "labels": ["finance"], "lang": "en"}
+{"text": "Iker moved his account to Interactive Brokers last year", "labels": ["finance"], "lang": "en"}
+{"text": "Compra opciones sobre TSLA cada mes", "labels": ["finance"], "lang": "es"}
+{"text": "Tiene acciones de Iberdrola en su cartera", "labels": ["finance"], "lang": "es"}
+{"text": "Su bróker le cobra comisiones altas", "labels": ["finance"], "lang": "es"}
+{"text": "Her family visited the Sagrada Família in spring", "labels": ["family", "travel"], "lang": "en"}
+{"text": "Mikel's mother lives near Hospital Cruces", "labels": ["family"], "lang": "en"}
+{"text": "Iker loved the Sagrada Família in Barcelona", "labels": [], "lang": "en"}
+{"text": "Aitor had a coffee at the Family Mart in Osaka", "labels": [], "lang": "en"}
+{"text": "Ane visited the Museo de la Familia in Madrid", "labels": [], "lang": "en"}
+{"text": "The studio is next to the Mental Health Foundation offices", "labels": [], "lang": "en"}
+{"text": "Nora shares a flat with two friends in Bilbao", "labels": [], "lang": "en"}
+{"text": "Iker had two options for dinner and chose pintxos", "labels": ["food"], "lang": "en"}
+{"text": "Tengo dos opciones para el viaje a Lisboa", "labels": ["travel"], "lang": "es"}
+{"text": "Iker took a call from AWS support about the outage", "labels": ["work"], "lang": "en"}
+{"text": "Sus acciones en el equipo de diseño fueron muy valoradas", "labels": ["work"], "lang": "es"}

@@ -2,7 +2,7 @@
 //! accents (text is folded before matching: `psicóloga` matches `psicologa`).
 
 /// Dictionary version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// `(label, terms)`.
 pub const TERMS: &[(&str, &[&str])] = &[
@@ -148,7 +148,10 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "inversion",
             "inversiones",
             "invierte",
-            "acciones",
+            "opciones sobre",
+            "broker",
+            "cartera",
+            "etf",
             "cuenta bancaria",
             "cuenta conjunta",
             "prestamo",

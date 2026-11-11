@@ -528,7 +528,7 @@ const BUSINESS: &[&str] = &[
 
 /// `health` beyond the dictionary: cue-dependent words, and the business guard.
 fn health(text: &str, dictionary_term: Option<&str>) -> Option<String> {
-    let t = padded(text);
+    let t = padded(&super::labeler::mask_proper_names(text));
     let toks: Vec<&str> = t.split_whitespace().collect();
     let has = |set: &[&str]| toks.iter().any(|w| set.contains(w));
     let business = has(BUSINESS);
@@ -565,6 +565,117 @@ fn health(text: &str, dictionary_term: Option<&str>) -> Option<String> {
         return Some("training+sport".into());
     }
     None
+}
+
+/// Brokers, matched as names (SPEC-08 review C).
+const BROKERS: &[&str] = &[
+    "interactive brokers",
+    "ibkr",
+    "degiro",
+    "etoro",
+    "trade republic",
+    "robinhood",
+    "charles schwab",
+    "td ameritrade",
+    "webull",
+    "trading 212",
+    "xtb",
+    "myinvestor",
+    "renta 4",
+    "freedom24",
+    "saxo bank",
+    "tastytrade",
+    "scalable capital",
+];
+/// All-caps words that are not tickers.
+const NOT_TICKERS: &[&str] = &[
+    "I", "A", "ES", "EN", "US", "UK", "EU", "USA", "API", "PIN", "IBAN", "ETF", "CEO", "CTO",
+    "CFO", "COO", "PDF", "AI", "ECTS", "OK", "TV", "NHS", "PR", "HR", "IT", "UX", "UI", "SQL",
+    "NIF", "DNI", "NIE", "ID", "VAT", "IVA", "IRPF", "MBA", "CV", "PC", "IOS", "NY", "LA", "NBA",
+    "FC", "DJ", "OS", "QA", "ML", "GPS", "SMS", "URL", "JSON", "CSS", "HTML", "ASAP", "FAQ", "KPI",
+    "OKR", "SEO", "EV", "AM", "PM", "UTC", "CET", "PS", "PL", "PNL", "SL", "SA", "SAS", "AWS",
+    "GCP", "HQ", "NGO", "ONG", "BBC", "CNN", "EEUU", "ESO", "FP", "DM", "VIP",
+];
+/// Words that make "options", "shares", "acciones" or "opciones" trading.
+const TRADING_CUES: &[&str] = &[
+    "strike",
+    "expiry",
+    "expiration",
+    "broker",
+    "brokerage",
+    "brokers",
+    "trading",
+    "trades",
+    "trade",
+    "traded",
+    "calls",
+    "puts",
+    "contracts",
+    "premium",
+    "portfolio",
+    "bolsa",
+    "cartera",
+    "dividend",
+    "dividends",
+    "vencimiento",
+    "stock",
+    "stocks",
+    "nasdaq",
+    "nyse",
+    "ibex",
+];
+
+fn is_ticker(w: &str) -> bool {
+    let c = w.trim_matches(|c: char| !c.is_alphanumeric());
+    (2..=5).contains(&c.len())
+        && c.chars().all(|c| c.is_ascii_uppercase())
+        && !NOT_TICKERS.contains(&c)
+}
+
+/// `finance` from trading talk (SPEC-08 review C): calls or puts next to a ticker, a position
+/// with a ticker, options/shares/acciones/opciones with a trading cue, a broker's name.
+fn trading(text: &str) -> Option<&'static str> {
+    let raw: Vec<&str> = text
+        .split([' ', '/', '\t', '\n'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let low: Vec<String> = raw
+        .iter()
+        .map(|w| super::gate::fold(w.trim_matches(|c: char| !c.is_alphanumeric())))
+        .collect();
+    let tickers: Vec<usize> = (0..raw.len()).filter(|&i| is_ticker(raw[i])).collect();
+    let near = |i: usize, d: usize| tickers.iter().any(|&t| t.abs_diff(i) <= d);
+    for (i, w) in low.iter().enumerate() {
+        match w.as_str() {
+            "call" | "calls" | "put" | "puts" if near(i, 3) => return Some("calls/puts+ticker"),
+            "position" | "positions" | "posicion" | "posiciones" if near(i, 4) => {
+                return Some("position+ticker")
+            }
+            _ => {}
+        }
+    }
+    let t = padded(text);
+    if BROKERS.iter().any(|b| has_phrase(&t, b)) {
+        return Some("broker name");
+    }
+    let asset = low
+        .iter()
+        .any(|w| matches!(w.as_str(), "options" | "shares" | "acciones" | "opciones"));
+    // "acciones de Iberdrola", "shares in Iberdrola": a company name after the noun.
+    let of_company = (0..low.len()).any(|i| {
+        matches!(
+            low[i].as_str(),
+            "options" | "shares" | "acciones" | "opciones"
+        ) && low
+            .get(i + 1)
+            .is_some_and(|w| matches!(w.as_str(), "de" | "of" | "in" | "en"))
+            && raw
+                .get(i + 2)
+                .is_some_and(|w| w.chars().next().is_some_and(char::is_uppercase))
+    });
+    let cue =
+        of_company || !tickers.is_empty() || low.iter().any(|w| TRADING_CUES.contains(&w.as_str()));
+    (asset && cue).then_some("options/shares+trading")
 }
 
 /// `travel`: visiting a named place ("wants to visit Japan").
@@ -613,6 +724,7 @@ impl Labeler for SensitiveLabeler {
         add("minor", minor(text));
         add("credentials", pin(text).then_some("pin+value"));
         add("travel", visit(text).then_some("visit+place"));
+        add("finance", trading(text));
         let mut out: Vec<(Label, String)> = v
             .into_iter()
             .filter_map(|(l, w)| Some((Label::new(l).ok()?, w)))

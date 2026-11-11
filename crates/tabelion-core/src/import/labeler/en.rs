@@ -5,7 +5,7 @@
 //! words) are detectors in `sensitivity`, not terms here.
 
 /// Dictionary version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// `(label, terms)`.
 pub const TERMS: &[(&str, &[&str])] = &[
@@ -318,8 +318,18 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "holds shares",
             "shares in",
             "brokerage",
+            "broker",
+            "brokers",
             "portfolio",
             "positions in",
+            "etf",
+            "etfs",
+            "p l",
+            "pnl",
+            "lockup",
+            "lock up period",
+            "stock options",
+            "options trading",
             "trading",
             "pension",
             "loan",
