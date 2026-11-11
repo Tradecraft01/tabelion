@@ -659,6 +659,11 @@ fn ledger_now(e: &Env) -> String {
 
 /// The synthetic memories fixture (SPEC-08) as a memories part zip in `dir`.
 fn shape_zip(dir: &std::path::Path) -> String {
+    fixture_zip(dir, "memories_shape_v1.json")
+}
+
+/// A memories fixture as `memories/shape.json` in a part zip in `dir`.
+fn fixture_zip(dir: &std::path::Path, name: &str) -> String {
     use std::io::Write as _;
     let path = dir.join("memories-000.zip");
     let f = std::fs::File::create(&path).expect("create");
@@ -668,7 +673,7 @@ fn shape_zip(dir: &std::path::Path) -> String {
         zip::write::SimpleFileOptions::default(),
     )
     .expect("start");
-    z.write_all(&std::fs::read(fixture("memories_shape_v1.json")).expect("fixture"))
+    z.write_all(&std::fs::read(fixture(name)).expect("fixture"))
         .expect("write");
     z.finish().expect("finish");
     path.display().to_string()
@@ -765,4 +770,59 @@ fn likely_duplicates_and_conflicts_are_flagged_and_listed_last() {
         1,
         "{list}"
     );
+}
+
+/// SPEC-08 review D, E: the document subject is treated as the owner (one line, never asked
+/// about; --tag overrides), another named person with a job is asked about, every dropped line
+/// is listed with its cause, and narrative is kept and marked.
+#[test]
+fn the_document_subject_is_you_and_every_drop_is_listed() {
+    let e = Env::new();
+    e.init();
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let dry = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(dry.contains("Treating 'Aitor Zubia' as you"), "{dry}");
+    let asked: Vec<&str> = dry
+        .lines()
+        .filter(|l| l.contains("[asked about first"))
+        .collect();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|l| l.contains("about Mikel")),
+        "only the cousin is asked about: {dry}"
+    );
+    assert!(dry.contains("dropped before review"), "{dry}");
+    assert!(
+        dry.contains("[inside a kept sentence]  Mikel is Aitor's cousin"),
+        "{dry}"
+    );
+    assert!(dry.contains("[narrative]"), "{dry}");
+    let lines: Vec<&str> = dry.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("Sagrada Família on a trip"))
+        .expect("Sagrada row");
+    assert!(
+        lines[at + 1].contains("travel") && !lines[at + 1].contains("family"),
+        "a proper name gives no family label: {}",
+        lines[at + 1]
+    );
+    // Overridden: not treated as you.
+    let dry = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--dry-run",
+        "--tag",
+        "memories/shape=other:Aitor",
+    ]);
+    assert!(!dry.contains("Treating"), "{dry}");
+    // A real import says it once, and proposes the subject's facts.
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert_eq!(
+        out.matches("Treating 'Aitor Zubia' as you").count(),
+        1,
+        "{out}"
+    );
+    assert!(pending_texts(&e).contains("Aitor drinks green tea"));
 }

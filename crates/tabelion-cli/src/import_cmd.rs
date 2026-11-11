@@ -166,6 +166,8 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     };
     let cands: RefCell<Vec<Candidate>> = RefCell::new(Vec::new());
     let drops: RefCell<Drops> = RefCell::new(Drops::default());
+    // Each memories file's document subject, presumed the owner (SPEC-08 review D).
+    let subjects: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     let progress = std::cell::Cell::new(0usize);
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let model_err = |e: tabelion_core::import::extract2::ExtractError| {
@@ -193,6 +195,11 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
             Ok(())
         },
         |m| {
+            if let Some(n) = tabelion_core::import::gate::Doc::new(&m.prose).document_subject() {
+                subjects
+                    .borrow_mut()
+                    .push((format!("memories/{}", m.id), n.to_owned()));
+            }
             let v = with_ex(&mut |e| {
                 memory_candidates_counted(&m, e, &labeler, &mut drops.borrow_mut())
                     .map_err(model_err)
@@ -206,6 +213,7 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         eprintln!();
     }
     let ex = ex.into_inner();
+    let subjects = subjects.into_inner();
     let mut cands = cands.into_inner();
     cands.extend(extract_memories(&read.v1_memories, read.source, &labeler));
     // Repeats across conversations count once.
@@ -219,6 +227,12 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         println!("Extractor: {}.", e.id());
         if let Some(w) = warning {
             eprintln!("{} {w}", yellow("note:"));
+        }
+    }
+    if !dry {
+        // What the extractor must tell the owner (a chunk that fell back to the heuristic).
+        for n in &drops.borrow().notes {
+            println!("{} {}", yellow("note:"), crate::ui::clean(n));
         }
     }
     if cands.is_empty() && !dry {
@@ -270,7 +284,18 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
                 asked[i] = Some(f.reasons.join("; "));
             }
         }
-        return crate::dry_run::report(dir, &cands, &drops.into_inner(), repeats, &asked).await;
+        // A --tag on the memories file overrides "treating as you".
+        let treated: Vec<String> = subjects
+            .iter()
+            .filter(|(o, _)| {
+                !tags
+                    .iter()
+                    .any(|(r, t)| !matches!(t, Tag::Me) && resolve(r, &order).is_ok_and(|x| x == o))
+            })
+            .map(|(_, n)| n.clone())
+            .collect();
+        return crate::dry_run::report(dir, &cands, &drops.into_inner(), repeats, &asked, &treated)
+            .await;
     }
     // Decisions made in an earlier import (or review `t`) apply without asking again.
     let mut owner = Owner::open(dir).await?;
@@ -341,6 +366,14 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     println!(
         "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
     );
+    for (o, n) in &subjects {
+        if matches!(decided.get(o), None | Some(Tag::Me)) {
+            println!(
+                "Treating '{}' as you (the memories file is about them; if not: --tag {o}=other:NAME).",
+                crate::ui::clean(n)
+            );
+        }
+    }
     summary(&flags, &held, &others, roleplay, &by, &path, want_conv);
     if remembered > 0 {
         println!(

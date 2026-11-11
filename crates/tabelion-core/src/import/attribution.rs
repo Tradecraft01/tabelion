@@ -401,6 +401,11 @@ pub fn detect(groups: &[Group<'_>]) -> Vec<Flag> {
 
     let mut flags = Vec::new();
     for (g, s) in groups.iter().zip(&per) {
+        // A memories file is about its document subject, presumed the owner (SPEC-08 review
+        // D): never flagged. Other named people in it are separate groups (`memories_others`).
+        if g.is_memories {
+            continue;
+        }
         let mut reasons = Vec::new();
         for (kind, mine, prof_set, all) in [
             ("works at", &s.employers, &emp, &all_emp),
@@ -505,13 +510,14 @@ mod tests {
             f.iter().map(|x| x.origin.as_str()).collect::<Vec<_>>(),
             ["c-ok", "c-mixed"]
         );
-        // A memories file that names two employers flags itself.
+        // A memories file is never flagged, even with two employers (SPEC-08 review D: its
+        // subject is presumed the owner; --tag overrides).
         let f = detect(&[g(
             "memories/2",
             true,
             &["Alex works at Acme", "Alex works at Globex"],
         )]);
-        assert_eq!(f.len(), 1);
+        assert!(f.is_empty(), "{f:?}");
     }
 }
 

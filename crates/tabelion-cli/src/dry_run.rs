@@ -115,6 +115,7 @@ pub fn render(
     asked: &[Option<String>],
     drops: &Drops,
     repeats: usize,
+    treated_as_you: &[String],
 ) -> String {
     let mut out = String::new();
     let mut dups = Classifier::new(known);
@@ -134,12 +135,14 @@ pub fn render(
             asked: asked.get(i).and_then(|a| a.as_deref()),
         })
         .collect();
-    // Review order: most sensitive group first; within a group, flagged ones last, then lower
-    // confidence later.
+    // Review order: most sensitive group first; within a group, narrative lines last, then
+    // flagged ones, then lower confidence later.
+    let narrative = |r: &Row<'_>| r.c.note.as_deref() == Some("narrative");
     rows.sort_by(|a, b| {
         let ga = group_rank(&group_of(&a.c.labels));
         let gb = group_rank(&group_of(&b.c.labels));
         ga.cmp(&gb)
+            .then(narrative(a).cmp(&narrative(b)))
             .then((a.dup != Dup::None).cmp(&(b.dup != Dup::None)))
             .then(b.c.confidence.total_cmp(&a.c.confidence))
     });
@@ -210,7 +213,37 @@ pub fn render(
         "\n{} candidates ({proposed} would be proposed).\n",
         rows.len()
     ));
-    let causes: Vec<String> = drops.0.iter().map(|(k, n)| format!("{n} {k}")).collect();
+    for name in treated_as_you {
+        out.push_str(&format!(
+            "Treating '{}' as you (the memories file is about them; override with --tag).\n",
+            clean(name)
+        ));
+    }
+    for n in &drops.notes {
+        out.push_str(&format!("{}\n", clean(n)));
+    }
+    if !drops.lines.is_empty() {
+        // Every dropped line with its cause: the owner's terminal only, never logged.
+        out.push_str(&format!("\n{}\n", yellow("dropped before review")));
+        for (cause, text) in &drops.lines {
+            let shown: String = text.chars().take(200).collect();
+            let more = if text.chars().count() > 200 {
+                "…"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  {}  {}{more}\n",
+                dim(&format!("[{cause}]")),
+                clean(&shown)
+            ));
+        }
+    }
+    let causes: Vec<String> = drops
+        .counts
+        .iter()
+        .map(|(k, n)| format!("{n} {k}"))
+        .collect();
     out.push_str(&format!(
         "Dropped before review: {}{}.\n",
         drops.total(),
@@ -253,6 +286,7 @@ pub async fn report(
     drops: &Drops,
     repeats: usize,
     asked: &[Option<String>],
+    treated_as_you: &[String],
 ) -> Result<()> {
     let cfg = crate::unlock::config(dir)?;
     let v = crate::unlock::open_vault(dir).await?;
@@ -276,7 +310,15 @@ pub async fn report(
     }
     print!(
         "{}",
-        render(cands, &known, &rejected, asked, drops, repeats)
+        render(
+            cands,
+            &known,
+            &rejected,
+            asked,
+            drops,
+            repeats,
+            treated_as_you
+        )
     );
     Ok(())
 }
