@@ -9,7 +9,7 @@ use super::{Conversation, Role};
 use crate::model::Label;
 
 /// One extracted fact, before labelling and attribution.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
     /// Self-contained text, ≤ 300 chars.
     pub text: String,
@@ -17,6 +17,9 @@ pub struct Fact {
     pub confidence: f32,
     /// Message time (conversations; 0 if unknown).
     pub ts: i64,
+    /// The extractor that produced it when that is not the one asked (a model adapter that
+    /// fell back to [`HeuristicExtractor`] for one chunk records `heuristic_v1` here).
+    pub by: Option<String>,
 }
 
 /// Extraction failure (a model adapter that could not answer). Never carries content.
@@ -36,6 +39,11 @@ pub trait Extractor {
     fn split_memories(&self, prose: &str) -> Result<Vec<Fact>, ExtractError>;
     /// First-person durable facts from the user's messages of one conversation.
     fn conversation_facts(&self, conv: &Conversation) -> Result<Vec<Fact>, ExtractError>;
+    /// What happened that the owner must see (a chunk that fell back to the heuristic), taken
+    /// once; counts and causes only, never text.
+    fn take_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Derivation of memories-file candidates.
@@ -422,7 +430,7 @@ impl Extractor for HeuristicExtractor {
                 out.push(Fact {
                     text,
                     confidence: 0.7,
-                    ts: 0,
+                    ..Fact::default()
                 });
             }
         }
@@ -444,6 +452,7 @@ impl Extractor for HeuristicExtractor {
                     text: c.text,
                     confidence: c.confidence,
                     ts: c.message_ts,
+                    by: None,
                 })
                 .collect(),
         )
@@ -459,6 +468,11 @@ fn candidate(
 ) -> super::Candidate {
     // Labels come only from the rule pass (SPEC-08 §4); an extractor proposes none.
     let mut labels = labeler.suggest(&f.text);
+    // A fact from a fallback chunk records the extractor that really produced it.
+    let derivation = match (&f.by, derivation.rsplit_once('/')) {
+        (Some(by), Some((kind, _))) => format!("{kind}/{by}"),
+        _ => derivation.to_owned(),
+    };
     labels.sort();
     labels.dedup();
     super::Candidate {
@@ -469,25 +483,34 @@ fn candidate(
         message_ts: f.ts,
         confidence: f.confidence.clamp(0.0, 1.0),
         part: part.map(str::to_owned),
-        derivation: derivation.to_owned(),
+        derivation,
         note: None,
     }
 }
 
-/// Facts an extractor produced that never became candidates, counted by cause (`length`,
-/// `ungrounded`, `transient`, and, from SPEC-08 §2, the malformed causes). Counts only, never text.
+/// Facts an extractor produced that never became candidates: counted by cause (`length`,
+/// `ungrounded`, `transient`, and, from SPEC-08 §2, the malformed causes), each line with its
+/// cause for the dry-run (owner's terminal only, never logged), and the extractor's notes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Drops(pub std::collections::BTreeMap<&'static str, usize>);
+pub struct Drops {
+    /// Per cause, how many.
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
+    /// Every dropped line, in order, with its cause.
+    pub lines: Vec<(&'static str, String)>,
+    /// What the extractor reported ([`Extractor::take_notes`]).
+    pub notes: Vec<String>,
+}
 
 impl Drops {
-    /// Count one drop.
-    pub fn add(&mut self, cause: &'static str) {
-        *self.0.entry(cause).or_default() += 1;
+    /// Count one dropped line.
+    pub fn add(&mut self, cause: &'static str, text: &str) {
+        *self.counts.entry(cause).or_default() += 1;
+        self.lines.push((cause, text.to_owned()));
     }
 
     /// All drops.
     pub fn total(&self) -> usize {
-        self.0.values().sum()
+        self.counts.values().sum()
     }
 }
 
@@ -511,18 +534,20 @@ pub fn memory_candidates_counted(
     let d = memories_derivation(ex);
     let doc = super::gate::Doc::new(&file.prose);
     let mut kept: Vec<(Fact, super::gate::Admitted)> = Vec::new();
-    for f in ex.split_memories(&file.prose)? {
+    let facts = ex.split_memories(&file.prose);
+    drops.notes.extend(ex.take_notes());
+    for f in facts? {
         let Some(text) = bounded(&f.text) else {
-            drops.add("length");
+            drops.add("length", &f.text);
             continue;
         };
         if !grounded(&text, &file.prose) {
-            drops.add("ungrounded");
+            drops.add("ungrounded", &text);
             continue;
         }
         match doc.admit(&text) {
             Ok(a) => kept.push((f, a)),
-            Err(m) => drops.add(m.cause()),
+            Err(m) => drops.add(m.cause(), &text),
         }
     }
     // A fact inside a sentence that was kept whole (or joined) is not proposed twice.
@@ -546,7 +571,7 @@ pub fn memory_candidates_counted(
         if matches!(a, super::gate::Admitted::AsIs(_))
             && wholes.iter().any(|w| w != &n && w.contains(&n))
         {
-            drops.add("inside a kept sentence");
+            drops.add("inside a kept sentence", a.text());
             continue;
         }
         let (confidence, note) = match &a {
@@ -557,6 +582,8 @@ pub fn memory_candidates_counted(
                 (0.7, Some("joined with the previous sentence".to_owned()))
             }
             super::gate::Admitted::Unsplit(_) => (0.8, None),
+            // SPEC-08 review F: kept, marked, lowest confidence, listed last.
+            super::gate::Admitted::Narrative(_) => (0.4, Some("narrative".to_owned())),
             super::gate::Admitted::AsIs(t) => (doc.as_is_confidence(t), None),
         };
         let mut c = candidate(
@@ -611,15 +638,15 @@ pub fn conversation_candidates_counted(
         .into_iter()
         .filter_map(|f| {
             let Some(text) = bounded(&f.text) else {
-                drops.add("length");
+                drops.add("length", &f.text);
                 return None;
             };
             if !grounded(&text, &user) {
-                drops.add("ungrounded");
+                drops.add("ungrounded", &text);
                 return None;
             }
             if excluded(&text) {
-                drops.add("transient");
+                drops.add("transient", &text);
                 return None;
             }
             match well_formed(&text, None) {
@@ -630,7 +657,7 @@ pub fn conversation_candidates_counted(
                     ..f
                 }),
                 Err(m) => {
-                    drops.add(m.cause());
+                    drops.add(m.cause(), &text);
                     None
                 }
             }

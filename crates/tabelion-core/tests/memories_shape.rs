@@ -1,6 +1,9 @@
-//! SPEC-08 §2 and §7: the heuristic extractor on the synthetic memories fixture against its
-//! golden file. No malformed fact, ≥ 90 % of the golden facts, every gate branch (repaired,
-//! joined, unsplit, dropped) exactly as expected.
+//! SPEC-08 §2 and §7: the heuristic extractor on the synthetic memories fixtures against their
+//! golden files. No malformed fact, ≥ 90 % of the golden facts, every gate branch (repaired,
+//! joined, unsplit, narrative, dropped) exactly as expected. `memories_shape_v2` has the shape
+//! of a real export (SPEC-08 review G): one named subject, then paragraphs under bold headings
+//! opening with He/His, long parenthetical lists, proper names holding dictionary words,
+//! trading with tickers, a lone heading and a one-line paragraph.
 
 use serde_json::Value;
 use tabelion_core::import::dedup::jaccard;
@@ -11,13 +14,22 @@ use tabelion_core::import::sensitivity::SensitiveLabeler;
 use tabelion_core::import::v2::MemoryFile;
 use tabelion_core::import::{normalize, Candidate};
 
-fn fixture() -> (String, Value) {
-    let raw = include_str!("fixtures/import/memories_shape_v1.json");
+const FIXTURES: [(&str, &str, &str); 2] = [
+    (
+        "v1",
+        include_str!("fixtures/import/memories_shape_v1.json"),
+        include_str!("fixtures/import/memories_shape_v1.golden.json"),
+    ),
+    (
+        "v2",
+        include_str!("fixtures/import/memories_shape_v2.json"),
+        include_str!("fixtures/import/memories_shape_v2.golden.json"),
+    ),
+];
+
+fn fixture(raw: &str, golden: &str) -> (String, Value) {
     let v: Value = serde_json::from_str(raw).expect("fixture");
-    let golden: Value = serde_json::from_str(include_str!(
-        "fixtures/import/memories_shape_v1.golden.json"
-    ))
-    .expect("golden");
+    let golden: Value = serde_json::from_str(golden).expect("golden");
     (
         v["conversations_memory"]
             .as_str()
@@ -27,8 +39,19 @@ fn fixture() -> (String, Value) {
     )
 }
 
-fn heuristic() -> (Vec<Candidate>, Drops, Value) {
-    let (prose, golden) = fixture();
+/// Each fixture's candidates, drops and golden.
+fn all() -> Vec<(&'static str, Vec<Candidate>, Drops, Value)> {
+    FIXTURES
+        .iter()
+        .map(|(name, raw, golden)| {
+            let (c, d, g) = heuristic(raw, golden);
+            (*name, c, d, g)
+        })
+        .collect()
+}
+
+fn heuristic(raw: &str, golden: &str) -> (Vec<Candidate>, Drops, Value) {
+    let (prose, golden) = fixture(raw, golden);
     let file = MemoryFile {
         id: "shape".into(),
         prose,
@@ -61,8 +84,34 @@ fn golden_facts(g: &Value) -> Vec<(String, Vec<String>, String)> {
 
 #[test]
 fn no_malformed_fact_and_90_percent_of_golden() {
-    let (cands, _, golden) = heuristic();
-    for c in &cands {
+    for (name, cands, _, golden) in all() {
+        no_malformed(name, &cands, &golden);
+    }
+}
+
+fn no_malformed(name: &str, cands: &[Candidate], golden: &Value) {
+    for c in cands {
+        // SPEC-08 review B: never a possessive or bare pronoun, never a lowercase letter.
+        let first = c
+            .text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        assert!(
+            !["he", "she", "his", "her", "their", "its", "su", "sus", "they"]
+                .contains(&first.as_str()),
+            "{name}: opens with a pronoun: {}",
+            c.text
+        );
+        assert!(
+            !c.text.starts_with(char::is_lowercase),
+            "{name}: lowercase: {}",
+            c.text
+        );
+        if c.note.as_deref() == Some("narrative") {
+            continue;
+        }
         assert!(
             well_formed(&c.text, None).is_ok(),
             "malformed: {:?} {:?}",
@@ -70,7 +119,7 @@ fn no_malformed_fact_and_90_percent_of_golden() {
             well_formed(&c.text, None)
         );
     }
-    let facts = golden_facts(&golden);
+    let facts = golden_facts(golden);
     let missed: Vec<&str> = facts
         .iter()
         .filter(|(t, _, _)| {
@@ -84,7 +133,7 @@ fn no_malformed_fact_and_90_percent_of_golden() {
     let found = facts.len() - missed.len();
     assert!(
         found * 10 >= facts.len() * 9,
-        "{found}/{} golden facts; missed: {missed:#?}\ngot: {:#?}",
+        "{name}: {found}/{} golden facts; missed: {missed:#?}\ngot: {:#?}",
         facts.len(),
         cands.iter().map(|c| &c.text).collect::<Vec<_>>()
     );
@@ -92,13 +141,18 @@ fn no_malformed_fact_and_90_percent_of_golden() {
 
 #[test]
 fn gate_branches_are_exact() {
-    let (cands, drops, golden) = heuristic();
+    for (name, cands, drops, golden) in all() {
+        branches(name, &cands, &drops, &golden);
+    }
+}
+
+fn branches(name: &str, cands: &[Candidate], drops: &Drops, golden: &Value) {
     let by_text = |t: &str| cands.iter().find(|c| normalize(&c.text) == normalize(t));
-    for (t, _, branch) in golden_facts(&golden) {
+    for (t, _, branch) in golden_facts(golden) {
         if branch == "as-is" {
             continue;
         }
-        let c = by_text(&t).unwrap_or_else(|| panic!("{branch} fact missing: {t}"));
+        let c = by_text(&t).unwrap_or_else(|| panic!("{name}: {branch} fact missing: {t}"));
         match branch.as_str() {
             "repaired" => {
                 assert!((c.confidence - 0.6).abs() < 1e-6, "{t}");
@@ -119,6 +173,10 @@ fn gate_branches_are_exact() {
                 );
             }
             "unsplit" => assert!(c.note.is_none(), "{t}"),
+            "narrative" => {
+                assert!((c.confidence - 0.4).abs() < 1e-6, "{t}");
+                assert_eq!(c.note.as_deref(), Some("narrative"), "{t}");
+            }
             other => panic!("unknown branch {other}"),
         }
     }
@@ -136,8 +194,8 @@ fn gate_branches_are_exact() {
             "should be dropped ({cause}): {t}"
         );
         assert!(
-            drops.0.get(cause).copied().unwrap_or(0) > 0,
-            "{cause}: {drops:?}"
+            drops.lines.iter().any(|(c, l)| *c == cause && l == t),
+            "{name}: {cause}: listed with its text"
         );
     }
 }
@@ -146,11 +204,16 @@ fn gate_branches_are_exact() {
 /// present (protected recall 1.0 on the fixture).
 #[test]
 fn labels_match_golden_and_protected_recall_is_total() {
-    let (cands, _, golden) = heuristic();
+    for (name, cands, _, golden) in all() {
+        labels(name, &cands, &golden);
+    }
+}
+
+fn labels(name: &str, cands: &[Candidate], golden: &Value) {
     let mut equal = 0;
     let mut wrong = Vec::new();
     let mut missing_protected = Vec::new();
-    let facts = golden_facts(&golden);
+    let facts = golden_facts(golden);
     for (t, want, _) in &facts {
         let Some(c) = cands.iter().find(|c| normalize(&c.text) == normalize(t)) else {
             continue;
@@ -171,12 +234,12 @@ fn labels_match_golden_and_protected_recall_is_total() {
     }
     assert!(
         missing_protected.is_empty(),
-        "protected label missing:\n{}",
+        "{name}: protected label missing:\n{}",
         missing_protected.join("\n")
     );
     assert!(
         equal * 10 >= facts.len() * 9,
-        "labels equal on {equal}/{}:\n{}",
+        "{name}: labels equal on {equal}/{}:\n{}",
         facts.len(),
         wrong.join("\n")
     );

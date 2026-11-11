@@ -20,8 +20,10 @@ pub enum Malformed {
     Connector,
     /// Opens with a relative pronoun ("which …", "que …"): never repaired.
     Relative,
-    /// Opens with a bare pronoun ("She …", "Él …").
+    /// Opens with a bare or possessive pronoun ("She …", "His wife …", "Su hija …").
     Pronoun,
+    /// Opens with a lowercase letter (a fragment cut out of a sentence).
+    Lowercase,
     /// No subject: opens with a verb, a preposition or a clitic ("Nació el …", "at Acme").
     NoSubject,
     /// No finite verb.
@@ -30,8 +32,11 @@ pub enum Malformed {
     TooShort,
     /// Ends mid-statement (", and", ":", "such as").
     Dangling,
-    /// A heading, list intro, meta or narrative line ("In recent conversations…").
+    /// A heading, list intro or meta line ("The user…", "…this account…").
     Meta,
+    /// Narrative about conversations ("Several one-off conversations covered…"): kept,
+    /// marked, at the lowest confidence (SPEC-08 review F); dropped from conversations.
+    Narrative,
 }
 
 impl Malformed {
@@ -44,7 +49,9 @@ impl Malformed {
             Malformed::NoVerb => "no verb",
             Malformed::TooShort => "too few words",
             Malformed::Dangling => "dangling end",
-            Malformed::Meta => "meta or narrative",
+            Malformed::Meta => "meta",
+            Malformed::Narrative => "narrative",
+            Malformed::Lowercase => "lowercase opening",
         }
     }
 
@@ -52,7 +59,7 @@ impl Malformed {
     fn opening(self) -> bool {
         matches!(
             self,
-            Malformed::Connector | Malformed::Pronoun | Malformed::NoSubject
+            Malformed::Connector | Malformed::Pronoun | Malformed::NoSubject | Malformed::Lowercase
         )
     }
 }
@@ -99,6 +106,8 @@ const RELATIVES: &[&str] = &[
 ];
 /// Bare personal pronouns (unfolded: `él` is a pronoun, `el` an article).
 const PRONOUNS: &[&str] = &["he", "she", "they", "it", "él", "ella", "ellos", "ellas"];
+/// Possessive pronouns: a fact never opens with one (SPEC-08 review B).
+const POSSESSIVES: &[&str] = &["his", "her", "their", "its", "su", "sus"];
 const PREPOSITIONS: &[&str] = &[
     "at", "in", "on", "after", "before", "for", "with", "from", "to", "of", "by", "during",
     "since", "about", "into", "near", "en", "de", "del", "con", "para", "por", "desde", "durante",
@@ -111,16 +120,10 @@ const FUNCTION: &[&str] = &[
     "from", "as", "el", "la", "los", "las", "un", "una", "de", "del", "en", "y", "o", "con", "por",
     "para", "que",
 ];
+/// Meta lines, always dropped: about the account or the assistant's framing.
+const META_HARD: &[&str] = &["the user ", "user asked", "this account", "esta cuenta"];
+/// Meta lines, dropped unless they are narrative about conversations.
 const META: &[&str] = &[
-    "the user ",
-    "user asked",
-    "in this conversation",
-    "in recent conversations",
-    "in a recent conversation",
-    "in our conversation",
-    "in previous conversations",
-    "this account",
-    "esta cuenta",
     " asked for ",
     " asked about ",
     " asked me ",
@@ -131,13 +134,67 @@ const META: &[&str] = &[
     " asked to ",
     " pidio ",
     " pregunto ",
-    "en esta conversacion",
-    "en conversaciones recientes",
     " include:",
     " includes:",
     " incluyen:",
     " incluye:",
 ];
+/// Narrative about conversations opens with one of these…
+const NARRATIVE_OPENERS: &[&str] = &[
+    "in recent conversations",
+    "in a recent conversation",
+    "in previous conversations",
+    "in our conversation",
+    "in this conversation",
+    "in earlier conversations",
+    "en conversaciones recientes",
+    "en esta conversacion",
+    "en conversaciones anteriores",
+];
+/// …or names conversations, sessions or tasks together with a narrative verb.
+const NARRATIVE_NOUNS: &[&str] = &[
+    "conversation",
+    "conversations",
+    "session",
+    "sessions",
+    "chats",
+    "tasks",
+    "requests",
+    "conversacion",
+    "conversaciones",
+    "sesiones",
+    "tareas",
+];
+const NARRATIVE_VERBS: &[&str] = &[
+    "covered",
+    "discussed",
+    "focused",
+    "involved",
+    "touched",
+    "explored",
+    "revolved",
+    "appeared",
+    "came up",
+    "centred",
+    "centered",
+    "trataron",
+    "abordaron",
+    "aparecieron",
+    "giraron",
+];
+
+/// Is `low` (folded, space-padded) narrative about conversations?
+fn narrative(low: &str) -> bool {
+    let t = low.trim_start();
+    NARRATIVE_OPENERS.iter().any(|o| t.starts_with(o))
+        || (NARRATIVE_NOUNS
+            .iter()
+            .any(|n| low.contains(&format!(" {n} ")))
+            && NARRATIVE_VERBS
+                .iter()
+                .any(|v| low.contains(&format!(" {v} "))))
+}
+
 /// Time-bound openers: a state that was true when written.
 const TIME_BOUND: &[&str] = &[
     "recently",
@@ -1018,7 +1075,13 @@ fn check(text: &str) -> Result<(), Malformed> {
     let words: Vec<&str> = t.split_whitespace().collect();
     let first = words.first().ok_or(Malformed::TooShort)?;
     let low = format!(" {} ", fold(&t));
-    if t.ends_with(':') || META.iter().any(|m| low.contains(m)) {
+    if t.ends_with(':') || META_HARD.iter().any(|m| low.contains(m)) {
+        return Err(Malformed::Meta);
+    }
+    if narrative(&low) {
+        return Err(Malformed::Narrative);
+    }
+    if META.iter().any(|m| low.contains(m)) {
         return Err(Malformed::Meta);
     }
     if TIME_BOUND.iter().any(|m| low.trim_start().starts_with(m)) {
@@ -1033,7 +1096,7 @@ fn check(text: &str) -> Result<(), Malformed> {
     if CONNECTORS.contains(&f.as_str()) {
         return Err(Malformed::Connector);
     }
-    if PRONOUNS.contains(&raw_first.as_str()) {
+    if PRONOUNS.contains(&raw_first.as_str()) || POSSESSIVES.contains(&raw_first.as_str()) {
         return Err(Malformed::Pronoun);
     }
     if PREPOSITIONS.contains(&f.as_str())
@@ -1041,6 +1104,9 @@ fn check(text: &str) -> Result<(), Malformed> {
         || (is_finite_verb(first) && !matches!(raw_first.as_str(), "i" | "yo"))
     {
         return Err(Malformed::NoSubject);
+    }
+    if t.chars().next().is_some_and(char::is_lowercase) {
+        return Err(Malformed::Lowercase);
     }
     if !words.iter().any(|w| is_finite_verb(w)) {
         return Err(Malformed::NoVerb);
@@ -1091,10 +1157,12 @@ fn repair_with(
     let first = words.first()?;
     let pron = core(first).to_lowercase();
     let pron = pron.split(['\'', '’']).next().unwrap_or("").to_owned();
+    let possessive = matches!(pron.as_str(), "his" | "her" | "su" | "sus");
     let (gender, rest): (Option<char>, Vec<&str>) = match pron.as_str() {
-        "she" | "ella" => (Some('f'), words[1..].to_vec()),
-        "he" | "él" => (Some('m'), words[1..].to_vec()),
-        "they" | "it" | "ellos" | "ellas" => return None,
+        "she" | "ella" | "her" => (Some('f'), words[1..].to_vec()),
+        "he" | "él" | "his" => (Some('m'), words[1..].to_vec()),
+        "su" | "sus" => (None, words[1..].to_vec()),
+        "they" | "it" | "ellos" | "ellas" | "their" | "its" => return None,
         _ if is_finite_verb(first) => (None, words.clone()),
         _ => return None,
     };
@@ -1104,7 +1172,7 @@ fn repair_with(
         rest.insert(0, "is".into());
     }
     let next = rest.first()?;
-    if CLITICS.contains(&key(next).as_str()) || !is_finite_verb(next) {
+    if !possessive && (CLITICS.contains(&key(next).as_str()) || !is_finite_verb(next)) {
         return None;
     }
     let ps = persons(antecedent);
@@ -1128,7 +1196,264 @@ fn repair_with(
         .find(|w| key(w) == person.split(' ').next().unwrap_or(""))
         .map(|w| core(w).trim_end_matches("'s").to_owned())
         .unwrap_or_else(|| person.clone());
+    if matches!(pron.as_str(), "su" | "sus") {
+        let r = spanish_possessive(pron == "sus", &rest, &shown)?;
+        return Some((r, shown));
+    }
+    if possessive {
+        return Some((format!("{shown}'s {}", rest.join(" ")), shown));
+    }
     Some((format!("{subj} {}", rest.join(" ")), shown))
+}
+
+/// "Su hermana pequeña vive…" → "La hermana pequeña de Nora vive…"; a name closing the noun
+/// phrase is set off: "Su hijo Unai tiene…" → "El hijo de Nora, Unai, tiene…".
+fn spanish_possessive(plural: bool, rest: &[String], name: &str) -> Option<String> {
+    let k = rest.iter().position(|w| is_finite_verb(w))?;
+    if k == 0 {
+        return None;
+    }
+    let np = &rest[..k];
+    let named = np
+        .iter()
+        .position(|w| w.chars().next().is_some_and(char::is_uppercase))
+        .filter(|&i| i > 0);
+    let noun = fold(core(&np[0]));
+    let fem = noun.trim_end_matches('s').ends_with('a');
+    let art = match (plural, fem) {
+        (false, true) => "La",
+        (false, false) => "El",
+        (true, true) => "Las",
+        (true, false) => "Los",
+    };
+    let tail = rest[k..].join(" ");
+    Some(match named {
+        Some(i) => format!(
+            "{art} {} de {name}, {}, {tail}",
+            np[..i].join(" "),
+            np[i..].join(" ")
+        ),
+        None => format!("{art} {} de {name} {tail}", np.join(" ")),
+    })
+}
+
+/// The document subject (SPEC-08 review A): the person the file's first sentence is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Subject {
+    /// As written in that sentence ("Nora Etxe").
+    full: String,
+    /// The given name as written ("Nora"): what a repair puts in.
+    given: String,
+    /// [`persons`] key ("nora etxe") and its first word ("nora").
+    key: String,
+    first_key: String,
+}
+
+fn document_subject(paras: &[Vec<String>]) -> Option<Subject> {
+    let first = paras.first()?.first()?;
+    let subj = subject(first)?;
+    let ps = persons(&subj);
+    let [p] = ps.as_slice() else {
+        return None;
+    };
+    let pk: Vec<&str> = p.split(' ').collect();
+    let words: Vec<&str> = subj.split_whitespace().collect();
+    // The subject is the name itself: not "Nora's brother", nothing after the name.
+    let start = words.iter().position(|w| key(w) == pk[0])?;
+    let run = words.get(start..)?;
+    if run.len() != pk.len()
+        || run.iter().any(|w| w.contains(['\'', '’']))
+        || run.iter().zip(&pk).any(|(w, k)| key(w) != *k)
+    {
+        return None;
+    }
+    Some(Subject {
+        full: run.iter().map(|w| core(w)).collect::<Vec<_>>().join(" "),
+        given: core(run[0]).to_owned(),
+        key: p.clone(),
+        first_key: pk[0].to_owned(),
+    })
+}
+
+/// Words before a name that make it a person's ("her partner Iñaki", "with Mikel").
+const PERSON_CUES: &[&str] = &[
+    "partner",
+    "friend",
+    "colleague",
+    "boss",
+    "manager",
+    "lawyer",
+    "doctor",
+    "dentist",
+    "therapist",
+    "psychologist",
+    "coach",
+    "teacher",
+    "with",
+    "dr",
+    "pareja",
+    "amigo",
+    "amiga",
+    "jefe",
+    "jefa",
+    "abogado",
+    "abogada",
+    "companero",
+    "companera",
+    "con",
+];
+
+/// Does `sentence` name a person other than `s`: as a subject (a verb follows), with a
+/// possessive `'s`, or after a kin or person word? Places, companies and tools don't count.
+fn names_someone_else(sentence: &str, s: &Subject) -> bool {
+    let toks: Vec<&str> = sentence.split_whitespace().collect();
+    persons(sentence).iter().any(|p| {
+        let first = p.split(' ').next().unwrap_or("");
+        if *p == s.key || first == s.first_key {
+            return false;
+        }
+        let n = p.split(' ').count();
+        let Some(at) = toks.iter().position(|w| key(w) == first) else {
+            return false;
+        };
+        let last = toks.get(at + n - 1).copied().unwrap_or("");
+        let possessive = last.contains("'s") || last.contains("’s");
+        let verb_after = toks.get(at + n).is_some_and(|w| is_finite_verb(w));
+        let cue_before = at.checked_sub(1).map(|j| key(toks[j])).is_some_and(|b| {
+            PERSON_CUES.contains(&b.as_str())
+                || F_KIN.contains(&b.as_str())
+                || M_KIN.contains(&b.as_str())
+        });
+        possessive || verb_after || cue_before
+    })
+}
+
+/// Adverbs allowed between a pronoun and its verb ("He also coaches…").
+const ADVERBS: &[&str] = &[
+    "also",
+    "still",
+    "often",
+    "now",
+    "usually",
+    "never",
+    "always",
+    "already",
+    "just",
+    "sometimes",
+    "mostly",
+    "currently",
+    "tambien",
+    "todavia",
+    "siempre",
+    "nunca",
+    "ya",
+    "ahora",
+];
+
+/// A base English verb in the third person singular ("They work" → "works").
+fn third_person(v: &str) -> String {
+    let low = v.to_lowercase();
+    let fixed = match low.as_str() {
+        "are" => Some("is"),
+        "were" => Some("was"),
+        "have" => Some("has"),
+        "do" => Some("does"),
+        "don't" | "don’t" => Some("doesn't"),
+        "aren't" | "aren’t" => Some("isn't"),
+        "weren't" | "weren’t" => Some("wasn't"),
+        "haven't" | "haven’t" => Some("hasn't"),
+        _ => None,
+    };
+    if let Some(f) = fixed {
+        return f.to_owned();
+    }
+    if !en_base(&low) {
+        return v.to_owned();
+    }
+    let consonant_y = low.ends_with('y')
+        && !low
+            .chars()
+            .rev()
+            .nth(1)
+            .is_some_and(|c| "aeiou".contains(c));
+    if consonant_y {
+        format!("{}ies", &v[..v.len() - 1])
+    } else if ["s", "sh", "ch", "x", "z", "o"]
+        .iter()
+        .any(|e| low.ends_with(e))
+    {
+        format!("{v}es")
+    } else {
+        format!("{v}s")
+    }
+}
+
+/// Resolve a fact's opening pronoun to `name` (SPEC-08 review A): "He leads…" → "Nora leads…",
+/// "They work…" → "Nora works…", "His wife…" → "Nora's wife…", "Su hermana pequeña vive…" →
+/// "La hermana pequeña de Nora vive…". None when the opening is no such pronoun, the pronoun
+/// disagrees with the gender the text gives `name`, or no verb follows a personal pronoun.
+fn resolve_to(text: &str, name: &str, gender: Option<char>) -> Option<String> {
+    let t = tidy(text);
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    while words
+        .first()
+        .is_some_and(|w| CONNECTORS.contains(&key(w).as_str()))
+    {
+        words.remove(0);
+    }
+    let first = *words.first()?;
+    let raw = core(first).to_lowercase().replace('’', "'");
+    let (base, suffix) = raw.split_once('\'').unwrap_or((raw.as_str(), ""));
+    let rest: Vec<String> = words[1..].iter().map(|w| (*w).to_owned()).collect();
+    let agrees = |g: char| gender.is_none_or(|k| k == 'x' || k == g);
+    match base {
+        "he" | "she" | "they" | "él" | "ella" => {
+            let g = match base {
+                "he" | "él" => Some('m'),
+                "she" | "ella" => Some('f'),
+                _ => None,
+            };
+            if g.is_some_and(|g| !agrees(g)) {
+                return None;
+            }
+            let mut rest = rest;
+            match suffix {
+                "" => {}
+                "s" if rest
+                    .first()
+                    .is_some_and(|w| matches!(key(w).as_str(), "been" | "got")) =>
+                {
+                    rest.insert(0, "has".into())
+                }
+                "s" | "re" => rest.insert(0, "is".into()),
+                "ve" => rest.insert(0, "has".into()),
+                _ => return None,
+            }
+            let j = rest
+                .iter()
+                .position(|w| !ADVERBS.contains(&key(w).as_str()) && !key(w).ends_with("ly"))?;
+            if j > 2 || !is_finite_verb(&rest[j]) || CLITICS.contains(&key(&rest[j]).as_str()) {
+                return None;
+            }
+            if base == "they" && suffix.is_empty() {
+                rest[j] = third_person(&rest[j]);
+            }
+            Some(format!("{name} {}", rest.join(" ")))
+        }
+        "his" | "her" | "their" => {
+            let g = match base {
+                "his" => Some('m'),
+                "her" => Some('f'),
+                _ => None,
+            };
+            if g.is_some_and(|g| !agrees(g)) || rest.is_empty() {
+                return None;
+            }
+            Some(format!("{name}'s {}", rest.join(" ")))
+        }
+        "su" | "sus" => spanish_possessive(base == "sus", &rest, name),
+        _ => None,
+    }
 }
 
 /// The prose as paragraphs of sentences.
@@ -1138,6 +1463,12 @@ pub struct Doc {
     /// order (for [`Doc::locate`]: one lookup per word of the fact, not one per sentence).
     by_word: HashMap<String, Vec<(usize, usize)>>,
     genders: HashMap<String, char>,
+    /// The document subject, and per paragraph whether it names someone else.
+    subject: Option<Subject>,
+    others: Vec<bool>,
+    /// Each sentence as it stands after its own repair (None: it can't stand alone), so the
+    /// next sentence repairs from, or joins, a sentence that passes the gate.
+    resolved: Vec<Vec<Option<String>>>,
 }
 
 /// How a fact got through the gate.
@@ -1151,13 +1482,18 @@ pub enum Admitted {
     Repaired(String, String),
     /// Joined verbatim to the preceding sentence.
     Joined(String),
+    /// Narrative about conversations (the whole sentence), kept and marked.
+    Narrative(String),
 }
 
 impl Admitted {
     /// The text that becomes a candidate.
     pub fn text(&self) -> &str {
         match self {
-            Admitted::AsIs(t) | Admitted::Unsplit(t) | Admitted::Joined(t) => t,
+            Admitted::AsIs(t)
+            | Admitted::Unsplit(t)
+            | Admitted::Joined(t)
+            | Admitted::Narrative(t) => t,
             Admitted::Repaired(t, _) => t,
         }
     }
@@ -1184,11 +1520,89 @@ impl Doc {
                 }
             }
         }
-        Self {
+        let subject = document_subject(&paras);
+        let others: Vec<bool> = paras
+            .iter()
+            .map(|p| {
+                subject
+                    .as_ref()
+                    .is_none_or(|s| p.iter().any(|x| names_someone_else(x, s)))
+            })
+            .collect();
+        // The subject's gender from the pronouns that open sentences about it, by majority,
+        // unless the text already says ("Nora is Mikel's sister").
+        let mut genders = genders;
+        if let Some(s) = &subject {
+            let (mut m, mut f) = (0, 0);
+            for (_, para) in paras.iter().enumerate().filter(|(p, _)| !others[*p]) {
+                for x in para {
+                    let w = x
+                        .split_whitespace()
+                        .next()
+                        .map(|w| core(w).to_lowercase())
+                        .unwrap_or_default();
+                    match w.split(['\'', '’']).next().unwrap_or("") {
+                        "he" | "his" | "él" => m += 1,
+                        "she" | "her" | "ella" => f += 1,
+                        _ => {}
+                    }
+                }
+            }
+            let known = genders.contains_key(&s.key) || genders.contains_key(&s.first_key);
+            if !known && m != f {
+                genders.insert(s.key.clone(), if m > f { 'm' } else { 'f' });
+            }
+        }
+        let mut doc = Self {
             paras,
             by_word,
             genders,
-        }
+            subject,
+            others,
+            resolved: Vec::new(),
+        };
+        doc.resolved = (0..doc.paras.len())
+            .map(|p| {
+                let mut out: Vec<Option<String>> = Vec::new();
+                for (j, s) in doc.paras[p].iter().enumerate() {
+                    let r = match check(s) {
+                        Ok(()) => Some(tidy(s)),
+                        Err(e) if e.opening() => doc.resolve(p, s).map(|x| x.0).or_else(|| {
+                            let prev = j.checked_sub(1)?;
+                            let ante = out[prev]
+                                .clone()
+                                .unwrap_or_else(|| doc.paras[p][prev].clone());
+                            repair_with(s, &ante, &doc.genders)
+                                .map(|x| x.0)
+                                .filter(|r| check(r).is_ok())
+                        }),
+                        Err(_) => None,
+                    };
+                    out.push(r);
+                }
+                out
+            })
+            .collect();
+        doc
+    }
+
+    /// The document subject as written in the first sentence ("Nora Etxe"), if that sentence
+    /// is about one named person (SPEC-08 review A, D).
+    pub fn document_subject(&self) -> Option<&str> {
+        self.subject.as_ref().map(|s| s.full.as_str())
+    }
+
+    /// `text` with its opening pronoun resolved to the document subject, when paragraph `p`
+    /// names no one else and the result passes the gate.
+    fn resolve(&self, p: usize, text: &str) -> Option<(String, String)> {
+        let s = self.subject.as_ref().filter(|_| !self.others[p])?;
+        let g = self
+            .genders
+            .get(&s.key)
+            .or_else(|| self.genders.get(&s.first_key))
+            .copied();
+        let r = resolve_to(text, &s.given, g)?;
+        check(&r).is_ok().then(|| (r, s.given.clone()))
     }
 
     /// Confidence of a fact that passed as extracted (SPEC-08 §6): the whole sentence 0.8, a
@@ -1250,31 +1664,51 @@ impl Doc {
     /// Let `fact` through the gate: as is, repaired, unsplit, joined; or the drop cause.
     pub fn admit(&self, fact: &str) -> Result<Admitted, Malformed> {
         let loc = self.locate(fact);
+        let parent_check = loc.map(|(p, i)| check(&self.paras[p][i]));
         let e = match check(fact) {
             Ok(()) => {
-                return match loc {
-                    Some((p, i)) if check(&self.paras[p][i]) == Err(Malformed::Meta) => {
-                        Err(Malformed::Meta)
+                return match (loc, parent_check) {
+                    (_, Some(Err(Malformed::Meta))) => Err(Malformed::Meta),
+                    (Some((p, i)), Some(Err(Malformed::Narrative))) => {
+                        Ok(Admitted::Narrative(tidy(&self.paras[p][i])))
                     }
                     _ => Ok(Admitted::AsIs(tidy(fact))),
                 }
             }
             Err(e) => e,
         };
+        // A narrative sentence, or a clause of one, is kept whole and marked.
+        if e == Malformed::Narrative || parent_check == Some(Err(Malformed::Narrative)) {
+            return Ok(Admitted::Narrative(tidy(
+                loc.map_or(fact, |(p, i)| self.paras[p][i].as_str()),
+            )));
+        }
         let Some((p, i)) = loc else {
             return Err(e);
         };
         let parent = &self.paras[p][i];
         let whole = super::normalize(&tidy(fact)) == super::normalize(&tidy(parent));
-        if e == Malformed::Meta || check(parent) == Err(Malformed::Meta) {
-            // A clause of a meta or narrative sentence goes with it.
+        if e == Malformed::Meta || parent_check == Some(Err(Malformed::Meta)) {
+            // A clause of a meta sentence goes with it.
             return Err(Malformed::Meta);
         }
         if !whole {
+            // A pronoun about the document subject (SPEC-08 review A).
+            if e.opening() {
+                if let Some((r, who)) = self.resolve(p, fact) {
+                    return Ok(Admitted::Repaired(r, who));
+                }
+            }
             // A clause: its own sentence's subject, when the pronoun is not the sentence's
-            // first word (then it refers back past this sentence).
-            if e.opening() && !opens_with_pronoun_or_verb(parent) {
-                if let Some((r, who)) = repair_with(fact, parent, &self.genders) {
+            // first word (then it refers back past this sentence, unless that sentence's own
+            // opening resolves to the document subject).
+            let antecedent = if opens_with_pronoun_or_verb(parent) {
+                self.resolve(p, parent).map(|(r, _)| r)
+            } else {
+                Some(parent.clone())
+            };
+            if let Some(a) = antecedent.filter(|_| e.opening()) {
+                if let Some((r, who)) = repair_with(fact, &a, &self.genders) {
                     if check(&r).is_ok() {
                         return Ok(Admitted::Repaired(r, who));
                     }
@@ -1298,15 +1732,37 @@ impl Doc {
         if !e.opening() {
             return Err(e);
         }
-        let Some(prev) = i.checked_sub(1).map(|j| &self.paras[p][j]) else {
-            return Err(Malformed::Pronoun);
+        if let Some((r, who)) = self.resolve(p, s) {
+            return Ok(Admitted::Repaired(r, who));
+        }
+        // The preceding sentence as it stands after its own repair.
+        let Some(prev) = i.checked_sub(1).map(|j| {
+            self.resolved[p][j]
+                .clone()
+                .unwrap_or_else(|| self.paras[p][j].clone())
+        }) else {
+            return Err(if e == Malformed::Lowercase {
+                e
+            } else {
+                Malformed::Pronoun
+            });
         };
+        let prev = &prev;
         if let Some((r, who)) = repair_with(s, prev, &self.genders) {
             if check(&r).is_ok() {
                 return Ok(Admitted::Repaired(r, who));
             }
         }
-        let joined = format!("{} {}", prev.trim(), s.trim());
+        if e == Malformed::Lowercase {
+            // Only a pronoun opening is joined to its sentence (owner's rule 3).
+            return Err(e);
+        }
+        let stop = if prev.trim_end().ends_with(['.', '!', '?']) {
+            ""
+        } else {
+            "."
+        };
+        let joined = format!("{}{stop} {}", prev.trim(), s.trim());
         if joined.chars().count() <= MAX_JOINED && check(&joined).is_ok() {
             return Ok(Admitted::Joined(tidy(&joined)));
         }
@@ -1318,7 +1774,10 @@ impl Doc {
 fn opens_with_pronoun_or_verb(s: &str) -> bool {
     matches!(
         check(s),
-        Err(Malformed::Pronoun | Malformed::NoSubject | Malformed::Connector)
+        Err(Malformed::Pronoun
+            | Malformed::NoSubject
+            | Malformed::Connector
+            | Malformed::Lowercase)
     )
 }
 
@@ -1389,7 +1848,31 @@ mod tests {
         bad("Nora uses tools such as", Malformed::Dangling);
         bad(
             "In recent conversations, Nora asked for help with release notes",
-            Malformed::Meta,
+            Malformed::Narrative,
+        );
+        bad(
+            "Several one-off conversations covered tax questions and a trip to Japan",
+            Malformed::Narrative,
+        );
+        bad(
+            "Separate sessions covered the studio's pricing and the opening date",
+            Malformed::Narrative,
+        );
+        bad(
+            "Design review tasks appeared regularly",
+            Malformed::Narrative,
+        );
+        bad("Nora asked about the opening date", Malformed::Meta);
+        // SPEC-08 review B: no possessive or lowercase opening.
+        bad(
+            "His wife is exploring opening a pilates studio",
+            Malformed::Pronoun,
+        );
+        bad("Su hijo Unai tiene 4 años", Malformed::Pronoun);
+        bad("Its booking system uses an API key", Malformed::Pronoun);
+        bad(
+            "a related campaign later shifted to AAPL/MSFT calls using live broker data",
+            Malformed::Lowercase,
         );
         bad(
             "Recientemente Nora está cansada por la apertura",
@@ -1405,7 +1888,7 @@ mod tests {
             "Alex is vegetarian",
             "I prefer dark mode in every editor",
             "I'm a nurse at Hospital Cruces",
-            "Su hijo Unai tiene 4 años",
+            "Nora has a therapy session every Thursday",
             "My parents live in Algorta",
         ] {
             assert_eq!(check(ok), Ok(()), "{ok}");
@@ -1457,9 +1940,72 @@ mod tests {
         );
         assert_eq!(
             doc.admit("She opened the studio in March"),
-            Err(Malformed::Pronoun),
-            "never across paragraphs"
+            Ok(Admitted::Repaired(
+                "Nora opened the studio in March".into(),
+                "Nora".into()
+            )),
+            "across paragraphs to the document subject (SPEC-08 review A)"
         );
+    }
+
+    /// SPEC-08 review A, B: the document subject, across paragraphs and headings, only where
+    /// a paragraph names no one else; possessives; ES `su`; lowercase fragments.
+    #[test]
+    fn the_document_subject_resolves_pronouns_where_no_one_else_is_named() {
+        let doc = Doc::new(
+            "**Work**\n\nAitor Zubia is a data engineer at Txalaparta Analytics in Donostia.\n\n\
+             **Personal**\n\nHe lives in Hondarribia. His wife is exploring opening a yoga studio. \
+             They also run a small vegetable garden.\n\n\
+             Su hermana pequeña vive en Irun.\n\n\
+             Mikel is Aitor's cousin and works as a nurse. He cycles to the hospital every day.\n\n\
+             Aitor trades options on AAPL, and a related campaign later shifted to AAPL/MSFT calls.",
+        );
+        assert_eq!(doc.document_subject(), Some("Aitor Zubia"));
+        let rep = |t: &str| match doc.admit(t) {
+            Ok(Admitted::Repaired(r, who)) => (r, who),
+            other => panic!("{t}: {other:?}"),
+        };
+        assert_eq!(
+            rep("He lives in Hondarribia").0,
+            "Aitor lives in Hondarribia"
+        );
+        assert_eq!(
+            rep("His wife is exploring opening a yoga studio").0,
+            "Aitor's wife is exploring opening a yoga studio"
+        );
+        assert_eq!(
+            rep("They also run a small vegetable garden").0,
+            "Aitor also runs a small vegetable garden"
+        );
+        assert_eq!(
+            rep("Su hermana pequeña vive en Irun").0,
+            "La hermana pequeña de Aitor vive en Irun"
+        );
+        // A paragraph that names someone else keeps the old rules: never Aitor; its previous
+        // sentence names two people, so it is joined verbatim.
+        assert_eq!(
+            doc.admit("He cycles to the hospital every day"),
+            Ok(Admitted::Joined(
+                "Mikel is Aitor's cousin and works as a nurse. He cycles to the hospital every day"
+                    .into()
+            ))
+        );
+        // A lowercase fragment: the unsplit sentence.
+        assert_eq!(
+            doc.admit("a related campaign later shifted to AAPL/MSFT calls"),
+            Ok(Admitted::Unsplit(
+                "Aitor trades options on AAPL, and a related campaign later shifted to AAPL/MSFT calls".into()
+            ))
+        );
+        // A woman's pronoun never resolves to a subject the text calls "he".
+        let doc = Doc::new(
+            "Aitor Zubia is a data engineer. He lives in Hondarribia. He works from home.\n\nShe teaches piano on Saturdays.",
+        );
+        assert!(doc.admit("She teaches piano on Saturdays").is_err());
+        assert_eq!(third_person("study"), "studies");
+        assert_eq!(third_person("watch"), "watches");
+        assert_eq!(third_person("play"), "plays");
+        assert_eq!(third_person("ran"), "ran");
     }
 
     /// SPEC-08 §6: confidence says how much of the source the fact is.

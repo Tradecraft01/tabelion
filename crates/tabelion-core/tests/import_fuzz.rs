@@ -210,6 +210,7 @@ fn fuzz_v2_parsers_and_extractors() {
             "claude_v2/expected_memories.json",
             "claude_conversations.json",
             "memories_shape_v1.json",
+            "memories_shape_v2.json",
         ],
         |d| {
             let _ = tabelion_core::import::v2::manifest_parts(d);
