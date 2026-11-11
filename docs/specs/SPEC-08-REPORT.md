@@ -26,9 +26,9 @@ Golden recall uses the fixture test's rule (same text after normalising, or toke
 5. **CI trim**, minutes per run (job time; macOS billed 10×):
 | workflow | before: runs per PR push / per run | after: runs per PR push / per run |
 |---|---|---|
-| ci | 2 (push + PR) / 12.5–16 min | 1 / 14.5 min on 008ef9f (first run, cold cache) |
-| desktop-macos | 2 / ~3 min macOS | 0 unless `apps/desktop/**`, packaging or its workflow (or by hand) / 2.5 min |
-| fuzz | 1 per PR push + every push to main / ~16 min (2 jobs) | 1 only if core `import/` or `fuzz/` / ~21 min |
+| ci | 2 (push + PR) / 12.5–16 min | 1 / 6.4 min warm cache (4f86545; 14.5 min the first, cold run) |
+| desktop-macos | 2 / ~3 min macOS | 0 unless `apps/desktop/**`, packaging or its workflow (or by hand) / 3 min |
+| fuzz | 1 per PR push + every push to main / ~16 min (2 jobs) | 1 only if core `import/` or `fuzz/` / ~4.3 min (2 jobs, build cached) |
 | retry-queued | 1 per non-green run / ≤ 1 min | only for cancelled runs |
 A typical PR push goes from ~45 Linux + 6 macOS minutes (≈ 105 billed-equivalent) to one ci run. Also: superseded PR runs cancelled, `rust-cache`, the fuzz build cached per target, the apt step bounded at 8 min. CLAUDE.md: every workflow that ran is green, and desktop-macos green on main after the merge.
 
@@ -36,8 +36,10 @@ A typical PR push goes from ~45 Linux + 6 macOS minutes (≈ 105 billed-equivale
 Rules now in SPEC-08 §2 (8–10), §3, §4: document subject across paragraphs (A), no possessive or lowercase opening (B), proper names and trading (C), the subject treated as you (D), every drop listed (E), narrative kept at 0.4 (F), fixture v2 (G), no unsendable Ollama piece and per-chunk fallback (H). Deviations: an unresolvable whole sentence opening with a possessive is joined like a bare pronoun, not dropped; a sentence repairs from, and joins, its predecessor as repaired; options/shares/acciones/opciones need a trading cue; review sorts narrative by its 0.4 (no marker without a schema change). Known loss on v1: "Su hermana pequeña vive en Donostia…" (its paragraph names her son Unai; the sentence before it has no subject).
 
 ## Real-file review I–N (2026-11-11, run 2)
-- **I** The heuristic dropped every sentence over 300 chars with a bare `continue`. Now: split at its structure (§2 rule 11), else kept `[long]` ≤ 600 at 0.5, else listed "too long"; every sentence read is accounted for, for any extractor ("not extracted" for one it skipped), tested with a skipping fake extractor; the summary prints "N sentences read, M accounted for". List intros now reach the gate and are listed as meta. **J** Only subjects and names after a kinship or role word count as another person. **K** Masking for protected labels only. **L** Leave, mood and work terms (with ES negatives for a physical burn). **M** A conflict needs differing values on both sides. **N** Fixture v2 extended; goldens updated.
-- Added while measuring: a model fact naming a person absent from the file is dropped ("name not in the text"), and a glued "Heading:" label is stripped; about 46 more English verbs (spans, resumed, promoted…), whose absence had failed the gate on real-shaped sentences.
+**I** no silent loss: long sentences split at their structure, else `[long]` ≤ 600 at 0.5, else listed "too long"; every sentence read accounted for, for any extractor ("not extracted" otherwise), tested; the summary prints "N sentences read, M accounted for". **J** only subjects and kin/role-marked names are another person. **K** name masking for protected labels only. **L** leave, mood and work terms. **M** a conflict needs differing values on both sides. **N** fixture v2 extended. Added while measuring: a model fact naming someone absent from the file is dropped ("name not in the text"); a glued "Heading:" is stripped; ~46 more English verbs.
+
+## Real-file review O–Q (2026-11-11, run 3: 24/24 sentences accounted for)
+- **O** A hyphenated word with a lowercase part ("Career-strategy", "Work-related") is never a name: no "name not in the text" drop, no other person for rule A; such sentences pass unchanged (the second as narrative). **P** Long sentences are never stitched: a piece is one contiguous span, at most with its subject carried, so lists are not split (kept whole, `[long]`); the gate rejects a malformed verb group ("was which", "continued later having"). **Q** health: breastfeeding, fever, vaccination, congestion (not traffic or network), postpartum, prenatal, contractions, labour induction, newborn care (ES too); "worked through/on" no longer `work`, "works/worked at|for|as" does; a quoted name or "Name (an … app|service|tool|product)" gives `projects`. Fixture v2 holds all these shapes (31 golden facts, 30/30 sentences accounted for).
 
 ## Open questions
 1. Acceptance (replacing "≥ 20 clean facts"): on the owner's file, sentences read = accounted for, 0 wrong drops, 0 fragments, labels right ≥ 85 %, 0 missed duplicates, every mood or health line with its protected label; and the default-extractor decision.
