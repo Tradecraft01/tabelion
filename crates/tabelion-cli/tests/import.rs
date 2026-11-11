@@ -708,6 +708,30 @@ fn another_persons_job_in_the_memories_file_is_asked_about() {
     );
     let r = pending_texts(&e);
     assert!(!r.contains("Mikel") && r.contains("Iñaki works"), "{r}");
+    // The grouping key's name never leaves the CLI as text (ADR-0018): not in the ledger, not in
+    // the proposals' provenance (origin stays `memories/shape`), not in the daemon's log.
+    let out = e.tmp.path().join("ledger.jsonl");
+    e.ok(&["ledger", "export", "--out", &out.display().to_string()]);
+    let ledger = std::fs::read_to_string(&out).expect("ledger");
+    let log = std::fs::read_to_string(e.dir().join("daemon.log")).unwrap_or_default();
+    for hay in [&ledger, &log] {
+        let low = hay.to_lowercase();
+        for name in ["mikel", "inaki", "iñaki", "#about", "about:"] {
+            assert!(!low.contains(name), "{name}: {hay}");
+        }
+    }
+    assert!(ledger.contains("attribution_set"), "{ledger}");
+    let ina = r
+        .lines()
+        .find(|l| l.contains("Iñaki works"))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("Iñaki's proposal");
+    let show = e.ok(&["show", ina]);
+    let origin = show
+        .lines()
+        .find(|l| l.trim_start().starts_with("origin"))
+        .expect("origin line");
+    assert!(origin.trim_end().ends_with("memories/shape"), "{show}");
 }
 
 /// SPEC-08 §5: a proposal that likely duplicates or conflicts with a memory is flagged with
