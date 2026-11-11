@@ -601,3 +601,50 @@ fn verbose_reports_token_counts_per_request() {
         "merged, no duplicates: {out}"
     );
 }
+
+/// SPEC-08 §1: `--dry-run` lists every candidate with its labels and why, proposes nothing,
+/// writes no event and no ledger entry, and ignores (but counts) rejection fingerprints.
+#[test]
+fn dry_run_writes_nothing_and_counts_ignored_rejections() {
+    let e = Env::new();
+    e.init();
+    let zip = v2("export/memories-000.zip");
+    let ledger = ledger_now(&e);
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(out.contains("Alex is allergic to penicillin"), "{out}");
+    assert!(
+        out.contains("health←penicillin"),
+        "the term behind a label: {out}"
+    );
+    assert!(out.contains("pii←email"), "the detector behind pii: {out}");
+    assert!(out.contains("Dry run: nothing was proposed"), "{out}");
+    assert!(out.contains("Rejected before: 0"), "{out}");
+    assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
+    assert_eq!(ledger_now(&e), ledger, "no ledger entry");
+
+    // After a real import and one rejection: the rejected text is shown, counted and not
+    // dropped; everything else is an exact duplicate of a waiting proposal.
+    e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    let id = id_of(&pending_texts(&e), "penicillin");
+    e.ok(&["review", "reject", &id]);
+    let waiting = pending_texts(&e);
+    let ledger = ledger_now(&e);
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(out.contains("Alex is allergic to penicillin"), "{out}");
+    assert!(out.contains("[rejected before: ignored]"), "{out}");
+    assert!(out.contains("Rejected before: 1"), "{out}");
+    assert!(out.contains("[duplicate of proposal "), "{out}");
+    assert!(out.contains("(0 would be proposed)"), "{out}");
+    assert_eq!(pending_texts(&e), waiting);
+    assert_eq!(ledger_now(&e), ledger, "no ledger entry");
+}
+
+/// The ledger as `ledger tail` shows it (or its "no ledger yet" refusal).
+fn ledger_now(e: &Env) -> String {
+    let o = e.out(&["ledger", "tail", "-n", "200"]);
+    format!(
+        "{:?}\n{}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout)
+    )
+}

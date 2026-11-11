@@ -38,6 +38,12 @@ fn digits(s: &str) -> usize {
 
 /// Whether `text` carries a personal identifier.
 pub fn has_pii(text: &str) -> bool {
+    pii_detector(text).is_some()
+}
+
+/// The detector that finds a personal identifier in `text` (`email`, `phone`, `iban`,
+/// `id-word`, `street-number`), if any.
+pub fn pii_detector(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
     // Email: local@domain.tld
     let email = text.split_whitespace().any(|w| {
@@ -122,7 +128,15 @@ pub fn has_pii(text: &str) -> bool {
     }) || lower.contains("postcode")
         || lower.contains("zip code")
         || lower.contains("postal code");
-    email || phone || iban || id || address
+    [
+        (email, "email"),
+        (iban, "iban"),
+        (phone, "phone"),
+        (id, "id-word"),
+        (address, "street-number"),
+    ]
+    .into_iter()
+    .find_map(|(hit, name)| hit.then_some(name))
 }
 
 /// The import labeler: [`KeywordLabeler`] plus `pii` (SPEC-05b §5).
@@ -131,14 +145,18 @@ pub struct SensitiveLabeler;
 
 impl Labeler for SensitiveLabeler {
     fn suggest(&self, text: &str) -> Vec<Label> {
-        let mut v = KeywordLabeler.suggest(text);
-        if has_pii(text) {
+        self.explain(text).into_iter().map(|(l, _)| l).collect()
+    }
+
+    fn explain(&self, text: &str) -> Vec<(Label, String)> {
+        let mut v = KeywordLabeler.explain(text);
+        if let Some(d) = pii_detector(text) {
             if let Ok(l) = Label::new("pii") {
-                v.push(l);
+                v.push((l, d.to_owned()));
             }
         }
         v.sort();
-        v.dedup();
+        v.dedup_by(|a, b| a.0 == b.0);
         v
     }
 }

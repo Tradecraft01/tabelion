@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::json;
 use tabelion_core::import::attribution::{detect, Flag, Group, Tag};
-use tabelion_core::import::extract2::{conversation_candidates, memory_candidates, Extractor};
+use tabelion_core::import::extract2::{
+    conversation_candidates_counted, memory_candidates_counted, Drops, Extractor,
+};
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
 use tabelion_core::import::{
     self, extract, extract_memories, normalize, Candidate, Layout, Source,
@@ -78,7 +80,7 @@ struct Progress {
     proposed: usize,
 }
 
-/// `tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama] [--tag REF=…]…`
+/// `tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama] [--tag REF=…]… [--dry-run]`
 ///
 /// If it fails after reading began, it says what is in the review queue, so earlier
 /// imports' proposals aren't mistaken for this one's (FRICTION 2026-11-10).
@@ -122,7 +124,18 @@ async fn waiting(dir: &Path) -> Result<usize> {
 }
 
 async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
-    a.only(&["from", "conversations", "extractor", "tag", "verbose"], 2)?;
+    a.only(
+        &[
+            "from",
+            "conversations",
+            "extractor",
+            "tag",
+            "verbose",
+            "dry-run",
+        ],
+        2,
+    )?;
+    let dry = a.has("dry-run");
     adapters::set_verbose(a.has("verbose"));
     let path = PathBuf::from(a.need(1, "the export (manifest.json, its folder, or a .zip)")?);
     let from = a
@@ -152,6 +165,7 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         f(e.as_ref())
     };
     let cands: RefCell<Vec<Candidate>> = RefCell::new(Vec::new());
+    let drops: RefCell<Drops> = RefCell::new(Drops::default());
     let progress = std::cell::Cell::new(0usize);
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let model_err = |e: tabelion_core::import::extract2::ExtractError| {
@@ -171,12 +185,18 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
             if tty {
                 eprint!("\rExtracting facts from conversation {}…", progress.get());
             }
-            let v = with_ex(&mut |e| conversation_candidates(&c, e, &labeler).map_err(model_err))?;
+            let v = with_ex(&mut |e| {
+                conversation_candidates_counted(&c, e, &labeler, &mut drops.borrow_mut())
+                    .map_err(model_err)
+            })?;
             cands.borrow_mut().extend(v);
             Ok(())
         },
         |m| {
-            let v = with_ex(&mut |e| memory_candidates(&m, e, &labeler).map_err(model_err))?;
+            let v = with_ex(&mut |e| {
+                memory_candidates_counted(&m, e, &labeler, &mut drops.borrow_mut())
+                    .map_err(model_err)
+            })?;
             cands.borrow_mut().extend(v);
             Ok(())
         },
@@ -201,7 +221,7 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
             eprintln!("{} {w}", yellow("note:"));
         }
     }
-    if cands.is_empty() {
+    if cands.is_empty() && !dry {
         println!("Nothing in it looks like a fact about you; nothing was added.");
         return Ok(());
     }
@@ -225,6 +245,10 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         })
         .collect();
     let flags = detect(&groups);
+    if dry {
+        // Nothing below this point runs: no attribution prompt or decision, no proposal.
+        return crate::dry_run::report(dir, &cands, &drops.into_inner(), repeats, &flags).await;
+    }
     // Decisions made in an earlier import (or review `t`) apply without asking again.
     let mut owner = Owner::open(dir).await?;
     let mut decided: HashMap<String, Tag> = stored_decisions(&mut owner, &order).await?;

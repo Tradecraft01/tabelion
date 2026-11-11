@@ -572,6 +572,23 @@ fn candidate(
     }
 }
 
+/// Facts an extractor produced that never became candidates, counted by cause (`length`,
+/// `ungrounded`, `transient`, and, from SPEC-08 §2, the malformed causes). Counts only, never text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drops(pub std::collections::BTreeMap<&'static str, usize>);
+
+impl Drops {
+    /// Count one drop.
+    pub fn add(&mut self, cause: &'static str) {
+        *self.0.entry(cause).or_default() += 1;
+    }
+
+    /// All drops.
+    pub fn total(&self) -> usize {
+        self.0.values().sum()
+    }
+}
+
 /// Candidates from a memories file (SPEC-05b §2): `import:claude:memories`,
 /// `origin_ref: memories/<id>`. Model facts that are not grounded in the prose are dropped.
 pub fn memory_candidates(
@@ -579,13 +596,30 @@ pub fn memory_candidates(
     ex: &dyn Extractor,
     labeler: &dyn super::Labeler,
 ) -> Result<Vec<super::Candidate>, ExtractError> {
+    memory_candidates_counted(file, ex, labeler, &mut Drops::default())
+}
+
+/// [`memory_candidates`], counting what was dropped and why (`tabelion import --dry-run`).
+pub fn memory_candidates_counted(
+    file: &super::v2::MemoryFile,
+    ex: &dyn Extractor,
+    labeler: &dyn super::Labeler,
+    drops: &mut Drops,
+) -> Result<Vec<super::Candidate>, ExtractError> {
     let d = memories_derivation(ex);
     Ok(ex
         .split_memories(&file.prose)?
         .into_iter()
         .filter_map(|f| {
-            let text = bounded(&f.text)?;
-            grounded(&text, &file.prose).then_some(Fact { text, ..f })
+            let Some(text) = bounded(&f.text) else {
+                drops.add("length");
+                return None;
+            };
+            if !grounded(&text, &file.prose) {
+                drops.add("ungrounded");
+                return None;
+            }
+            Some(Fact { text, ..f })
         })
         .map(|f| {
             candidate(
@@ -606,6 +640,16 @@ pub fn conversation_candidates(
     ex: &dyn Extractor,
     labeler: &dyn super::Labeler,
 ) -> Result<Vec<super::Candidate>, ExtractError> {
+    conversation_candidates_counted(conv, ex, labeler, &mut Drops::default())
+}
+
+/// [`conversation_candidates`], counting what was dropped and why.
+pub fn conversation_candidates_counted(
+    conv: &Conversation,
+    ex: &dyn Extractor,
+    labeler: &dyn super::Labeler,
+    drops: &mut Drops,
+) -> Result<Vec<super::Candidate>, ExtractError> {
     let d = conversations_derivation(ex);
     let user: String = conv
         .messages
@@ -623,8 +667,19 @@ pub fn conversation_candidates(
         .conversation_facts(conv)?
         .into_iter()
         .filter_map(|f| {
-            let text = bounded(&f.text)?;
-            (grounded(&text, &user) && !excluded(&text)).then_some(Fact { text, ..f })
+            let Some(text) = bounded(&f.text) else {
+                drops.add("length");
+                return None;
+            };
+            if !grounded(&text, &user) {
+                drops.add("ungrounded");
+                return None;
+            }
+            if excluded(&text) {
+                drops.add("transient");
+                return None;
+            }
+            Some(Fact { text, ..f })
         })
         .map(|f| candidate(f, None, origin.clone(), &d, labeler))
         .collect())

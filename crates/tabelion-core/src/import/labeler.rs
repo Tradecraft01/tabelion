@@ -7,6 +7,15 @@ use crate::model::Label;
 pub trait Labeler: Send + Sync {
     /// Sorted, de-duplicated suggestions (may be empty).
     fn suggest(&self, text: &str) -> Vec<Label>;
+
+    /// Each suggested label with the term or detector that produced it (`tabelion import
+    /// --dry-run`; shown on the owner's terminal only, never logged).
+    fn explain(&self, text: &str) -> Vec<(Label, String)> {
+        self.suggest(text)
+            .into_iter()
+            .map(|l| (l, "?".to_owned()))
+            .collect()
+    }
 }
 
 /// Keyword map over seven labels: work, family, health, finance, contact, preferences,
@@ -208,26 +217,30 @@ const MAP: &[(&str, &[&str])] = &[
 
 impl Labeler for KeywordLabeler {
     fn suggest(&self, text: &str) -> Vec<Label> {
+        self.explain(text).into_iter().map(|(l, _)| l).collect()
+    }
+
+    fn explain(&self, text: &str) -> Vec<(Label, String)> {
         let lower = text.to_lowercase();
         let words: std::collections::HashSet<&str> = lower
             .split(|c: char| !c.is_alphanumeric() && c != '@')
             .filter(|w| !w.is_empty())
             .collect();
-        let mut out: Vec<Label> = MAP
+        let mut out: Vec<(Label, String)> = MAP
             .iter()
-            .filter(|(_, keys)| {
-                keys.iter().any(|k| {
-                    if k.contains(' ') || *k == "@" {
-                        lower.contains(k)
+            .filter_map(|(label, keys)| {
+                let k = keys.iter().find(|k| {
+                    if k.contains(' ') || **k == "@" {
+                        lower.contains(**k)
                     } else {
-                        words.contains(k)
+                        words.contains(**k)
                     }
-                })
+                })?;
+                Some((Label::new(*label).ok()?, (*k).to_owned()))
             })
-            .filter_map(|(label, _)| Label::new(*label).ok())
             .collect();
         out.sort();
-        out.dedup();
+        out.dedup_by(|a, b| a.0 == b.0);
         out
     }
 }
@@ -267,5 +280,8 @@ mod tests {
         assert_eq!(s("My email is a@b.es"), ["contact"]);
         assert!(s("The sky is blue").is_empty());
         assert!(s("I am a teamster").is_empty(), "whole words only");
+        let e = KeywordLabeler.explain("My dentist is Dr Ruiz");
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].0.as_str(), e[0].1.as_str()), ("health", "dentist"));
     }
 }
