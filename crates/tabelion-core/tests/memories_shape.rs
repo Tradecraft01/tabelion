@@ -147,6 +147,14 @@ fn gate_branches_are_exact() {
 }
 
 fn branches(name: &str, cands: &[Candidate], drops: &Drops, golden: &Value) {
+    // SPEC-08 review I: every sentence read is accounted for; the heuristic skips none.
+    assert_eq!(drops.read, drops.accounted, "{name}: {:#?}", drops.lines);
+    assert!(drops.read > 0);
+    assert!(
+        !drops.lines.iter().any(|(c, _)| *c == "not extracted"),
+        "{name}: {:#?}",
+        drops.lines
+    );
     let by_text = |t: &str| cands.iter().find(|c| normalize(&c.text) == normalize(t));
     for (t, _, branch) in golden_facts(golden) {
         if branch == "as-is" {
@@ -173,6 +181,13 @@ fn branches(name: &str, cands: &[Candidate], drops: &Drops, golden: &Value) {
                 );
             }
             "unsplit" => assert!(c.note.is_none(), "{t}"),
+            "long" => {
+                assert!((c.confidence - 0.5).abs() < 1e-6, "{t}");
+                assert!(
+                    c.note.as_deref().is_some_and(|n| n.starts_with("long")),
+                    "{t}"
+                );
+            }
             "narrative" => {
                 assert!((c.confidence - 0.4).abs() < 1e-6, "{t}");
                 assert_eq!(c.note.as_deref(), Some("narrative"), "{t}");

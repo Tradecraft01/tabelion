@@ -213,6 +213,21 @@ pub fn render(
         "\n{} candidates ({proposed} would be proposed).\n",
         rows.len()
     ));
+    if drops.read > 0 {
+        out.push_str(&format!(
+            "{} sentences read, {} accounted for{}.\n",
+            drops.read,
+            drops.accounted,
+            if drops.read > drops.accounted {
+                format!(
+                    "; {} not extracted (listed above)",
+                    drops.read - drops.accounted
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
     for name in treated_as_you {
         out.push_str(&format!(
             "Treating '{}' as you (the memories file is about them; override with --tag).\n",

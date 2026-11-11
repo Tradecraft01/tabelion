@@ -779,9 +779,31 @@ fn likely_duplicates_and_conflicts_are_flagged_and_listed_last() {
 fn the_document_subject_is_you_and_every_drop_is_listed() {
     let e = Env::new();
     e.init();
+    // A longer version of a short dated fact in the file is already accepted.
+    e.ok(&[
+        "remember",
+        "Aitor joined the company in 2021 after five years at a consultancy in Bilbao",
+        "--labels",
+        "work",
+    ]);
     let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
     let dry = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
     assert!(dry.contains("Treating 'Aitor Zubia' as you"), "{dry}");
+    // SPEC-08 review I: every sentence accounted for.
+    assert!(
+        dry.contains("25 sentences read, 25 accounted for."),
+        "{dry}"
+    );
+    // SPEC-08 review M: a value in one fact and not the other is a likely duplicate.
+    let short = dry
+        .lines()
+        .position(|l| l.trim_end().ends_with("Aitor joined the company in 2021"))
+        .expect("short fact");
+    let flags = dry.lines().nth(short + 1).unwrap_or_default();
+    assert!(
+        flags.contains("[likely duplicate of accepted") && !flags.contains("conflicts"),
+        "{flags}"
+    );
     let asked: Vec<&str> = dry
         .lines()
         .filter(|l| l.contains("[asked about first"))

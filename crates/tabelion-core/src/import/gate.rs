@@ -447,6 +447,52 @@ const EN_BASE: &[&str] = &[
     "volunteer",
     "cancel",
     "upload",
+    "span",
+    "resume",
+    "promote",
+    "shift",
+    "break",
+    "load",
+    "oversee",
+    "migrate",
+    "deploy",
+    "ship",
+    "resign",
+    "retire",
+    "relocate",
+    "switch",
+    "pause",
+    "restart",
+    "recover",
+    "injure",
+    "graduate",
+    "enroll",
+    "enrol",
+    "separate",
+    "adopt",
+    "struggle",
+    "page",
+    "lecture",
+    "found",
+    "co-found",
+    "cofound",
+    "scale",
+    "negotiate",
+    "sign",
+    "renew",
+    "schedule",
+    "fund",
+    "sponsor",
+    "supervise",
+    "consult",
+    "specialise",
+    "specialize",
+    "transition",
+    "pivot",
+    "relapse",
+    "heal",
+    "diagnose",
+    "prescribe",
 ];
 /// Finite forms that derivation misses: auxiliaries, modals, irregular pasts, contractions.
 const EN_FINITE: &[&str] = &[
@@ -545,6 +591,12 @@ const EN_FINITE: &[&str] = &[
     "we're",
     "i've",
     "i'd",
+    "broke",
+    "founded",
+    "oversaw",
+    "quit",
+    "shipped",
+    "hired",
 ];
 /// Spanish finite forms (folded).
 const ES_FINITE: &[&str] = &[
@@ -1069,6 +1121,24 @@ pub fn well_formed(text: &str, parent_sentence: Option<&str>) -> Result<String, 
     }
 }
 
+/// The content words of `text` as [`Doc`] matches them (folded, three letters or more, no
+/// function words).
+pub fn content_keys(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(key)
+        .filter(|w| w.chars().count() >= 3 && !FUNCTION.contains(&w.as_str()))
+        .collect()
+}
+
+/// Does `text` pass the gate except perhaps on its opening (which [`Doc::admit`] repairs with
+/// the document's context)? Used to accept the pieces of a long sentence (SPEC-08 review I).
+pub fn stands(text: &str) -> bool {
+    match check(text) {
+        Ok(()) => true,
+        Err(e) => e.opening(),
+    }
+}
+
 /// The checks, without repair.
 fn check(text: &str) -> Result<(), Malformed> {
     let t = tidy(text);
@@ -1275,13 +1345,16 @@ fn document_subject(paras: &[Vec<String>]) -> Option<Subject> {
     })
 }
 
-/// Words before a name that make it a person's ("her partner Iñaki", "with Mikel").
+/// Kinship and role words before a name that make it a person ("her partner Iñaki",
+/// "Nora's lawyer, Maite").
 const PERSON_CUES: &[&str] = &[
     "partner",
     "friend",
     "colleague",
+    "coworker",
     "boss",
     "manager",
+    "cousin",
     "lawyer",
     "doctor",
     "dentist",
@@ -1289,7 +1362,6 @@ const PERSON_CUES: &[&str] = &[
     "psychologist",
     "coach",
     "teacher",
-    "with",
     "dr",
     "pareja",
     "amigo",
@@ -1300,13 +1372,35 @@ const PERSON_CUES: &[&str] = &[
     "abogada",
     "companero",
     "companera",
-    "con",
+    "primo",
+    "prima",
+];
+/// Words after which a capitalised name is a place, a company or a product, never a person
+/// for the document-subject rule (SPEC-08 review J).
+const NOT_PERSON_BEFORE: &[&str] = &[
+    "at", "for", "with", "of", "in", "en", "de", "con", "para", "from", "to", "on", "by",
 ];
 
-/// Does `sentence` name a person other than `s`: as a subject (a verb follows), with a
-/// possessive `'s`, or after a kin or person word? Places, companies and tools don't count.
+/// Does `sentence` name a person other than `s` (SPEC-08 review J)? Only a capitalised name
+/// that is a sentence or clause subject (a verb follows it) or follows a kinship or role word;
+/// never one after at/for/with/of/in, inside parentheses, or a known company, product or tool.
 fn names_someone_else(sentence: &str, s: &Subject) -> bool {
     let toks: Vec<&str> = sentence.split_whitespace().collect();
+    // Tokens inside parentheses.
+    let mut depth = 0i32;
+    let inside: Vec<bool> = toks
+        .iter()
+        .map(|t| {
+            let opened = t.starts_with('(');
+            if opened {
+                depth += 1;
+            }
+            let r = depth > 0;
+            depth -= t.matches(')').count() as i32;
+            depth = depth.max(0);
+            r
+        })
+        .collect();
     persons(sentence).iter().any(|p| {
         let first = p.split(' ').next().unwrap_or("");
         if *p == s.key || first == s.first_key {
@@ -1316,16 +1410,46 @@ fn names_someone_else(sentence: &str, s: &Subject) -> bool {
         let Some(at) = toks.iter().position(|w| key(w) == first) else {
             return false;
         };
-        let last = toks.get(at + n - 1).copied().unwrap_or("");
-        let possessive = last.contains("'s") || last.contains("’s");
+        if inside[at] {
+            return false;
+        }
+        let before = at.checked_sub(1).map(|j| key(toks[j])).unwrap_or_default();
+        if NOT_PERSON_BEFORE.contains(&before.as_str()) {
+            return false;
+        }
         let verb_after = toks.get(at + n).is_some_and(|w| is_finite_verb(w));
-        let cue_before = at.checked_sub(1).map(|j| key(toks[j])).is_some_and(|b| {
-            PERSON_CUES.contains(&b.as_str())
-                || F_KIN.contains(&b.as_str())
-                || M_KIN.contains(&b.as_str())
-        });
-        possessive || verb_after || cue_before
+        let cue_before = PERSON_CUES.contains(&before.as_str())
+            || F_KIN.contains(&before.as_str())
+            || M_KIN.contains(&before.as_str());
+        verb_after || cue_before
     })
+}
+
+/// Does `para` refer with an opening pronoun of the other gender to someone it names (a name
+/// that [`names_someone_else`] alone would not count)? Then that someone is another person.
+fn other_gender_named(para: &[String], s: &Subject, subject_gender: Option<char>) -> bool {
+    let Some(g) = subject_gender.filter(|g| *g != 'x') else {
+        return false;
+    };
+    let other = para.iter().any(|x| {
+        let w = x
+            .split_whitespace()
+            .next()
+            .map(|w| core(w).to_lowercase())
+            .unwrap_or_default();
+        let pg = match w.split(['\'', '’']).next().unwrap_or("") {
+            "he" | "his" | "him" | "él" => 'm',
+            "she" | "her" | "ella" => 'f',
+            _ => return false,
+        };
+        pg != g
+    });
+    other
+        && para.iter().any(|x| {
+            persons(x)
+                .iter()
+                .any(|p| p != &s.key && p.split(' ').next() != Some(s.first_key.as_str()))
+        })
 }
 
 /// Adverbs allowed between a pronoun and its verb ("He also coaches…").
@@ -1521,7 +1645,7 @@ impl Doc {
             }
         }
         let subject = document_subject(&paras);
-        let others: Vec<bool> = paras
+        let mut others: Vec<bool> = paras
             .iter()
             .map(|p| {
                 subject
@@ -1551,6 +1675,19 @@ impl Doc {
             let known = genders.contains_key(&s.key) || genders.contains_key(&s.first_key);
             if !known && m != f {
                 genders.insert(s.key.clone(), if m > f { 'm' } else { 'f' });
+            }
+        }
+        // A paragraph that refers to someone it names with the other gender's pronoun names
+        // another person (SPEC-08 review J).
+        if let Some(s) = &subject {
+            let g = genders
+                .get(&s.key)
+                .or_else(|| genders.get(&s.first_key))
+                .copied();
+            for (p, para) in paras.iter().enumerate() {
+                if !others[p] && other_gender_named(para, s, g) {
+                    others[p] = true;
+                }
             }
         }
         let mut doc = Self {
@@ -1635,6 +1772,13 @@ impl Doc {
     /// Paragraphs of sentences.
     pub fn paragraphs(&self) -> &[Vec<String>] {
         &self.paras
+    }
+
+    /// The position, in reading order over all paragraphs, of the sentence `text` most likely
+    /// comes from (≥ 70 % of its content words), for the accounting of SPEC-08 review I.
+    pub fn sentence_index(&self, text: &str) -> Option<usize> {
+        let (p, i) = self.locate(text)?;
+        Some(self.paras[..p].iter().map(Vec::len).sum::<usize>() + i)
     }
 
     /// The sentence `fact` most likely comes from: the most of its content words, earliest on

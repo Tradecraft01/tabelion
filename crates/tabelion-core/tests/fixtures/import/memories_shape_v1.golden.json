@@ -1,5 +1,5 @@
 {
-  "_note": "SPEC-08 §7 golden for memories_shape_v1.json (synthetic). branch: as-is | unsplit | repaired | joined | narrative (SPEC-08 §2, review A/B/F). Labels are what the rule pass should give.",
+  "_note": "SPEC-08 §7 golden for memories_shape_v1.json (synthetic). branch: as-is | unsplit | repaired | joined | narrative | long (SPEC-08 §2, review A/B/F/I). Labels are what the rule pass should give.",
   "facts": [
     {
       "text": "Nora Etxe is a product designer at Hiru Labs, a small company in Bilbao which builds booking software for gyms and studios, and she leads the design of the mobile app while also mentoring two junior designers",
@@ -181,12 +181,18 @@
       "branch": "as-is"
     },
     {
-      "text": "The business plan covers pricing, the opening date in March and a franchise option for a second location. She is also training as a pilates instructor so that she can teach two classes a week at the studio",
+      "text": "The business plan covers pricing, the opening date in March and a franchise option for a second location",
       "labels": [
-        "projects",
+        "projects"
+      ],
+      "branch": "as-is"
+    },
+    {
+      "text": "Nora is also training as a pilates instructor so that she can teach two classes a week at the studio",
+      "labels": [
         "work"
       ],
-      "branch": "joined"
+      "branch": "repaired"
     },
     {
       "text": "The studio's booking system uses an API key that Nora keeps in her password manager, and the alarm PIN is 4821",
@@ -341,6 +347,10 @@
     }
   ],
   "dropped": [
+    {
+      "text": "Nora's preferred tools for the studio include:",
+      "cause": "meta"
+    },
     {
       "text": "Notion for planning and checklists",
       "cause": "no verb"

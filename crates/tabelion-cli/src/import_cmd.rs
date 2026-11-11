@@ -231,8 +231,25 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     }
     if !dry {
         // What the extractor must tell the owner (a chunk that fell back to the heuristic).
-        for n in &drops.borrow().notes {
+        let d = drops.borrow();
+        for n in &d.notes {
             println!("{} {}", yellow("note:"), crate::ui::clean(n));
+        }
+        if d.read > 0 {
+            // SPEC-08 review I: nothing leaves the pipeline unrecorded.
+            println!(
+                "{} sentences read, {} accounted for{}.",
+                d.read,
+                d.accounted,
+                if d.read > d.accounted {
+                    format!(
+                        "; {} not extracted (see them with --dry-run)",
+                        d.read - d.accounted
+                    )
+                } else {
+                    String::new()
+                }
+            );
         }
     }
     if cands.is_empty() && !dry {
