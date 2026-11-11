@@ -90,9 +90,9 @@ fn key(w: &str) -> String {
 }
 
 const CONNECTORS: &[&str] = &[
-    "and", "but", "or", "because", "while", "whereas", "also", "so", "then", "plus", "although",
-    "when", "y", "e", "o", "u", "pero", "porque", "mientras", "tambien", "aunque", "ademas",
-    "cuando", "sino", "ni",
+    "and", "as", "but", "or", "because", "while", "whereas", "also", "so", "then", "plus",
+    "although", "when", "y", "e", "o", "u", "pero", "porque", "mientras", "tambien", "aunque",
+    "ademas", "cuando", "sino", "ni",
 ];
 const RELATIVES: &[&str] = &[
     "which", "who", "whom", "whose", "that", "where", "que", "donde", "quien", "cuyo", "cuya",
@@ -1374,6 +1374,7 @@ mod tests {
             "which builds booking software for gyms",
             Malformed::Relative,
         );
+        bad("as the case may depend on them", Malformed::Connector);
         bad("y su dirección es Calle Mayor 12", Malformed::Connector);
         bad("She is allergic to shellfish", Malformed::Pronoun);
         bad("Nació el 3 de marzo de 1989", Malformed::NoSubject);
