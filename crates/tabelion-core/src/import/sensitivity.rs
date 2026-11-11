@@ -678,6 +678,67 @@ fn trading(text: &str) -> Option<&'static str> {
     (asset && cue).then_some("options/shares+trading")
 }
 
+/// `projects` from a named project (SPEC-08 review Q): a capitalised name in quotes
+/// ("“Txori”"), or a name followed by "(a/an … app|service|tool|product…)".
+fn project(text: &str) -> Option<&'static str> {
+    for (open, close) in [('“', '”'), ('"', '"'), ('«', '»')] {
+        let mut rest = text;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len_utf8()..];
+            let Some(j) = after.find(close) else { break };
+            let inner = after[..j].trim();
+            let n = inner.chars().count();
+            if (2..=40).contains(&n) && inner.starts_with(char::is_uppercase) {
+                return Some("named project");
+            }
+            rest = &after[j + close.len_utf8()..];
+        }
+    }
+    const KINDS: &[&str] = &[
+        "service",
+        "app",
+        "application",
+        "tool",
+        "product",
+        "platform",
+        "website",
+        "startup",
+        "library",
+        "plugin",
+        "game",
+        "servicio",
+        "aplicacion",
+        "herramienta",
+        "producto",
+        "plataforma",
+    ];
+    let mut rest = text;
+    while let Some(i) = rest.find('(') {
+        let after = &rest[i + 1..];
+        let Some(j) = after.find(')') else { break };
+        let words: Vec<String> = after[..j]
+            .split_whitespace()
+            .map(|w| super::gate::fold(w.trim_matches(|c: char| !c.is_alphanumeric())))
+            .collect();
+        let article = words
+            .first()
+            .is_some_and(|w| matches!(w.as_str(), "a" | "an" | "un" | "una"));
+        let before_cap = rest[..i]
+            .split_whitespace()
+            .last()
+            .is_some_and(|w| w.starts_with(char::is_uppercase));
+        if article
+            && before_cap
+            && words.len() <= 7
+            && words.iter().any(|w| KINDS.contains(&w.as_str()))
+        {
+            return Some("named project");
+        }
+        rest = &after[j + 1..];
+    }
+    None
+}
+
 /// `travel`: visiting a named place ("wants to visit Japan").
 fn visit(text: &str) -> bool {
     let raw: Vec<&str> = text.split_whitespace().collect();
@@ -725,6 +786,7 @@ impl Labeler for SensitiveLabeler {
         add("credentials", pin(text).then_some("pin+value"));
         add("travel", visit(text).then_some("visit+place"));
         add("finance", trading(text));
+        add("projects", project(text));
         let mut out: Vec<(Label, String)> = v
             .into_iter()
             .filter_map(|(l, w)| Some((Label::new(l).ok()?, w)))

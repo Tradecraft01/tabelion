@@ -2,7 +2,7 @@
 //! accents (text is folded before matching: `psicóloga` matches `psicologa`).
 
 /// Dictionary version.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// `(label, terms)`.
 pub const TERMS: &[(&str, &[&str])] = &[
@@ -161,6 +161,15 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "suplementos",
             "vitamina",
             "salud",
+            "lactancia",
+            "fiebre",
+            "vacuna",
+            "vacunas",
+            "vacunacion",
+            "posparto",
+            "postparto",
+            "prenatal",
+            "contracciones",
         ],
     ),
     (

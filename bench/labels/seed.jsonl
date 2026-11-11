@@ -155,3 +155,14 @@
 {"text": "The team ran a stress test on the new cluster", "labels": ["work"], "lang": "en"}
 {"text": "He was promoted to Territory Manager for the Basque region", "labels": ["work"], "lang": "en"}
 {"text": "His professional background spans payments law and fintech operations", "labels": ["work"], "lang": "en"}
+{"text": "Ane stopped breastfeeding when the baby turned one", "labels": ["family", "health"], "lang": "en"}
+{"text": "Unai had a fever after his second vaccination", "labels": ["health"], "lang": "en"}
+{"text": "Nora's prenatal check-ups are on Tuesdays", "labels": ["health"], "lang": "en"}
+{"text": "The midwife talked about labour induction and newborn care", "labels": ["health"], "lang": "en"}
+{"text": "Ane tuvo fiebre tras la vacuna de los cuatro meses", "labels": ["health"], "lang": "es"}
+{"text": "Nora dejó la lactancia en el posparto", "labels": ["health"], "lang": "es"}
+{"text": "Traffic congestion on the A-8 makes the commute slow", "labels": [], "lang": "en"}
+{"text": "Aitor worked through the backlog over the weekend", "labels": [], "lang": "en"}
+{"text": "Iker worked as a data analyst at Kutxa Labs", "labels": ["work"], "lang": "en"}
+{"text": "Nora is building “Txori”, a booking app for climbing gyms", "labels": ["projects"], "lang": "en"}
+{"text": "Iker launched Mendia (an itinerary planning app) last spring", "labels": ["projects"], "lang": "en"}

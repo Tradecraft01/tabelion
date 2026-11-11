@@ -5,7 +5,7 @@
 //! words) are detectors in `sensitivity`, not terms here.
 
 /// Dictionary version.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// `(label, terms)`.
 pub const TERMS: &[(&str, &[&str])] = &[
@@ -82,6 +82,10 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "promoted",
             "promotion",
             "role",
+            "works as",
+            "worked as",
+            "worked at",
+            "worked for",
         ],
     ),
     (
@@ -284,6 +288,23 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "exercise",
             "wellness",
             "yoga",
+            "breastfeeding",
+            "breastfeed",
+            "fever",
+            "vaccination",
+            "vaccinations",
+            "vaccine",
+            "vaccines",
+            "vaccinated",
+            "congestion",
+            "postpartum",
+            "prenatal",
+            "contractions",
+            "labor induction",
+            "labour induction",
+            "induced labour",
+            "induced labor",
+            "newborn care",
         ],
     ),
     (
@@ -419,7 +440,26 @@ pub const TERMS: &[(&str, &[&str])] = &[
 /// `(label, phrases)` removed before that label's terms are matched (the over-firing found on
 /// the 2026-11-10 import).
 pub const NEGATIVES: &[(&str, &[&str])] = &[
-    ("work", &["password manager"]),
+    (
+        "work",
+        &[
+            "password manager",
+            "worked through",
+            "works through",
+            "working through",
+            "worked on",
+            "works on",
+            "working on",
+        ],
+    ),
+    (
+        "health",
+        &[
+            "traffic congestion",
+            "network congestion",
+            "road congestion",
+        ],
+    ),
     ("projects", &["final projects", "student projects"]),
     (
         "preferences",
