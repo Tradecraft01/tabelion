@@ -1,6 +1,6 @@
 # SPEC-08 report: extraction and labelling quality, phase 1
 
-Branch `spec-08-extraction-quality`, one commit per section. Status: code done, all local tests and clippy green on the pinned 1.99.0 toolchain. **Not done**: GitHub Actions can't run (billing, see open questions) and the owner run (acceptance 2) is pending.
+Branch `spec-08-extraction-quality`, PR #4. Status: code and review items 1–5 done; local tests and clippy green on the pinned 1.99.0 toolchain. **Not merged**: waits for the owner's real-file run (acceptance 2) and green Actions.
 
 ## §0 Diagnosis (synthetic `memories_shape_v1`, before any change)
 The 1,200-char cut was not the cause: **0 hard cuts** (longest sentence 209 chars; every chunk ended at a sentence end).
@@ -18,31 +18,33 @@ The 1,200-char cut was not the cause: **0 hard cuts** (longest sentence 209 char
 | **total** | **18** | **41** | **20 + a lost chunk** |
 
 ## What shipped
-- §1 `tabelion import --dry-run`: read-only vault, no daemon call, no event or ledger entry. It counts rejection fingerprints but doesn't apply them, and it shows labels with the term or detector behind each, confidence, gate notes, duplicate and conflict flags, and candidates a real import would ask about first. Drops are counted by cause.
-- §2 `import::gate`: the atomic-fact gate, with the owner's 2026-11-11 pronoun rules (repair / join verbatim / drop). `clauses()` no longer splits two-person sentences, sentences that lean on "it", or "while" without two subjects.
-- §3 Ollama chunking: no hard cut, an `About:` header on continuation chunks, never two people in one request.
-- §4 One vocabulary and a rule pass only (model labels ignored and not requested): EN/ES dictionaries, value-only `pii` (IBAN mod-97), the cue rules, and `mental`/`legal`/`minor`/`credentials`.
-- §5 Lexical likely duplicates and conflicts in review, review list, dry-run and the app chip, replacing Jaccard.
-- §6 Confidence 0.8 / 0.7 / 0.6 / 0.5, conversation facts capped at 0.6.
-- §7 The fixture, golden file and tests; the label bench (125 lines).
-- Docs: ARCHITECTURE §6 "Labelling layers"; FRICTION-LOG rows.
+- §1 `import --dry-run`: read-only vault, no daemon call, no event or ledger entry; labels with the term or detector behind each, confidence, gate notes, duplicate/conflict flags, groups a real import asks about first; drops counted by cause.
+- §2 `import::gate`, with the owner's pronoun rules (repair / join verbatim / drop). §3 Ollama chunking: no hard cut, `About:` header, never two people per request.
+- §4 One vocabulary, rule pass only: EN/ES dictionaries, value-only `pii` (IBAN mod-97), cue rules, `mental`/`legal`/`minor`/`credentials`. §5 Lexical likely duplicates and conflicts. §6 Confidence 0.8/0.7/0.6/0.5, conversations capped at 0.6. §7 Fixture, golden file, label bench (125 lines).
 
-**After, same fixture (dry-run):**
-- heuristic: 45 candidates, 0 openers, pronoun or narrative lines; golden labels 45/45, protected recall 1.0.
-- llama3.1:8b: 57 candidates, 5 flagged likely duplicates, 1 garbled fact ("Nora's parents visits them").
-- llama3.2: 62 candidates, 3 wrong or garbled facts at confidence 0.5–0.6 ("Bilbao builds booking software").
-- A leaked "as …" fragment from both models is fixed in the last commit.
-- Label bench: precision and recall 1.0 on the protected classes, 0.00 benign over-labelling.
+**After, same fixture (dry-run, re-run after the "as" fix):**
+| | candidates | problem lines | likely dups flagged |
+|---|---|---|---|
+| heuristic | 45 | 0; golden labels 45/45 | 0 |
+| llama3.1:8b | 56 | 1 garbled ("Nora's parents visits them") | 5 |
+| llama3.2 | 61 | 3 at 0.5–0.7: "Bilbao builds booking software", "Nora's parents visits them", "Nora redesigned that flow" | 3 |
+No connector, pronoun or meta opener left in any column. Label bench: protected recall and precision 1.0, benign over-labelling 0.00.
 
-## Deviations and decisions
-- **Attribution inside a memories file** (needed for acceptance 3, not in the spec text): facts whose subject is another named person with a job there form their own attribution group, `memories/<id>#about:<name>`. That's a grouping and decision key only; `origin_ref` is unchanged and no schema or ledger change was made. The Claude v2 fixture therefore proposes 19, not 20 (Jordan's job is asked about first).
-- Review: `A` (accept the rest) leaves flagged items waiting; Enter skips a flagged item.
-- Conservative readings: `minor` = child term with a name, age, school or custody (a nursery alone fires; "school" alone does not). `credentials` fires on password/API-key words without a value; a PIN needs a value. `lawyer` is legal, not a contact role.
-- The SPEC-05b test now asks ≥ 80% labelled, not 100%, because "Alex trains on Tuesday mornings" stays unlabelled: its sport cue is in the sibling clause.
-- The in-repo fuzz test takes about 80 s locally (it was 9 s); the gate costs per word.
+## Review items (2026-11-11)
+1. **`#about:<name>` key**: verified, no change needed. The door hashes every origin (KeyStore record name `<space>/<SHA-256 hash>`, value sealed; `AttributionSet.content_hash` = the digest). Tests: `tabelion-door/tests/about_key.rs` (KeyStore names and values, ledger as JSONL/CSV/CBOR, and every span and event field through a capturing global subscriber) and the CLI test (ledger export, `daemon.log`, `show` origin = `memories/shape`).
+2. **SPEC-05b test**: exact allowed set, two lines: "Alex trains on Tuesday mornings" (sport cue in the sibling clause) and "Alex speaks Spanish, Basque and English" (no canonical label for languages; unlabelled before SPEC-08 too; the first report missed it).
+3. **Fuzz test**: the cause was not the duplicate check (the fuzz test never calls it). The new 5 kB seed makes inputs ~3× larger, and the gate and detectors add per-fact work. Fixed waste: dictionary terms indexed by first word (labeler pass 5× faster), `Doc::locate` indexed by word, `health`'s second dictionary scan skipped when nothing matched, and `tabelion-core` built at `opt-level = 1` under `cargo test` only. Wall time, same machine, `cargo test --test import_fuzz`: 9.4 s before SPEC-08 (f88c97f), 80–143 s as first pushed (f1551b8), 42 s now; the remaining 4× is the larger seed and the per-fact gate and detectors, all linear. The duplicate check *was* quadratic where it is used (review, dry-run, app): now `LikelyIndex`, compares only facts sharing ≥ 2 content words (that rule also added to `likely_duplicate`, SPEC-08 §5 updated); 5,000 candidates in < 2 s is a test (0.14 s here; it compares the counts the index already holds, no set intersection).
+4. Model columns re-run: table above.
+5. **CI trim**, minutes per run (job time; macOS billed 10×):
+| workflow | before: runs per PR push / per run | after: runs per PR push / per run |
+|---|---|---|
+| ci | 2 (push + PR) / 12.5–16 min | 1 / measured on the batch run |
+| desktop-macos | 2 / ~3 min macOS | 0 unless `apps/desktop/**`, packaging or its workflow (or by hand) / 2.5 min |
+| fuzz | 1 per PR push + every push to main / ~16 min (2 jobs) | 1 only if core `import/` or `fuzz/` / ~21 min |
+| retry-queued | 1 per non-green run / ≤ 1 min | only for cancelled runs |
+A typical PR push (no app or parser change) goes from ~45 Linux + 6 macOS minutes (≈ 105 billed-equivalent) to one ci run. Also: a superseded PR run is cancelled, `Swatinem/rust-cache`, and the apt step is bounded at 8 min (two runs on 2026-11-11 crawled to the 60-min timeout on "Temporary failure resolving archive.ubuntu.com"). CLAUDE.md now says: every workflow that ran is green, and desktop-macos green on main after the merge.
 
 ## Open questions
-1. **CI blocked by billing**: since 2026-11-11 10:53 every Actions job fails before it starts ("recent account payments have failed or your spending limit needs to be increased"), including the scheduled fuzz run on main. That needs the account owner. The PR stays unmerged until the merge commit can go green.
-2. Acceptance 2, the owner run on the real file with both extractors, and the default-extractor decision.
-3. The label bench and the rules were written by the same author, so the bench is not independent. Phase 2 should add de-identified real patterns.
-4. Phase 2: compound facts that carry unrelated labels (dentist + phone; owner decision: the union of labels is the safe side); label cues from the sibling clause; splitting multi-sentence model facts; model facts that are grounded but wrong.
+1. Acceptance 2: the owner's run on the real file with both extractors, and the default-extractor decision.
+2. The label bench and the rules have one author; phase 2 should add de-identified real patterns.
+3. Phase 2: compound facts with unrelated labels (union of labels kept), cues from a sibling clause, a "languages" label or not, model facts grounded but wrong, an unsplit sentence kept beside its joined pair (flagged as a likely duplicate today), caching the fuzz build in the fuzz workflow (each job compiles the target for ~8–9 min before its 60 s run).
