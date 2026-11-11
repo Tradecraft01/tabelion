@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use tabelion_core::projection::GrantStatus;
 use tabelion_core::{
-    import::is_near_duplicate, AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory,
+    import::is_likely_duplicate, AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory,
     MemoryStatus, Ops, SpaceId, SpaceState, SqliteStore, Vault,
 };
 use tabelion_door::{Channel, DecidedRequest, DoorConfig, NS_LEDGER};
@@ -545,7 +545,7 @@ pub fn context(
         .filter(|m| m.status == MemoryStatus::Proposed)
         .map(|m| {
             let mut mv = memory_view(m, st, &names, now);
-            mv.possible_duplicate = is_near_duplicate(&mv.content, texts.iter().copied());
+            mv.possible_duplicate = is_likely_duplicate(&mv.content, texts.iter().copied());
             mv
         })
         .collect();

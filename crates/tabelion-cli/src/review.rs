@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use serde_json::json;
-use tabelion_core::import::is_near_duplicate;
 use tabelion_core::import::sensitivity::{group_of, group_rank};
+use tabelion_core::import::{first_likely, Likely};
 use tabelion_core::{Label, Memory, MemoryStatus};
 
 use crate::args::{usage, Args};
@@ -21,6 +21,34 @@ fn labels_str(l: &[Label]) -> String {
         "-".into()
     } else {
         l.iter().map(Label::as_str).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// A proposal's likely-duplicate flag (SPEC-08 §5): against accepted memories, then against
+/// proposals waiting before it (so the first of a pair is not flagged). Lexical, never stored.
+pub(crate) fn likely_flag(
+    m: &Memory,
+    accepted: &[(String, &str)],
+    waiting: &[&Memory],
+) -> Option<(Likely, String)> {
+    let text = m.content.as_deref()?;
+    first_likely(text, accepted.iter().map(|(id, t)| (id.clone(), *t))).or_else(|| {
+        first_likely(
+            text,
+            waiting
+                .iter()
+                .take_while(|w| w.id != m.id)
+                .filter_map(|w| Some((short(&w.id), w.content.as_deref()?))),
+        )
+    })
+}
+
+/// How a flag is shown.
+pub(crate) fn flag_str(f: Option<(Likely, String)>) -> String {
+    match f {
+        None => String::new(),
+        Some((Likely::Duplicate, id)) => yellow(&format!("likely dup of {id}")),
+        Some((Likely::Conflict, id)) => yellow(&format!("conflicts with {id}")),
     }
 }
 
@@ -79,11 +107,11 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
     let st = v
         .state(&space(&cfg, &v))
         .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-    let accepted: Vec<&str> = st
+    let accepted: Vec<(String, &str)> = st
         .memories
         .values()
         .filter(|m| m.status == MemoryStatus::Accepted)
-        .filter_map(|m| m.content.as_deref())
+        .filter_map(|m| Some((short(&m.id), m.content.as_deref()?)))
         .collect();
     let all = pending(st);
     let mut shown: Vec<&&Memory> = all
@@ -91,8 +119,19 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         .filter(|m| matches(m, label.as_ref(), a.flag("from")))
         .collect();
     let by_label = a.has("by-label");
+    let flags: std::collections::HashMap<_, _> = shown
+        .iter()
+        .map(|m| (m.id, likely_flag(m, &accepted, &all)))
+        .collect();
+    let flagged = |m: &Memory| flags.get(&m.id).is_some_and(Option::is_some);
     if by_label {
-        shown.sort_by_key(|m| group_rank(&group_of(&m.labels)));
+        // Within a group: flagged ones last, then lower confidence later (SPEC-08 §5, §6).
+        shown.sort_by(|a, b| {
+            group_rank(&group_of(&a.labels))
+                .cmp(&group_rank(&group_of(&b.labels)))
+                .then(flagged(a).cmp(&flagged(b)))
+                .then(b.confidence.total_cmp(&a.confidence))
+        });
     }
     if shown.is_empty() {
         println!(
@@ -114,11 +153,7 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
                 labels_str(&m.labels),
                 display_source(&cfg, m),
                 format!("{:.1}", m.confidence),
-                if is_near_duplicate(text, accepted.iter().copied()) {
-                    yellow("dup?")
-                } else {
-                    String::new()
-                },
+                flag_str(flags.get(&m.id).cloned().flatten()),
                 excerpt(text, 60),
             ];
             if by_label {
@@ -149,7 +184,8 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
     println!(
         "{}",
         dim(&format!(
-            "{} waiting. dup? = close to something you already accepted.\n\
+            "{} waiting. likely dup / conflicts = probably the same fact as that memory (a conflict: a\n\
+             different number or a negation; one of them is out of date).\n\
              On a terminal `tabelion review` goes through them one key each (a/r/l/s/q).\n\
              tabelion review accept <id> [--labels a,b] · tabelion review reject <id> · tabelion review accept-all|reject-all --label X",
             shown.len()

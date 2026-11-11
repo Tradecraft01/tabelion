@@ -709,3 +709,36 @@ fn another_persons_job_in_the_memories_file_is_asked_about() {
     let r = pending_texts(&e);
     assert!(!r.contains("Mikel") && r.contains("Iñaki works"), "{r}");
 }
+
+/// SPEC-08 §5: a proposal that likely duplicates or conflicts with a memory is flagged with
+/// that memory's id and listed last in its review group.
+#[test]
+fn likely_duplicates_and_conflicts_are_flagged_and_listed_last() {
+    let e = Env::new();
+    e.init();
+    e.ok(&[
+        "remember",
+        "Nora goes to the gym four times a week",
+        "--labels",
+        "health",
+    ]);
+    let zip = shape_zip(&e.dir());
+    let dry = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
+    assert!(dry.contains("[conflicts with accepted "), "{dry}");
+    e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    let list = e.ok(&["review", "list", "--by-label"]);
+    let health: Vec<&str> = list.lines().filter(|l| l.starts_with("health")).collect();
+    let last = health.last().expect("health rows");
+    assert!(
+        last.contains("conflicts with") && last.contains("gym three times"),
+        "{list}"
+    );
+    assert_eq!(
+        health
+            .iter()
+            .filter(|l| l.contains("conflicts with"))
+            .count(),
+        1,
+        "{list}"
+    );
+}

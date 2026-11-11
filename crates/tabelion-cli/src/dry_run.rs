@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tabelion_core::import::extract2::Drops;
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
-use tabelion_core::import::{is_near_duplicate, normalize, Candidate, Labeler};
+use tabelion_core::import::{first_likely, normalize, Candidate, Labeler, Likely};
 use tabelion_core::MemoryStatus;
 
 use crate::ui::{clean, dim, short, yellow};
@@ -48,20 +48,33 @@ pub enum Dup {
     None,
     /// Same text after normalising: a real import drops it.
     Exact(String),
-    /// Probably the same fact in other words: proposed, flagged.
+    /// Probably the same fact in other words: proposed, flagged, listed last.
     Likely(String),
+    /// The same fact with a different number or a negation: proposed, flagged, listed last.
+    Conflict(String),
 }
 
-/// The duplicate flag of `text` against `known`.
-pub fn classify(text: &str, known: &[Known]) -> Dup {
+/// The duplicate flag of `text` against `known`, then against the candidates before it in
+/// this import (`earlier`, across sources: memories file, conversations, ChatGPT).
+pub fn classify(text: &str, known: &[Known], earlier: &[&str]) -> Dup {
     let n = normalize(text);
     if let Some(k) = known.iter().find(|k| normalize(&k.text) == n) {
         return Dup::Exact(k.name());
     }
-    known
-        .iter()
-        .find(|k| is_near_duplicate(text, [k.text.as_str()]))
-        .map_or(Dup::None, |k| Dup::Likely(k.name()))
+    let hit = first_likely(text, known.iter().map(|k| (k.name(), k.text.as_str()))).or_else(|| {
+        first_likely(
+            text,
+            earlier.iter().map(|e| {
+                let head: String = e.chars().take(40).collect();
+                (format!("this import: \"{}…\"", clean(&head)), *e)
+            }),
+        )
+    });
+    match hit {
+        None => Dup::None,
+        Some((Likely::Duplicate, who)) => Dup::Likely(who),
+        Some((Likely::Conflict, who)) => Dup::Conflict(who),
+    }
 }
 
 /// One candidate as shown.
@@ -95,7 +108,14 @@ pub fn render(
                 .filter(|(l, _)| c.labels.contains(l))
                 .map(|(l, t)| format!("{}←{}", l.as_str(), clean(&t)))
                 .collect(),
-            dup: classify(&c.text, known),
+            dup: classify(
+                &c.text,
+                known,
+                &cands[..i]
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>(),
+            ),
             rejected: rejected.get(i).copied().unwrap_or(false),
             asked: asked.get(i).and_then(|a| a.as_deref()),
         })
@@ -120,6 +140,7 @@ pub fn render(
             Dup::None => String::new(),
             Dup::Exact(id) => format!("  [duplicate of {id}: dropped]"),
             Dup::Likely(id) => format!("  [likely duplicate of {id}]"),
+            Dup::Conflict(id) => format!("  [conflicts with {id}]"),
         };
         let note =
             r.c.note
@@ -152,6 +173,7 @@ pub fn render(
     let count = |f: fn(&Dup) -> bool| rows.iter().filter(|r| f(&r.dup)).count();
     let exact = count(|d| matches!(d, Dup::Exact(_)));
     let likely = count(|d| matches!(d, Dup::Likely(_)));
+    let conflicts = count(|d| matches!(d, Dup::Conflict(_)));
     let rej = rows.iter().filter(|r| r.rejected).count();
     let mut labels: BTreeMap<String, usize> = BTreeMap::new();
     for r in &rows {
@@ -185,7 +207,7 @@ pub fn render(
         }
     ));
     out.push_str(&format!(
-        "Duplicates: {exact} exact (dropped), {likely} likely; {repeats} repeated in the export.\n"
+        "Duplicates: {exact} exact (dropped), {likely} likely, {conflicts} conflicts; {repeats} repeated in the export.\n"
     ));
     out.push_str(&format!(
         "Rejected before: {rej} (ignored in a dry run; a real import skips them).\n"

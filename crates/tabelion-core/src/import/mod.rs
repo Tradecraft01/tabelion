@@ -25,7 +25,7 @@ pub mod v2;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
-pub use dedup::{is_near_duplicate, jaccard, normalize};
+pub use dedup::{first_likely, is_likely_duplicate, jaccard, likely_duplicate, normalize, Likely};
 pub use extract::{extract, extract_memories, Candidate};
 pub use labeler::{KeywordLabeler, Labeler};
 
