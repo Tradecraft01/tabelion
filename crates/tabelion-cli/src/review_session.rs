@@ -128,6 +128,7 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
             .filter_map(|m| Some((short(&m.id), m.content.as_deref()?)))
             .collect();
         let waiting = crate::review::pending(st);
+        let mut flags = crate::review::likely_flags(&accepted, &waiting);
         waiting
             .iter()
             .copied()
@@ -138,7 +139,7 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
                     id: m.id,
                     group: group_of(&m.labels),
                     labels: m.labels.clone(),
-                    dup: crate::review::likely_flag(m, &accepted, &waiting),
+                    dup: flags.remove(&m.id),
                     from: display_source(&cfg, m),
                     origin: m.provenance.origin_ref.clone(),
                     confidence: m.confidence,

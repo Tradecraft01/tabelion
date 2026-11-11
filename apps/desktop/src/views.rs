@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use tabelion_core::projection::GrantStatus;
 use tabelion_core::{
-    import::is_likely_duplicate, AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory,
-    MemoryStatus, Ops, SpaceId, SpaceState, SqliteStore, Vault,
+    import::LikelyIndex, AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory, MemoryStatus,
+    Ops, SpaceId, SpaceState, SqliteStore, Vault,
 };
 use tabelion_door::{Channel, DecidedRequest, DoorConfig, NS_LEDGER};
 use tabelion_ledger::{ActorKind, LedgerEntry, Op};
@@ -535,17 +535,17 @@ pub fn context(
         .map(|m| memory_view(m, st, &names, now))
         .collect();
     memories.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
-    let texts: Vec<&str> = accepted
-        .iter()
-        .filter_map(|m| m.content.as_deref())
-        .collect();
+    let mut texts = LikelyIndex::new();
+    for t in accepted.iter().filter_map(|m| m.content.as_deref()) {
+        texts.push((), t);
+    }
     let mut review: Vec<MemoryView> = st
         .memories
         .values()
         .filter(|m| m.status == MemoryStatus::Proposed)
         .map(|m| {
             let mut mv = memory_view(m, st, &names, now);
-            mv.possible_duplicate = is_likely_duplicate(&mv.content, texts.iter().copied());
+            mv.possible_duplicate = texts.first(&mv.content).is_some();
             mv
         })
         .collect();

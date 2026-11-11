@@ -1,14 +1,15 @@
 //! `review` (SPEC-05, SPEC-05b): the owner accepts or rejects proposals (imports and agents'),
 //! one at a time, by label group, or in bulk. Decisions go to the daemon, the single writer.
 
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::{bail, Result};
 use serde_json::json;
 use tabelion_core::import::sensitivity::{group_of, group_rank};
-use tabelion_core::import::{first_likely, Likely};
-use tabelion_core::{Label, Memory, MemoryStatus};
+use tabelion_core::import::{Likely, LikelyIndex};
+use tabelion_core::{Label, Memory, MemoryId, MemoryStatus};
 
 use crate::args::{usage, Args};
 use crate::client::Owner;
@@ -24,23 +25,29 @@ fn labels_str(l: &[Label]) -> String {
     }
 }
 
-/// A proposal's likely-duplicate flag (SPEC-08 §5): against accepted memories, then against
-/// proposals waiting before it (so the first of a pair is not flagged). Lexical, never stored.
-pub(crate) fn likely_flag(
-    m: &Memory,
+/// Likely-duplicate flags of the proposals waiting (SPEC-08 §5): each against accepted
+/// memories, then against the proposals waiting before it (so the first of a pair is not
+/// flagged). Lexical, never stored; indexed, so a large import stays fast.
+pub(crate) fn likely_flags(
     accepted: &[(String, &str)],
     waiting: &[&Memory],
-) -> Option<(Likely, String)> {
-    let text = m.content.as_deref()?;
-    first_likely(text, accepted.iter().map(|(id, t)| (id.clone(), *t))).or_else(|| {
-        first_likely(
-            text,
-            waiting
-                .iter()
-                .take_while(|w| w.id != m.id)
-                .filter_map(|w| Some((short(&w.id), w.content.as_deref()?))),
-        )
-    })
+) -> HashMap<MemoryId, (Likely, String)> {
+    let mut known = LikelyIndex::new();
+    for (id, t) in accepted {
+        known.push(id.clone(), t);
+    }
+    let mut earlier = LikelyIndex::new();
+    let mut flags = HashMap::new();
+    for m in waiting {
+        let Some(text) = m.content.as_deref() else {
+            continue;
+        };
+        let before = earlier.first_then_push(short(&m.id), text);
+        if let Some(f) = known.first(text).or(before) {
+            flags.insert(m.id, f);
+        }
+    }
+    flags
 }
 
 /// How a flag is shown.
@@ -119,11 +126,8 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         .filter(|m| matches(m, label.as_ref(), a.flag("from")))
         .collect();
     let by_label = a.has("by-label");
-    let flags: std::collections::HashMap<_, _> = shown
-        .iter()
-        .map(|m| (m.id, likely_flag(m, &accepted, &all)))
-        .collect();
-    let flagged = |m: &Memory| flags.get(&m.id).is_some_and(Option::is_some);
+    let flags = likely_flags(&accepted, &all);
+    let flagged = |m: &Memory| flags.contains_key(&m.id);
     if by_label {
         // Within a group: flagged ones last, then lower confidence later (SPEC-08 §5, §6).
         shown.sort_by(|a, b| {
@@ -153,7 +157,7 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
                 labels_str(&m.labels),
                 display_source(&cfg, m),
                 format!("{:.1}", m.confidence),
-                flag_str(flags.get(&m.id).cloned().flatten()),
+                flag_str(flags.get(&m.id).cloned()),
                 excerpt(text, 60),
             ];
             if by_label {

@@ -1134,8 +1134,9 @@ fn repair_with(
 /// The prose as paragraphs of sentences.
 pub struct Doc {
     paras: Vec<Vec<String>>,
-    /// Folded words of each sentence (for [`Doc::locate`]).
-    keys: Vec<Vec<std::collections::HashSet<String>>>,
+    /// Folded word → the sentences (paragraph, sentence) holding it, each once, in document
+    /// order (for [`Doc::locate`]: one lookup per word of the fact, not one per sentence).
+    by_word: HashMap<String, Vec<(usize, usize)>>,
     genders: HashMap<String, char>,
 }
 
@@ -1172,17 +1173,20 @@ impl Doc {
             .collect();
         let all: Vec<String> = paras.iter().flatten().cloned().collect();
         let genders = genders(&all);
-        let keys = paras
-            .iter()
-            .map(|p| {
-                p.iter()
-                    .map(|s| s.split_whitespace().map(key).collect())
-                    .collect()
-            })
-            .collect();
+        let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (p, para) in paras.iter().enumerate() {
+            for (i, s) in para.iter().enumerate() {
+                for w in s.split_whitespace().map(key) {
+                    let at = by_word.entry(w).or_default();
+                    if at.last() != Some(&(p, i)) {
+                        at.push((p, i));
+                    }
+                }
+            }
+        }
         Self {
             paras,
-            keys,
+            by_word,
             genders,
         }
     }
@@ -1230,16 +1234,16 @@ impl Doc {
         if words.is_empty() {
             return None;
         }
-        let mut best: Option<((usize, usize), usize)> = None;
-        for (p, para) in self.keys.iter().enumerate() {
-            for (i, sw) in para.iter().enumerate() {
-                let hits = words.iter().filter(|w| sw.contains(*w)).count();
-                if best.is_none_or(|(_, b)| hits > b) {
-                    best = Some(((p, i), hits));
-                }
+        // Hits per sentence; the most hits wins, the earliest sentence on a tie.
+        let mut hits: HashMap<(usize, usize), usize> = HashMap::new();
+        for w in &words {
+            for at in self.by_word.get(w).into_iter().flatten() {
+                *hits.entry(*at).or_default() += 1;
             }
         }
-        best.filter(|(_, h)| h * 10 >= words.len() * 7)
+        hits.into_iter()
+            .max_by(|(a, x), (b, y)| x.cmp(y).then(b.cmp(a)))
+            .filter(|(_, h)| h * 10 >= words.len() * 7)
             .map(|(at, _)| at)
     }
 

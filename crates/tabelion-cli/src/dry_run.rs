@@ -5,13 +5,13 @@
 //! Rejection fingerprints are checked but ignored (a real import skips those texts), so the
 //! owner sees the extractor's whole output. Nothing of it goes to `tracing`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use tabelion_core::import::extract2::Drops;
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
-use tabelion_core::import::{first_likely, normalize, Candidate, Labeler, Likely};
+use tabelion_core::import::{normalize, Candidate, Labeler, Likely, LikelyIndex};
 use tabelion_core::MemoryStatus;
 
 use crate::ui::{clean, dim, short, yellow};
@@ -54,26 +54,46 @@ pub enum Dup {
     Conflict(String),
 }
 
-/// The duplicate flag of `text` against `known`, then against the candidates before it in
-/// this import (`earlier`, across sources: memories file, conversations, ChatGPT).
-pub fn classify(text: &str, known: &[Known], earlier: &[&str]) -> Dup {
-    let n = normalize(text);
-    if let Some(k) = known.iter().find(|k| normalize(&k.text) == n) {
-        return Dup::Exact(k.name());
+/// Duplicate flags for a whole import: each candidate against `known`, then against the
+/// candidates before it in this import (across sources: memories file, conversations,
+/// ChatGPT). Indexed ([`LikelyIndex`]), so thousands of candidates stay fast.
+pub struct Classifier {
+    exact: HashMap<String, String>,
+    known: LikelyIndex<String>,
+    earlier: LikelyIndex<String>,
+}
+
+impl Classifier {
+    /// Index what the space already holds.
+    pub fn new(known: &[Known]) -> Self {
+        let mut c = Self {
+            exact: HashMap::new(),
+            known: LikelyIndex::new(),
+            earlier: LikelyIndex::new(),
+        };
+        for k in known {
+            c.exact
+                .entry(normalize(&k.text))
+                .or_insert_with(|| k.name());
+            c.known.push(k.name(), &k.text);
+        }
+        c
     }
-    let hit = first_likely(text, known.iter().map(|k| (k.name(), k.text.as_str()))).or_else(|| {
-        first_likely(
-            text,
-            earlier.iter().map(|e| {
-                let head: String = e.chars().take(40).collect();
-                (format!("this import: \"{}…\"", clean(&head)), *e)
-            }),
-        )
-    });
-    match hit {
-        None => Dup::None,
-        Some((Likely::Duplicate, who)) => Dup::Likely(who),
-        Some((Likely::Conflict, who)) => Dup::Conflict(who),
+
+    /// The flag of the next candidate, which then counts as "earlier" for the ones after it.
+    pub fn next(&mut self, text: &str) -> Dup {
+        let head: String = text.chars().take(40).collect();
+        let earlier = self
+            .earlier
+            .first_then_push(format!("this import: \"{}…\"", clean(&head)), text);
+        if let Some(name) = self.exact.get(&normalize(text)) {
+            return Dup::Exact(name.clone());
+        }
+        match self.known.first(text).or(earlier) {
+            None => Dup::None,
+            Some((Likely::Duplicate, who)) => Dup::Likely(who),
+            Some((Likely::Conflict, who)) => Dup::Conflict(who),
+        }
     }
 }
 
@@ -97,6 +117,7 @@ pub fn render(
     repeats: usize,
 ) -> String {
     let mut out = String::new();
+    let mut dups = Classifier::new(known);
     let mut rows: Vec<Row<'_>> = cands
         .iter()
         .enumerate()
@@ -108,14 +129,7 @@ pub fn render(
                 .filter(|(l, _)| c.labels.contains(l))
                 .map(|(l, t)| format!("{}←{}", l.as_str(), clean(&t)))
                 .collect(),
-            dup: classify(
-                &c.text,
-                known,
-                &cands[..i]
-                    .iter()
-                    .map(|c| c.text.as_str())
-                    .collect::<Vec<_>>(),
-            ),
+            dup: dups.next(&c.text),
             rejected: rejected.get(i).copied().unwrap_or(false),
             asked: asked.get(i).and_then(|a| a.as_deref()),
         })

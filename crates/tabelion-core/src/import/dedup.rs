@@ -4,8 +4,12 @@
 //! "semantic". Two facts that differ in a number or a negation are a **conflict**, not a
 //! duplicate ("has two children" / "has three children"). Likely duplicates and conflicts are
 //! proposed, flagged with the other memory's id, listed last in their review group.
+//!
+//! Many facts are checked through a [`LikelyIndex`]: content word → facts, so a fact is compared
+//! only with the facts sharing ≥ 2 content words with it (the same rule [`likely_duplicate`]
+//! applies), not with every fact (SPEC-08 review: 5,000 candidates in well under 2 s).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Lowercase, punctuation removed, whitespace collapsed.
 pub fn normalize(text: &str) -> String {
@@ -140,19 +144,27 @@ fn words(text: &str) -> Words {
     w
 }
 
+/// Content words two facts must share to be compared at all.
+pub const MIN_SHARED: usize = 2;
+
 /// Whether `a` and `b` are probably the same fact (or the same fact in conflict). Both need
-/// ≥ 3 content words (numbers count); containment `|A∩B| / min(|A|,|B|)` ≥ [`CONTAINMENT`].
+/// ≥ 3 content words (numbers count), ≥ [`MIN_SHARED`] content words in common, and
+/// containment `|A∩B| / min(|A|,|B|)` ≥ [`CONTAINMENT`].
 pub fn likely_duplicate(a: &str, b: &str) -> Option<Likely> {
-    let (x, y) = (words(a), words(b));
+    likely(&words(a), &words(b))
+}
+
+fn likely(x: &Words, y: &Words) -> Option<Likely> {
+    likely_sharing(x, y, x.content.intersection(&y.content).count())
+}
+
+/// [`likely`], given `common = |A∩B|` (the index already counted it).
+fn likely_sharing(x: &Words, y: &Words, common: usize) -> Option<Likely> {
     if x.content.len() + x.numbers.len() < 3 || y.content.len() + y.numbers.len() < 3 {
         return None;
     }
     let small = x.content.len().min(y.content.len());
-    if small == 0 {
-        return None;
-    }
-    let common = x.content.intersection(&y.content).count();
-    if (common as f64) < CONTAINMENT * small as f64 {
+    if common < MIN_SHARED || (common as f64) < CONTAINMENT * small as f64 {
         return None;
     }
     let numbers_differ = !x.numbers.is_empty() && !y.numbers.is_empty() && x.numbers != y.numbers;
@@ -163,13 +175,6 @@ pub fn likely_duplicate(a: &str, b: &str) -> Option<Likely> {
     }
 }
 
-/// True if `text` is a likely duplicate (or conflict) of any of `others`.
-pub fn is_likely_duplicate<'a>(text: &str, others: impl IntoIterator<Item = &'a str>) -> bool {
-    others
-        .into_iter()
-        .any(|o| likely_duplicate(text, o).is_some())
-}
-
 /// The first of `others` (`(id, text)`) that `text` likely duplicates or conflicts with.
 pub fn first_likely<'a, I: Clone + 'a>(
     text: &str,
@@ -178,6 +183,88 @@ pub fn first_likely<'a, I: Clone + 'a>(
     others
         .into_iter()
         .find_map(|(id, o)| likely_duplicate(text, o).map(|l| (l, id)))
+}
+
+/// Facts indexed by content word, for checking many facts against many ([`likely_duplicate`]
+/// on each pair sharing ≥ [`MIN_SHARED`] content words, in insertion order).
+pub struct LikelyIndex<I> {
+    facts: Vec<(I, Words)>,
+    by_word: HashMap<String, Vec<u32>>,
+}
+
+impl<I: Clone> Default for LikelyIndex<I> {
+    fn default() -> Self {
+        Self {
+            facts: Vec::new(),
+            by_word: HashMap::new(),
+        }
+    }
+}
+
+impl<I: Clone> LikelyIndex<I> {
+    /// An empty index.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a fact under `id`.
+    pub fn push(&mut self, id: I, text: &str) {
+        self.insert(id, words(text));
+    }
+
+    /// [`first`](Self::first), then [`push`](Self::push) the same text (one tokenisation):
+    /// a batch checked against the facts before it.
+    pub fn first_then_push(&mut self, id: I, text: &str) -> Option<(Likely, I)> {
+        let w = words(text);
+        let hit = self.first_words(&w);
+        self.insert(id, w);
+        hit
+    }
+
+    fn insert(&mut self, id: I, w: Words) {
+        let n = self.facts.len() as u32;
+        for c in &w.content {
+            self.by_word.entry(c.clone()).or_default().push(n);
+        }
+        self.facts.push((id, w));
+    }
+
+    /// The first fact (in insertion order) that `text` likely duplicates or conflicts with:
+    /// the same answer as [`first_likely`] over the facts in order.
+    pub fn first(&self, text: &str) -> Option<(Likely, I)> {
+        self.first_words(&words(text))
+    }
+
+    fn first_words(&self, w: &Words) -> Option<(Likely, I)> {
+        // Dense counters (a hash map per query costs more than the comparisons it saves).
+        // shared[i] = |A∩B| for fact i: each content word is listed once per fact.
+        let mut shared = vec![0u32; self.facts.len()];
+        let mut near: Vec<u32> = Vec::new();
+        for c in &w.content {
+            for &i in self.by_word.get(c).into_iter().flatten() {
+                let n = &mut shared[i as usize];
+                *n += 1;
+                if *n as usize == MIN_SHARED {
+                    near.push(i);
+                }
+            }
+        }
+        near.sort_unstable();
+        near.into_iter().find_map(|i| {
+            let (id, f) = &self.facts[i as usize];
+            likely_sharing(w, f, shared[i as usize] as usize).map(|l| (l, id.clone()))
+        })
+    }
+
+    /// Number of facts indexed.
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    /// No fact indexed yet.
+    pub fn is_empty(&self) -> bool {
+        self.facts.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +327,87 @@ mod tests {
                 [("a", "Nora lives in Getxo"), ("b", "Nora has two children")]
             ),
             Some((Conflict, "b"))
+        );
+    }
+
+    /// A synthetic import: `n` facts about a few people, some reworded, some with another number.
+    fn synthetic(n: usize) -> Vec<String> {
+        let who = ["Nora", "Mikel", "Ane", "Unai", "Iker", "Sam"];
+        let verb = [
+            "likes", "visits", "plays", "reads", "cooks", "buys", "fixes", "paints",
+        ];
+        let what = [
+            "tea", "museums", "chess", "novels", "pintxos", "bikes", "boats", "walls", "jazz",
+            "maps", "trains", "gardens", "cheese", "poems", "clocks", "kites",
+        ];
+        let when = [
+            "on Mondays",
+            "every weekend",
+            "in summer",
+            "at night",
+            "with friends",
+        ];
+        (0..n)
+            .map(|i| {
+                let (a, b, c, d) = (i % 6, (i / 6) % 8, (i / 48) % 16, (i / 768) % 5);
+                match i % 10 {
+                    0 => format!(
+                        "{} {} {} {} times a week",
+                        who[a],
+                        verb[b],
+                        what[c],
+                        i % 4 + 1
+                    ),
+                    1 => format!("{} never {} {} {}", who[a], verb[b], what[c], when[d]),
+                    _ => format!("{} {} {} {} with kit{i}", who[a], verb[b], what[c], when[d]),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_index_gives_the_pairwise_answer() {
+        let facts = synthetic(400);
+        let mut idx = LikelyIndex::new();
+        let mut flagged = 0;
+        for (i, f) in facts.iter().enumerate() {
+            let want = first_likely(
+                f,
+                facts[..i].iter().enumerate().map(|(j, t)| (j, t.as_str())),
+            );
+            let got = idx.first(f);
+            assert_eq!(got, want, "{f}");
+            flagged += usize::from(got.is_some());
+            idx.push(i, f);
+        }
+        assert!(
+            flagged > 0,
+            "the synthetic set has duplicates and conflicts"
+        );
+        assert_eq!(idx.len(), 400);
+    }
+
+    #[test]
+    fn five_thousand_candidates_deduplicate_in_under_two_seconds() {
+        let facts = synthetic(5_000);
+        let t = std::time::Instant::now();
+        let mut idx = LikelyIndex::new();
+        let mut flagged = 0;
+        for (i, f) in facts.iter().enumerate() {
+            flagged += usize::from(idx.first_then_push(i, f).is_some());
+        }
+        let took = t.elapsed();
+        println!("5,000 candidates: {took:?}, {flagged} flagged");
+        assert!(flagged > 0);
+        assert!(took.as_secs_f64() < 2.0, "5,000 candidates took {took:?}");
+    }
+
+    #[test]
+    fn one_shared_word_is_never_a_duplicate() {
+        assert_eq!(
+            likely_duplicate("Nora 2 3", "Nora 2 3"),
+            None,
+            "one content word"
         );
     }
 }

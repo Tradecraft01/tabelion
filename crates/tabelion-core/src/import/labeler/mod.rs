@@ -2,6 +2,8 @@
 //! `llm-labeler` feature. Suggestions are only suggestions: the owner decides at review.
 
 use crate::model::Label;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Suggests labels for a candidate's text.
 pub trait Labeler: Send + Sync {
@@ -38,13 +40,26 @@ pub fn padded(text: &str) -> String {
     format!(" {} ", f.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// Whether `phrase` occurs in `padded` (a [`padded`] text) as whole words. No allocation:
+/// the dictionaries are matched hundreds of times per fact.
+pub fn has_phrase(padded: &str, phrase: &str) -> bool {
+    let b = padded.as_bytes();
+    padded.match_indices(phrase).any(|(i, _)| {
+        let end = i + phrase.len();
+        i > 0 && b[i - 1] == b' ' && b.get(end) == Some(&b' ')
+    })
+}
+
 /// The first term of `label` in `text` (already [`padded`]), after its negative phrases.
+/// The reference reading of the tables; [`KeywordLabeler`] gets the same answer through an index.
 pub fn term(text: &str, label: &str) -> Option<&'static str> {
-    let mut t = text.to_owned();
+    let mut t = std::borrow::Cow::Borrowed(text);
     for (l, neg) in en::NEGATIVES.iter().chain(es::NEGATIVES) {
         if *l == label {
             for n in *neg {
-                t = t.replace(&format!(" {n} "), " | ");
+                if has_phrase(&t, n) {
+                    t = std::borrow::Cow::Owned(t.replace(&format!(" {n} "), " | "));
+                }
             }
         }
     }
@@ -53,8 +68,29 @@ pub fn term(text: &str, label: &str) -> Option<&'static str> {
         .chain(es::TERMS)
         .filter(|(l, _)| *l == label)
         .flat_map(|(_, terms)| terms.iter())
-        .find(|k| t.contains(&format!(" {k} ")))
+        .find(|k| has_phrase(&t, k))
         .copied()
+}
+
+/// One dictionary term: its label, its place in table order and the term.
+type Entry = (&'static str, usize, &'static str);
+
+/// Every term indexed by its first word, so a fact costs one lookup per word instead of one
+/// substring search per term (SPEC-08 review: the fuzz test went from 9 s to 80 s).
+fn index() -> &'static HashMap<&'static str, Vec<Entry>> {
+    static I: OnceLock<HashMap<&'static str, Vec<Entry>>> = OnceLock::new();
+    I.get_or_init(|| {
+        let mut m: HashMap<&'static str, Vec<Entry>> = HashMap::new();
+        let all = en::TERMS.iter().chain(es::TERMS);
+        for (order, (l, k)) in all
+            .flat_map(|(l, ts)| ts.iter().map(move |k| (*l, *k)))
+            .enumerate()
+        {
+            let first = k.split(' ').next().unwrap_or(k);
+            m.entry(first).or_default().push((l, order, k));
+        }
+        m
+    })
 }
 
 /// Labels the dictionaries can give, in table order.
@@ -75,9 +111,30 @@ impl Labeler for KeywordLabeler {
 
     fn explain(&self, text: &str) -> Vec<(Label, String)> {
         let t = padded(text);
-        let mut out: Vec<(Label, String)> = dictionary_labels()
+        // A label with a negative phrase in this text takes the reference path.
+        let negated: Vec<&str> = en::NEGATIVES
+            .iter()
+            .chain(es::NEGATIVES)
+            .filter(|(_, neg)| neg.iter().any(|n| has_phrase(&t, n)))
+            .map(|(l, _)| *l)
+            .collect();
+        let mut best: HashMap<&str, (usize, &str)> = HashMap::new();
+        for w in t.split(' ').filter(|w| !w.is_empty()) {
+            for &(l, order, k) in index().get(w).into_iter().flatten() {
+                if negated.contains(&l) || (k.contains(' ') && !has_phrase(&t, k)) {
+                    continue;
+                }
+                let e = best.entry(l).or_insert((order, k));
+                if order < e.0 {
+                    *e = (order, k);
+                }
+            }
+        }
+        let mut out: Vec<(Label, String)> = best
             .into_iter()
-            .filter_map(|l| Some((Label::new(l).ok()?, term(&t, l)?.to_owned())))
+            .map(|(l, (_, k))| (l, k))
+            .chain(negated.iter().filter_map(|l| Some((*l, term(&t, l)?))))
+            .filter_map(|(l, k)| Some((Label::new(l).ok()?, k.to_owned())))
             .collect();
         out.sort();
         out.dedup_by(|a, b| a.0 == b.0);
@@ -137,6 +194,38 @@ mod tests {
         let e = KeywordLabeler.explain("My dentist is Dr Ruiz");
         assert_eq!(e.len(), 1);
         assert_eq!((e[0].0.as_str(), e[0].1.as_str()), ("health", "dentist"));
+    }
+
+    #[test]
+    fn the_index_gives_the_reference_answer() {
+        let bench = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../bench/labels/seed.jsonl"
+        ))
+        .expect("bench");
+        let mut lines: Vec<String> = bench
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v["text"].as_str().map(str::to_owned))
+            .collect();
+        lines.extend(
+            [
+                "Keeps it in her password manager",
+                "Rooms in partner studios",
+                "x",
+            ]
+            .map(str::to_owned),
+        );
+        assert!(lines.len() > 100);
+        for text in &lines {
+            let t = padded(text);
+            let mut want: Vec<(Label, String)> = dictionary_labels()
+                .into_iter()
+                .filter_map(|l| Some((Label::new(l).ok()?, term(&t, l)?.to_owned())))
+                .collect();
+            want.sort();
+            assert_eq!(KeywordLabeler.explain(text), want, "{text}");
+        }
     }
 
     #[test]

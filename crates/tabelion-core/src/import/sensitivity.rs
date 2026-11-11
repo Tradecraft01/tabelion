@@ -15,7 +15,7 @@
 //! served only when *all* its labels are granted (ADR-0009). Review groups proposals by their
 //! most sensitive label.
 
-use super::labeler::{padded, KeywordLabeler, Labeler};
+use super::labeler::{has_phrase, padded, KeywordLabeler, Labeler};
 use crate::model::Label;
 
 /// Most sensitive first: the order review groups by. The protected tier plus `contact`.
@@ -264,7 +264,7 @@ fn id_number(text: &str) -> bool {
         "seguridad social",
     ];
     let t = padded(text);
-    ID_WORDS.iter().any(|w| t.contains(&format!(" {w} ")))
+    ID_WORDS.iter().any(|w| has_phrase(&t, w))
         && text.split_whitespace().any(|w| {
             let w = w.trim_matches(|c: char| !c.is_alphanumeric());
             digits(w) >= 5 || (digits(w) >= 3 && w.chars().any(char::is_alphabetic))
@@ -534,14 +534,16 @@ fn health(text: &str, dictionary_term: Option<&str>) -> Option<String> {
     let business = has(BUSINESS);
     // The dictionary's own hit stands unless it is a fitness word in a business context.
     let dict = dictionary_term.filter(|d| !(FITNESS.contains(d) && business));
+    // Another, non-fitness health term may still be present, but only if the dictionary found
+    // one (`health` has no negative phrases, so no hit means no health term at all).
     let dict = dict.or_else(|| {
-        // Another, non-fitness health term may still be present.
+        dictionary_term?;
         super::labeler::en::TERMS
             .iter()
             .chain(super::labeler::es::TERMS)
             .filter(|(l, _)| *l == "health")
             .flat_map(|(_, terms)| terms.iter())
-            .find(|k| !FITNESS.contains(k) && t.contains(&format!(" {k} ")))
+            .find(|k| !FITNESS.contains(k) && has_phrase(&t, k))
             .copied()
     });
     if let Some(d) = dict {
