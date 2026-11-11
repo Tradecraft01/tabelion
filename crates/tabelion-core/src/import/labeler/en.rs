@@ -5,7 +5,7 @@
 //! words) are detectors in `sensitivity`, not terms here.
 
 /// Dictionary version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// `(label, terms)`.
 pub const TERMS: &[(&str, &[&str])] = &[
@@ -54,6 +54,34 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "teaches",
             "teaching",
             "sprint",
+            "paternity leave",
+            "maternity leave",
+            "parental leave",
+            "worked",
+            "works at",
+            "works for",
+            "works in",
+            "professional background",
+            "director",
+            "head of",
+            "lead",
+            "founder",
+            "cofounder",
+            "co founder",
+            "ceo",
+            "cto",
+            "cfo",
+            "coo",
+            "vp",
+            "vice president",
+            "territory manager",
+            "account manager",
+            "sales",
+            "specialist",
+            "coordinator",
+            "promoted",
+            "promotion",
+            "role",
         ],
     ),
     (
@@ -187,6 +215,9 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "custody",
             "divorce",
             "divorced",
+            "paternity leave",
+            "maternity leave",
+            "parental leave",
         ],
     ),
     (
@@ -274,6 +305,12 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "ocd",
             "bipolar",
             "mental health",
+            "discouragement",
+            "discouraged",
+            "burned out",
+            "burnt out",
+            "overwhelmed",
+            "stressed",
         ],
     ),
     (
@@ -408,6 +445,14 @@ pub const NEGATIVES: &[(&str, &[&str])] = &[
             "business partner",
             "business partners",
             "partner program",
+            "partner institution",
+            "partner institutions",
+            "partner bank",
+            "partner banks",
+            "partner firm",
+            "partner firms",
+            "partner organisation",
+            "partner organisations",
         ],
     ),
 ];

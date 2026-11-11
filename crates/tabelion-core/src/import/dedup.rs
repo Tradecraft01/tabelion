@@ -167,7 +167,10 @@ fn likely_sharing(x: &Words, y: &Words, common: usize) -> Option<Likely> {
     if common < MIN_SHARED || (common as f64) < CONTAINMENT * small as f64 {
         return None;
     }
-    let numbers_differ = !x.numbers.is_empty() && !y.numbers.is_empty() && x.numbers != y.numbers;
+    // A conflict needs a value on both sides that the other lacks ("two children" / "three
+    // children"); a value present in one fact and absent from the other ("joined in 2021" /
+    // "joined in 2021 after five years") is a likely duplicate (SPEC-08 review M).
+    let numbers_differ = !x.numbers.is_subset(&y.numbers) && !y.numbers.is_subset(&x.numbers);
     if numbers_differ || x.negated != y.negated {
         Some(Likely::Conflict)
     } else {
@@ -319,6 +322,21 @@ mod tests {
             "digits and number words are the same number"
         );
         assert_eq!(l("Alex eats meat", "Alex doesn't eat meat"), Some(Conflict));
+        assert_eq!(
+            l(
+                "Aitor joined Txalaparta Analytics in 2021",
+                "Aitor joined Txalaparta Analytics in 2021 after five years at a consultancy"
+            ),
+            Some(Duplicate),
+            "a value in one and not the other is no conflict"
+        );
+        assert_eq!(
+            l(
+                "Aitor joined Txalaparta in 2021",
+                "Aitor joined Txalaparta in 2022"
+            ),
+            Some(Conflict)
+        );
         assert_eq!(l("I prefer green tea", "I prefer black coffee"), None);
         assert_eq!(l("Nora loves pintxos", "Nora"), None, "≥ 3 words each");
         assert_eq!(

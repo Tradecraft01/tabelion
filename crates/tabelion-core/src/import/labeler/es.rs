@@ -2,7 +2,7 @@
 //! accents (text is folded before matching: `psicóloga` matches `psicologa`).
 
 /// Dictionary version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// `(label, terms)`.
 pub const TERMS: &[(&str, &[&str])] = &[
@@ -26,6 +26,23 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "ingeniera",
             "disenadora",
             "disenador",
+            "permiso de paternidad",
+            "baja de paternidad",
+            "baja por paternidad",
+            "permiso de maternidad",
+            "baja de maternidad",
+            "baja por maternidad",
+            "trabajo en",
+            "trabajaba",
+            "trabajo como",
+            "trabaja en",
+            "directora",
+            "director",
+            "responsable",
+            "gerente",
+            "ascenso",
+            "ascendido",
+            "ascendida",
         ],
     ),
     (
@@ -82,10 +99,40 @@ pub const TERMS: &[(&str, &[&str])] = &[
     (
         "family",
         &[
-            "pareja", "marido", "esposo", "esposa", "hijo", "hija", "hijos", "hijas", "madre",
-            "padre", "padres", "hermano", "hermana", "hermanos", "hermanas", "familia", "abuelo",
-            "abuela", "abuelos", "novio", "novia", "bebe", "nino", "nina", "ninos", "ninas",
-            "custodia", "divorcio",
+            "pareja",
+            "marido",
+            "esposo",
+            "esposa",
+            "hijo",
+            "hija",
+            "hijos",
+            "hijas",
+            "madre",
+            "padre",
+            "padres",
+            "hermano",
+            "hermana",
+            "hermanos",
+            "hermanas",
+            "familia",
+            "abuelo",
+            "abuela",
+            "abuelos",
+            "novio",
+            "novia",
+            "bebe",
+            "nino",
+            "nina",
+            "ninos",
+            "ninas",
+            "custodia",
+            "divorcio",
+            "permiso de paternidad",
+            "baja de paternidad",
+            "baja por paternidad",
+            "permiso de maternidad",
+            "baja de maternidad",
+            "baja por maternidad",
         ],
     ),
     (
@@ -127,6 +174,15 @@ pub const TERMS: &[(&str, &[&str])] = &[
             "ansiedad",
             "depresion",
             "burnout",
+            "desanimo",
+            "desanimado",
+            "desanimada",
+            "agobiado",
+            "agobiada",
+            "quemado",
+            "quemada",
+            "estresado",
+            "estresada",
         ],
     ),
     (
@@ -178,4 +234,18 @@ pub const TERMS: &[(&str, &[&str])] = &[
 ];
 
 /// `(label, phrases)` removed before that label's terms are matched.
-pub const NEGATIVES: &[(&str, &[&str])] = &[];
+pub const NEGATIVES: &[(&str, &[&str])] = &[(
+    "mental",
+    &[
+        "se ha quemado",
+        "se quemo",
+        "quemado la",
+        "quemada la",
+        "quemado el",
+        "quemada el",
+        "quemado con",
+        "quemada con",
+        "quemado por el sol",
+        "quemada por el sol",
+    ],
+)];

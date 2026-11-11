@@ -184,18 +184,33 @@ impl Labeler for KeywordLabeler {
     }
 
     fn explain(&self, text: &str) -> Vec<(Label, String)> {
-        let t = padded(&mask_proper_names(text));
+        // Proper names are masked for the protected labels only (SPEC-08 review K): "the
+        // Sagrada Família" gives no `family`, but "Territory Manager" still gives `work`.
+        let (plain, masked) = (padded(text), padded(&mask_proper_names(text)));
+        let for_label = |l: &str| {
+            if crate::vocabulary::is_protected(l) {
+                masked.as_str()
+            } else {
+                plain.as_str()
+            }
+        };
         // A label with a negative phrase in this text takes the reference path.
         let negated: Vec<&str> = en::NEGATIVES
             .iter()
             .chain(es::NEGATIVES)
-            .filter(|(_, neg)| neg.iter().any(|n| has_phrase(&t, n)))
+            .filter(|(l, neg)| neg.iter().any(|n| has_phrase(for_label(l), n)))
             .map(|(l, _)| *l)
             .collect();
         let mut best: HashMap<&str, (usize, &str)> = HashMap::new();
-        for w in t.split(' ').filter(|w| !w.is_empty()) {
+        for w in plain.split(' ').filter(|w| !w.is_empty()) {
             for &(l, order, k) in index().get(w).into_iter().flatten() {
-                if negated.contains(&l) || (k.contains(' ') && !has_phrase(&t, k)) {
+                let t = for_label(l);
+                let found = if k.contains(' ') || t != plain {
+                    has_phrase(t, k)
+                } else {
+                    true
+                };
+                if negated.contains(&l) || !found {
                     continue;
                 }
                 let e = best.entry(l).or_insert((order, k));
@@ -207,7 +222,11 @@ impl Labeler for KeywordLabeler {
         let mut out: Vec<(Label, String)> = best
             .into_iter()
             .map(|(l, (_, k))| (l, k))
-            .chain(negated.iter().filter_map(|l| Some((*l, term(&t, l)?))))
+            .chain(
+                negated
+                    .iter()
+                    .filter_map(|l| Some((*l, term(for_label(l), l)?))),
+            )
             .filter_map(|(l, k)| Some((Label::new(l).ok()?, k.to_owned())))
             .collect();
         out.sort();
@@ -292,10 +311,17 @@ mod tests {
         );
         assert!(lines.len() > 100);
         for text in &lines {
-            let t = padded(&mask_proper_names(text));
+            let (plain, masked) = (padded(text), padded(&mask_proper_names(text)));
             let mut want: Vec<(Label, String)> = dictionary_labels()
                 .into_iter()
-                .filter_map(|l| Some((Label::new(l).ok()?, term(&t, l)?.to_owned())))
+                .filter_map(|l| {
+                    let t = if crate::vocabulary::is_protected(l) {
+                        &masked
+                    } else {
+                        &plain
+                    };
+                    Some((Label::new(l).ok()?, term(t, l)?.to_owned()))
+                })
                 .collect();
             want.sort();
             assert_eq!(KeywordLabeler.explain(text), want, "{text}");
@@ -330,6 +356,8 @@ mod tests {
         };
         assert!(!s("Iker loved the Sagrada Família in Barcelona").contains(&"family".into()));
         assert!(s("His family visited the Sagrada Família").contains(&"family".into()));
+        // General labels still match inside a name (SPEC-08 review K).
+        assert!(s("He was promoted to Territory Manager in 2024").contains(&"work".into()));
     }
 
     #[test]

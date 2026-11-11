@@ -145,3 +145,13 @@
 {"text": "Tengo dos opciones para el viaje a Lisboa", "labels": ["travel"], "lang": "es"}
 {"text": "Iker took a call from AWS support about the outage", "labels": ["work"], "lang": "en"}
 {"text": "Sus acciones en el equipo de diseño fueron muy valoradas", "labels": ["work"], "lang": "es"}
+{"text": "Aitor took four months of paternity leave when his younger son was born", "labels": ["family", "work"], "lang": "en"}
+{"text": "Ane se cogió la baja de maternidad en enero", "labels": ["family", "work"], "lang": "es"}
+{"text": "Aitor felt discouraged and overwhelmed after the reorganisation", "labels": ["mental"], "lang": "en"}
+{"text": "Iker is burned out after months of on-call weeks", "labels": ["mental", "work"], "lang": "en"}
+{"text": "Nora está agobiada con la apertura del estudio", "labels": ["mental", "projects"], "lang": "es"}
+{"text": "Mikel está desanimado desde el verano", "labels": ["mental"], "lang": "es"}
+{"text": "Aitor se ha quemado la mano en la barbacoa", "labels": [], "lang": "es"}
+{"text": "The team ran a stress test on the new cluster", "labels": ["work"], "lang": "en"}
+{"text": "He was promoted to Territory Manager for the Basque region", "labels": ["work"], "lang": "en"}
+{"text": "His professional background spans payments law and fintech operations", "labels": ["work"], "lang": "en"}
