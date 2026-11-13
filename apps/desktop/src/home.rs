@@ -48,6 +48,9 @@ pub struct Settings {
     pub lock_on_screen_lock: bool,
     /// Start the app at login.
     pub launch_at_login: bool,
+    /// Ask for the Mac password or Touch ID before unlocking from the Keychain (SPEC-09 §14).
+    /// Off by default.
+    pub require_device_auth: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +62,7 @@ impl Default for Settings {
             lock_on_sleep: a.lock_on_sleep,
             lock_on_screen_lock: a.lock_on_screen_lock,
             launch_at_login: false,
+            require_device_auth: false,
         }
     }
 }
@@ -236,7 +240,9 @@ mod tests {
             lock_on_sleep: false,
             lock_on_screen_lock: false,
             launch_at_login: true,
+            require_device_auth: true,
         };
+        assert!(!Settings::default().require_device_auth, "off by default");
         s.save(d.path()).expect("save");
         assert_eq!(Settings::load(d.path()), s);
         let m = std::fs::metadata(d.path().join("app.json"))

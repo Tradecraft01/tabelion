@@ -180,30 +180,51 @@ pub async fn decided(
 
 // ---- Record ----
 
-/// What kind of entry, as the record counts it.
+/// What kind of entry, as the record counts it (SPEC-09 §13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Context served (search, pack).
     Read,
-    /// Memory proposed or forgotten by an agent.
+    /// Memory saved, proposed or forgotten by an agent.
     Write,
     /// `log_action`.
     Action,
-    /// Refused.
-    Denied,
+    /// The owner said no: a request denied, or a call refused because they did.
+    DeniedByYou,
+    /// Refused automatically: no permission yet, locked, malformed, over a limit.
+    Refused,
+    /// The owner was asked and hasn't answered (`owner_away`).
+    Unanswered,
     /// Grant requested.
     Request,
-    /// The owner's decisions and edits.
-    Owner,
+    /// The owner added a memory (remember, import proposals).
+    Added,
+    /// The owner accepted a memory (or Tabelion placed one in quick setup).
+    Accepted,
+    /// The owner rejected a proposal.
+    Rejected,
+    /// The owner forgot a memory.
+    Forgot,
+    /// The owner's other decisions: grants, locks, policies, names.
+    Settings,
     /// Tabelion itself (session grants ending, genesis, keys).
     System,
 }
 
 fn kind(e: &LedgerEntry) -> Kind {
     match (e.actor.kind, e.op) {
-        (_, Op::AccessDenied) => Kind::Denied,
-        (ActorKind::Member, _) => Kind::Owner,
+        (_, Op::AccessDenied) => match tabelion_door::policy::refusal_of(&e.content_hash) {
+            Some((_, "owner_denied")) => Kind::DeniedByYou,
+            Some((_, "owner_away")) => Kind::Unanswered,
+            _ => Kind::Refused,
+        },
+        (ActorKind::Member, Op::GrantDenied) => Kind::DeniedByYou,
+        (ActorKind::Member, Op::MemoryProposed) => Kind::Added,
+        (ActorKind::Member, Op::MemoryAccepted) => Kind::Accepted,
+        (ActorKind::Member, Op::MemoryRejected) => Kind::Rejected,
+        (ActorKind::Member, Op::MemoryForgotten) => Kind::Forgot,
+        (ActorKind::Member, _) => Kind::Settings,
         (ActorKind::Agent, Op::ContextSearched | Op::ContextPackServed) => Kind::Read,
         (ActorKind::Agent, Op::ActionLogged) => Kind::Action,
         (ActorKind::Agent, Op::GrantRequested) => Kind::Request,
@@ -217,16 +238,28 @@ fn kind(e: &LedgerEntry) -> Kind {
 pub struct Counts {
     /// Context served.
     pub reads: u64,
-    /// Proposals and forgets by agents.
+    /// Saves, proposals and forgets by agents.
     pub writes: u64,
     /// Declared actions.
     pub actions: u64,
-    /// Refusals.
-    pub denied: u64,
+    /// Denied by you.
+    pub denied_by_you: u64,
+    /// Refused automatically (no permission yet, locked, …).
+    pub refused: u64,
+    /// Asked and not answered.
+    pub unanswered: u64,
     /// Grant requests.
     pub requests: u64,
-    /// Owner entries.
-    pub owner: u64,
+    /// The owner: memories added.
+    pub added: u64,
+    /// The owner: accepted.
+    pub accepted: u64,
+    /// The owner: rejected.
+    pub rejected: u64,
+    /// The owner: forgot.
+    pub forgot: u64,
+    /// The owner: settings and permissions.
+    pub settings: u64,
     /// System entries.
     pub system: u64,
 }
@@ -237,9 +270,15 @@ impl Counts {
             Kind::Read => self.reads += 1,
             Kind::Write => self.writes += 1,
             Kind::Action => self.actions += 1,
-            Kind::Denied => self.denied += 1,
+            Kind::DeniedByYou => self.denied_by_you += 1,
+            Kind::Refused => self.refused += 1,
+            Kind::Unanswered => self.unanswered += 1,
             Kind::Request => self.requests += 1,
-            Kind::Owner => self.owner += 1,
+            Kind::Added => self.added += 1,
+            Kind::Accepted => self.accepted += 1,
+            Kind::Rejected => self.rejected += 1,
+            Kind::Forgot => self.forgot += 1,
+            Kind::Settings => self.settings += 1,
             Kind::System => self.system += 1,
         }
     }
@@ -282,8 +321,8 @@ pub struct EntryView {
     pub ts: i64,
     /// Op name (`context_searched`, …).
     pub op: String,
-    /// How the record says it, when the op name isn't enough (ADR-0023).
-    pub what: Option<&'static str>,
+    /// What happened, in words (SPEC-09 §13); never memory text.
+    pub text: String,
     /// Counted as.
     pub kind: Kind,
     /// Object ids (UUIDs).
@@ -339,7 +378,11 @@ pub fn record(entries: &[LedgerEntry], cfg: &DoorConfig, now: i64, offset_min: i
         .filter(|e| e.ts >= since && e.op != Op::Genesis)
     {
         let k = kind(e);
-        week.add(k);
+        // A call refused because the owner said no follows their denial: the week counts the
+        // decision once (its row still shows the refusal).
+        if !(k == Kind::DeniedByYou && e.op == Op::AccessDenied) {
+            week.add(k);
+        }
         if e.actor.kind == ActorKind::Agent && e.actor.id != [0; 16] {
             agents.insert(e.actor.id);
         }
@@ -366,6 +409,131 @@ pub fn record(entries: &[LedgerEntry], cfg: &DoorConfig, now: i64, offset_min: i
     }
 }
 
+/// A duration in words ("10 minutes", "1 hour", "3 days").
+fn duration(secs: u64) -> String {
+    let (n, unit) = match secs {
+        s if s < 3_600 => ((s + 30) / 60, "minute"),
+        s if s < 86_400 => ((s + 1_800) / 3_600, "hour"),
+        s => ((s + 43_200) / 86_400, "day"),
+    };
+    let n = n.max(1);
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// What a grant lets its agent do, in words ("read contact", "read and save food, travel").
+fn grant_words(g: &Grant) -> String {
+    let mut verbs = Vec::new();
+    if g.ops.read {
+        verbs.push("read");
+    }
+    if g.ops.write {
+        verbs.push("save");
+    }
+    if g.ops.act {
+        verbs.push("log actions on");
+    }
+    let labels: Vec<&str> = g.labels.iter().map(Label::as_str).collect();
+    let labels = if labels.len() == tabelion_core::vocabulary::CANONICAL.len() {
+        "any label".to_owned()
+    } else {
+        labels.join(", ")
+    };
+    format!("{} {labels}", verbs.join(" and "))
+}
+
+/// One entry in words (SPEC-09 §13): ids, labels, agents and durations only, never content.
+fn describe(e: &LedgerEntry, st: Option<&SpaceState>, names: &BTreeMap<AgentId, String>) -> String {
+    let grant = |e: &LedgerEntry| {
+        let id = e.objects().first()?;
+        st?.grants
+            .get(&GrantId::from_uuid(uuid::Uuid::from_bytes(*id)))
+            .cloned()
+    };
+    let n = e.objects().len();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match (e.actor.kind, e.op) {
+        (ActorKind::Member, Op::GrantIssued) => match grant(e) {
+            Some(g) => {
+                let who = agent_name(names, &g.agent_id);
+                let span = if g.scope == GrantScope::Session {
+                    "once (until it disconnects)".to_owned()
+                } else if g.ttl_secs >= tabelion_door::requests::ALWAYS_TTL_SECS {
+                    "until you revoke it".to_owned()
+                } else {
+                    format!("for {}", duration(g.ttl_secs))
+                };
+                format!("Allowed {who} to {} {span}", grant_words(&g))
+            }
+            None => "Allowed an agent".into(),
+        },
+        (ActorKind::Member, Op::GrantDenied) => "Denied a request".into(),
+        (_, Op::GrantRevoked) => match grant(e) {
+            Some(g) if e.actor.kind == ActorKind::System => format!(
+                "Ended {}'s “allow once” access",
+                agent_name(names, &g.agent_id)
+            ),
+            Some(g) => format!(
+                "Revoked {}'s access to {}",
+                agent_name(names, &g.agent_id),
+                grant_words(&g)
+            ),
+            None => "Revoked a grant".into(),
+        },
+        (_, Op::AccessDenied) => match tabelion_door::policy::refusal_of(&e.content_hash) {
+            Some((_, "owner_denied")) => "Refused: you said no".into(),
+            Some((_, "owner_away")) => "Asked you; no answer yet".into(),
+            Some((_, "locked")) => "Refused: Tabelion was locked".into(),
+            Some((
+                _,
+                "unknown_agent" | "no_grant" | "op_not_granted" | "label_not_granted"
+                | "grant_expired" | "not_in_scope",
+            )) => "Refused automatically: no permission yet".into(),
+            Some((_, "rate_limited" | "count_exhausted")) => "Refused: over its limit".into(),
+            Some((_, "save_refused")) => "Not saved: not a fact about you it may store".into(),
+            Some((_, "daemon_restarted")) => "Interrupted: Tabelion restarted".into(),
+            Some((_, r)) => format!("Refused ({})", r.replace('_', " ")),
+            None => "Refused".into(),
+        },
+        (ActorKind::Agent, Op::ContextSearched) => {
+            format!("Searched: {} shown", plural(n, "memory", "memories"))
+        }
+        (ActorKind::Agent, Op::ContextPackServed) => {
+            format!("Read a context pack: {}", plural(n, "memory", "memories"))
+        }
+        (ActorKind::Agent, Op::GrantRequested) => "Asked for access".into(),
+        (ActorKind::Agent, Op::ActionLogged) => "Logged an action".into(),
+        (ActorKind::Agent, Op::ForgetProposed) => "Asked to forget a memory".into(),
+        (ActorKind::Agent, Op::MemoryForgotten) => "Forgot a memory it saved".into(),
+        (ActorKind::System, Op::MemoryAccepted) => "Kept what an agent saved".into(),
+        (ActorKind::Member, Op::MemoryProposed) => "Added a memory".into(),
+        (ActorKind::Member, Op::MemoryAccepted) if e.via() == Some(tabelion_ledger::Via::Quick) => {
+            "Placed by Tabelion (quick setup)".into()
+        }
+        (ActorKind::Member, Op::MemoryAccepted) => "Accepted a memory".into(),
+        (ActorKind::Member, Op::MemoryRejected) => "Rejected a proposal".into(),
+        (ActorKind::Member, Op::MemoryForgotten) => "Forgot a memory".into(),
+        (ActorKind::Member, Op::PolicySet) => "Changed a setting".into(),
+        (ActorKind::System, Op::Locked) => "Locked automatically".into(),
+        (_, Op::Locked) => "Locked Tabelion".into(),
+        (_, Op::Unlocked) => "Unlocked Tabelion".into(),
+        (_, Op::AttributionSet) => "Decided whose an imported source is".into(),
+        (_, Op::AttributionCleared) => "Cleared the import decisions".into(),
+        (_, Op::RejectionsCleared) => "Cleared rejected texts".into(),
+        (_, Op::RequestSuperseded) => "A newer request replaced an older one".into(),
+        _ => what(e).map_or_else(
+            || {
+                let o = e.op.name().replace('_', " ");
+                let mut c = o.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default()
+            },
+            str::to_owned,
+        ),
+    }
+}
+
 /// The record's words for ops whose name says too little (ADR-0023).
 fn what(e: &LedgerEntry) -> Option<&'static str> {
     match (e.actor.kind, e.op) {
@@ -384,6 +552,7 @@ fn what(e: &LedgerEntry) -> Option<&'static str> {
 pub fn entries(
     entries: &[LedgerEntry],
     cfg: &DoorConfig,
+    st: Option<&SpaceState>,
     actor_key: &str,
     day: &str,
     offset_min: i32,
@@ -397,7 +566,7 @@ pub fn entries(
             seq: e.seq,
             ts: e.ts,
             op: e.op.name(),
-            what: what(e),
+            text: describe(e, st, &names),
             kind: kind(e),
             objects: e
                 .objects()
@@ -940,7 +1109,7 @@ mod tests {
         assert_eq!(kind(&held), Kind::Write);
         let names = entry(ActorKind::Member, Op::OwnerNamesSet, 2, vec![VIA_APP_ID]);
         assert_eq!(what(&names), Some("changed your names"));
-        assert_eq!(kind(&names), Kind::Owner);
+        assert_eq!(kind(&names), Kind::Settings);
         let saved = entry(ActorKind::Agent, Op::MemoryProposed, 3, vec![[1; 16]]);
         assert_eq!(what(&saved), Some("saved a fact"));
         let placed = entry(
@@ -952,5 +1121,45 @@ mod tests {
         assert_eq!(what(&placed), Some("placed by Tabelion (quick setup)"));
         let own = entry(ActorKind::Member, Op::MemoryProposed, 5, vec![[1; 16]]);
         assert_eq!(what(&own), None);
+    }
+
+    #[test]
+    fn denied_by_you_refused_and_unanswered_are_told_apart() {
+        let refusal = |reason: &str| {
+            let mut e = entry(ActorKind::Agent, Op::AccessDenied, 1, vec![]);
+            e.content_hash = tabelion_door::policy::refusal_hash("search_context", reason);
+            e
+        };
+        assert_eq!(kind(&refusal("no_grant")), Kind::Refused);
+        assert_eq!(kind(&refusal("locked")), Kind::Refused);
+        assert_eq!(kind(&refusal("owner_away")), Kind::Unanswered);
+        assert_eq!(kind(&refusal("owner_denied")), Kind::DeniedByYou);
+        assert_eq!(
+            kind(&entry(ActorKind::Member, Op::GrantDenied, 1, vec![])),
+            Kind::DeniedByYou
+        );
+        assert_eq!(
+            describe(&refusal("owner_away"), None, &BTreeMap::new()),
+            "Asked you; no answer yet"
+        );
+        // One denial with its blocked call counts once in the week.
+        let now = 10 * DAY_MS;
+        let mut d = entry(ActorKind::Member, Op::GrantDenied, now - 1, vec![]);
+        d.seq = 2;
+        let mut r = refusal("owner_denied");
+        r.ts = now - 1;
+        let v = record(&[d, r], &DoorConfig::default(), now, 0);
+        assert_eq!(v.week.denied_by_you, 1);
+        for (op, k) in [
+            (Op::MemoryAccepted, Kind::Accepted),
+            (Op::MemoryRejected, Kind::Rejected),
+            (Op::MemoryForgotten, Kind::Forgot),
+            (Op::PolicySet, Kind::Settings),
+        ] {
+            assert_eq!(kind(&entry(ActorKind::Member, op, 1, vec![])), k);
+        }
+        assert_eq!(duration(600), "10 minutes");
+        assert_eq!(duration(3_600), "1 hour");
+        assert_eq!(duration(3 * 86_400), "3 days");
     }
 }

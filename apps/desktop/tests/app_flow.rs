@@ -287,24 +287,55 @@ async fn day_two_request_prompt_allow_search_record() {
     let (rec, _) = record_of(&h, &s).await;
     assert_eq!(rec.agents, 1);
     assert_eq!(rec.week.reads, 1);
-    assert_eq!(rec.week.denied, 1);
+    assert_eq!(
+        (
+            rec.week.refused,
+            rec.week.denied_by_you,
+            rec.week.unanswered
+        ),
+        (1, 0, 0),
+        "refused automatically: no permission yet"
+    );
     assert_eq!(rec.week.requests, 1);
-    assert!(rec.week.owner >= 1, "the owner's approval is an entry");
+    assert!(rec.week.settings >= 1, "the owner's approval is an entry");
     let row = rec
         .rows
         .iter()
         .find(|r| r.actor == "claude-desktop")
         .expect("agent row");
-    assert_eq!((row.counts.reads, row.counts.denied), (1, 1));
-    // No memory text anywhere in the record view or its entries.
+    assert_eq!((row.counts.reads, row.counts.refused), (1, 1));
+    // No memory text anywhere in the record view or its entries; entries say it in words.
     let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
     let (_, entries) = record_of(&h, &s).await;
-    let detail = views::entries(&entries, &cfg, &row.actor_key, &row.day, 0);
+    let v = s.reader().await.expect("reader");
+    let st = v.state(&views::space(&cfg, &v));
+    let detail = views::entries(&entries, &cfg, st, &row.actor_key, &row.day, 0);
     assert_eq!(
         detail.len() as u64,
-        row.counts.reads + row.counts.denied + row.counts.requests
+        row.counts.reads + row.counts.refused + row.counts.requests
     );
-    let all = serde_json::to_string(&(&rec, &detail)).expect("json");
+    let said: Vec<&str> = detail.iter().map(|e| e.text.as_str()).collect();
+    assert!(
+        said.contains(&"Refused automatically: no permission yet")
+            && said.contains(&"Searched: 1 memory shown")
+            && said.contains(&"Asked for access"),
+        "{said:?}"
+    );
+    let mine = rec
+        .rows
+        .iter()
+        .find(|r| r.actor == "You")
+        .expect("owner row");
+    let owner_detail = views::entries(&entries, &cfg, st, &mine.actor_key, &mine.day, 0);
+    assert!(
+        owner_detail
+            .iter()
+            .any(|e| e.text == "Allowed claude-desktop to read contact for 10 minutes"),
+        "{:?}",
+        owner_detail.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+    drop(v);
+    let all = serde_json::to_string(&(&rec, &detail, &owner_detail)).expect("json");
     for needle in ["Ana", "600 123", "phone", "to text"] {
         assert!(!all.contains(needle), "record leaks {needle:?}");
     }
@@ -402,7 +433,7 @@ async fn lock_fails_door_calls_closed_and_records_them() {
         );
     }
     let (after, _) = record_of(&h, &s).await;
-    assert_eq!(after.week.denied, before.week.denied + 2);
+    assert_eq!(after.week.refused, before.week.refused + 2);
     assert_eq!(
         after.week.requests, before.week.requests,
         "no request while locked"

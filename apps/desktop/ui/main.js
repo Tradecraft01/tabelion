@@ -177,26 +177,28 @@ async function record() {
   const hero = h("div", { class: "hero" }, "This week: ",
     h("b", {}, n(r.agents, "agent", "agents")), ", ",
     h("b", {}, n(w.reads, "read", "reads")), ", ",
-    h("b", {}, n(w.actions, "action", "actions")), ", ",
-    h("b", {}, `${w.denied} denied`), ".");
+    h("b", {}, n(w.actions, "action", "actions")), ".");
+  const refusals = h("p", { class: "muted" },
+    `${w.denied_by_you} denied by you · ${w.refused} refused automatically (no permission yet) · ${w.unanswered} unanswered`);
   const rows = r.rows.map((row) => {
     const tr = h("tr", { class: "click", title: "Show entries" },
       h("td", {}, row.day), h("td", {}, row.actor),
       h("td", { class: "n" }, row.counts.reads), h("td", { class: "n" }, row.counts.writes),
       h("td", { class: "n" }, row.counts.actions), h("td", { class: "n" }, row.counts.requests),
-      h("td", { class: "n" }, row.counts.denied),
-      h("td", { class: "n" }, row.counts.owner + row.counts.system));
+      h("td", { class: "n" }, row.counts.denied_by_you), h("td", { class: "n" }, row.counts.refused),
+      h("td", { class: "n" }, row.counts.unanswered),
+      h("td", {}, doneText(row.counts)));
     tr.addEventListener("click", async () => {
       const es = await invoke("record_entries", { actorKey: row.actor_key, day: row.day, offsetMin: tz() });
       clear(detail, h("h2", {}, `${row.actor} · ${row.day}`),
         h("div", { class: "card" }, h("table", {},
-          h("tr", {}, h("th", {}, "#"), h("th", {}, "Time"), h("th", {}, "What"), h("th", {}, "Objects")),
+          h("tr", {}, h("th", {}, "Time"), h("th", {}, "What happened"), h("th", { class: "muted" }, "Ids"), h("th", { class: "muted" }, "#")),
           es.map((e) => h("tr", {},
-            h("td", { class: "mono" }, e.seq),
             h("td", {}, new Date(e.ts).toLocaleTimeString(), e.clock_adjusted ? h("span", { class: "muted", title: "Clock adjusted: the writer raised the time to keep the record in order" }, " ⟳") : null),
-            h("td", {}, e.what || e.op.replaceAll("_", " ")),
-            h("td", {}, e.objects.length ? e.objects.map((id) =>
-              h("button", { class: "link mono", title: "Open if it is a memory", onclick: () => openMemory(id) }, id.slice(0, 8))) : h("span", { class: "muted" }, "—")))))),
+            h("td", { title: e.op }, e.text),
+            h("td", { class: "small" }, e.objects.length ? e.objects.map((id) =>
+              h("button", { class: "link mono", title: "Open if it is a memory", onclick: () => openMemory(id) }, id.slice(0, 8))) : h("span", { class: "muted" }, "—")),
+            h("td", { class: "mono muted small" }, e.seq))))),
         h("p", { class: "muted small" }, "The record holds ids, operations and times. Memory text is never in it; open a memory to read it."));
       detail.scrollIntoView({ behavior: "smooth", block: "start" });
     });
@@ -217,15 +219,29 @@ async function record() {
           if (p) toast(`Exported to ${p} (with its public key beside it)`);
         } }, "Export…"))),
     hero,
+    refusals,
     h("p", { class: "muted" }, `Every call through the door, signed and chained. ${r.total_entries} entries in all.`),
     firstShared(shared),
     r.rows.length
       ? h("div", { class: "card" }, h("table", {},
           h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", { class: "n" }, "Reads"), h("th", { class: "n" }, "Writes"),
-            h("th", { class: "n" }, "Actions"), h("th", { class: "n" }, "Requests"), h("th", { class: "n" }, "Denied"), h("th", { class: "n" }, "Other")),
+            h("th", { class: "n" }, "Actions"), h("th", { class: "n" }, "Requests"),
+            h("th", { class: "n", title: "You said no" }, "Denied by you"),
+            h("th", { class: "n", title: "No permission yet, locked, or over a limit" }, "Refused"),
+            h("th", { class: "n", title: "You were asked and haven't answered" }, "Unanswered"),
+            h("th", {}, "Done")),
           rows))
       : h("p", { class: "muted" }, "Nothing recorded this week."),
     detail);
+}
+
+// What the owner (or Tabelion) did that day, in words, instead of an "Other" count.
+function doneText(c) {
+  const parts = [
+    c.added && `${c.added} added`, c.accepted && `${c.accepted} accepted`, c.rejected && `${c.rejected} rejected`,
+    c.forgot && `${c.forgot} forgot`, c.settings && `${c.settings} settings`, c.system && `${c.system} by Tabelion`,
+  ].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "";
 }
 
 async function openMemory(id) {
@@ -636,16 +652,18 @@ async function settings() {
       check("lock_on_screen_lock", "Lock when the screen locks"),
       h("p", { class: "muted small", style: "margin:6px 0 0" }, "While locked, every agent call is refused and recorded.")),
     h("h2", {}, "Start"),
-    h("div", { class: "card" }, check("launch_at_login", "Open Tabelion at login")),
+    h("div", { class: "card" }, check("launch_at_login", "Open Tabelion at login"),
+      check("require_device_auth", "Ask for my Mac password or Touch ID to unlock"),
+      h("p", { class: "muted small", style: "margin:6px 0 0" }, "Off by default: Tabelion then unlocks from your Keychain on its own. Typing your passphrase is always enough.")),
     h("h2", {}, "Redaction"),
     h("div", { class: "card" },
       s.shown_in ? [
         h("p", { class: "muted small" }, "Show emails and phone numbers to agents in memories labelled:"),
         h("div", { class: "row wrap" }, s.shown_in.choices.map((l) => h("label", { class: "row" },
           shownBox(l, s.shown_in.shown.includes(l)), l))),
-        h("p", { class: "muted small", style: "margin:6px 0 10px" }, "Protected labels (health, mental, legal, finance, family, minor, pii, credentials) always hide them unless a grant includes pii. IBANs are always hidden."),
+        h("p", { class: "muted small", style: "margin:6px 0 10px" }, "In sensitive memories (health, mental, legal, finance, family, minor, pii, credentials) they are always hidden, unless you have let that agent see personal identifiers. Bank account numbers are always hidden."),
       ] : null,
-      h("p", { class: "muted small" }, "These strings are replaced in everything served to agents, as IBANs are, unless a grant includes the pii label."),
+      h("p", { class: "muted small" }, "These words are blanked out in everything agents are shown, like bank account numbers, unless you have let that agent see personal identifiers."),
       redaction,
       h("div", { class: "row", style: "margin-top:8px" }, h("button", { onclick: async () => {
         const shown = s.shown_in ? [...document.querySelectorAll("input[data-shown]")].filter((b) => b.checked).map((b) => b.dataset.shown) : null;

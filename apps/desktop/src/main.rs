@@ -262,6 +262,14 @@ async fn unlock_all(app: &AppHandle, passphrase: Option<String>) -> Result<(), E
     match passphrase.as_deref() {
         Some(p) => s.with_passphrase(p)?,
         None => {
+            // Optional (off by default): the Mac password or Touch ID before the Keychain.
+            if home::Settings::load(&core.home).require_device_auth
+                && !tabelion_desktop::device_auth::confirm("unlock Tabelion").await
+            {
+                return Err(Error::Unlock(
+                    "Unlock was not confirmed. Try again, or enter your passphrase.".into(),
+                ));
+            }
             if !(s.try_keychain()? || s.try_environment()?) {
                 return Err(Error::Unlock(
                     "Enter your passphrase to unlock Tabelion.".into(),
@@ -412,7 +420,11 @@ async fn record_entries(
 ) -> Res<Vec<views::EntryView>> {
     let (entries, _) = chain(&core).await.map_err(msg)?;
     let cfg = home::door_config(&core.home).map_err(msg)?;
-    Ok(views::entries(&entries, &cfg, &actor_key, &day, offset_min))
+    let v = reader(&core).await.map_err(msg)?;
+    let st = v.state(&views::space(&cfg, &v));
+    Ok(views::entries(
+        &entries, &cfg, st, &actor_key, &day, offset_min,
+    ))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -773,14 +785,9 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, e| {
             let app = app.clone();
             match e.id.as_ref() {
-                "requests" => {
-                    let has = !m(&app.state::<Core>().pending).is_empty();
-                    if has {
-                        show_prompt(&app);
-                    } else {
-                        open_main(&app, "requests");
-                    }
-                }
+                // Always the main window's Requests screen, even with a prompt open (SPEC-09
+                // §14): the prompt stays where it is; the list is where every request waits.
+                "requests" => open_main(&app, "requests"),
                 "lock" => {
                     tauri::async_runtime::spawn(async move {
                         let core = app.state::<Core>();

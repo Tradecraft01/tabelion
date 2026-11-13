@@ -78,7 +78,12 @@ else
 fi
 
 rm -f "$DMG"
-hdiutil create -volname Tabelion -srcfolder "$APP" -ov -format UDZO "$DMG"
+# The window shows the app beside an Applications shortcut: drag one onto the other.
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname Tabelion -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 
 if [[ -n "$IDENTITY" ]]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"

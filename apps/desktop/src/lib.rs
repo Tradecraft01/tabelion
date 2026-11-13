@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
+pub mod device_auth;
 pub mod home;
 /// Presence (idle, sleep, screen lock) and the auto-lock settings, shared with the daemon.
 pub use tabelion_door::presence as idle;
