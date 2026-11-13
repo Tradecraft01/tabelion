@@ -119,6 +119,14 @@ After `owner_away` Claude Desktop showed the call as "Failed", called `request_g
 ### 8. First run in the app
 On first launch with no Tabelion home: choose a passphrase (or Keychain only), show the recovery code and require typing two of its words back, connect detected clients (Claude Desktop, Cursor) with one click each using the existing `--install` logic, then offer the import wizard. `tabelion init` and the CLI path remain. QUICKSTART is rewritten around the app; the terminal becomes the alternative.
 
+### 8b. Additions from the owner's tests (2026-11-13)
+1. **First run, no terminal:** passphrase or Keychain only; the recovery code with two of its words typed back; "What should agents call you?" (the owner's stored names, §7); detected clients (Claude Desktop, Cursor, Claude Code) connected with one click each.
+2. **After connecting a client:** a step "Make <client> check Tabelion first": the instruction (§11) with a Copy button and where to paste it; for Claude Code, an offer to write the rule. Then an optional step, "Recommended: turn off <client>'s built-in memory", with one line on why and where the setting is. Measured: with the instruction, 3 of 3 questions went to Tabelion first; without it, 0 of 3.
+3. **Clean uninstall from the app** (share-bar item 9): removes the login item, the client config entries and any rule Tabelion wrote, then offers to keep the data folder or destroy it. Data is never destroyed without a typed confirmation.
+4. **"Whose is this?" in the wizard:** sources that may be about someone else are decided in the app (me / another person / role-play), never by sending the owner to the terminal.
+5. **"Not sensitive" never ends in Deny:** when relabelling leaves nothing protected to approve, the request is replaced (the superseded-request mechanism, ADR-0019) by one for the fact's new label, or the call completes if the agent already holds that label. The owner never presses Deny after saying something is fine.
+6. **Standing permission for protected labels**, settings only, renewed every 90 days, as §9 says.
+
 ### 9. Standing permissions for protected labels (settings only)
 Agents screen → an agent → "Always allow" per protected label, behind a confirmation that names the label and the agent. Such a grant expires after 90 days; 7 days before, the app asks "Keep it?" once. Never offered in the prompt. PROTECTED-LABELS.md rule 1 is reworded: "never in a standing grant by default; the owner may add one per agent and label from settings, renewed every 90 days."
 
