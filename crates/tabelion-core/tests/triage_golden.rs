@@ -1,7 +1,9 @@
 //! SPEC-09 "Fixtures and CI": the triage golden on `memories_shape_v2`. Every candidate the
-//! heuristic extractor gives has an expected group (`locked`, `ready`, `ask`, or `skipped` for
-//! a likely duplicate earlier in the file), with the rule veto, the document subject treated as
-//! the owner and other named people with a job asked about first, as `import --dry-run` does.
+//! heuristic extractor gives has an expected group (`locked`, `ready`, `ask` with its default
+//! choice, `set_aside` for summaries of past chats, or `skipped` for a likely duplicate earlier
+//! in the file that adds nothing), with the rule veto, the document subject treated as the
+//! owner and other named people with a job asked about first, as `import --dry-run` does. A
+//! promotion is never parked as a duplicate of the old title: it is `ask/replace`.
 //! No golden fact is sensitive and Ready. The golden was read line by line before it was
 //! frozen; regenerate it only on purpose:
 //! `TABELION_BLESS=1 cargo test -p tabelion-core --test triage_golden` (then review the diff).
@@ -13,9 +15,9 @@ use tabelion_core::import::attribution::memories_others;
 use tabelion_core::import::extract2::{memory_candidates_counted, Drops, HeuristicExtractor};
 use tabelion_core::import::gate::Doc;
 use tabelion_core::import::sensitivity::SensitiveLabeler;
-use tabelion_core::import::triage::{place, RuleVeto};
+use tabelion_core::import::triage::{place, Flag, RuleVeto, Suggest};
 use tabelion_core::import::v2::MemoryFile;
-use tabelion_core::import::{normalize, Likely, LikelyIndex};
+use tabelion_core::import::{adds_content, normalize, Likely, LikelyIndex};
 
 const RAW: &str = include_str!("fixtures/import/memories_shape_v2.json");
 const GOLDEN: &str = "tests/fixtures/import/memories_shape_v2.triage.json";
@@ -42,20 +44,30 @@ fn groups() -> BTreeMap<String, String> {
             .expect("extract");
     let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
     let others = memories_others(&texts);
-    let mut earlier: LikelyIndex<usize> = LikelyIndex::new();
+    let mut earlier: LikelyIndex<String> = LikelyIndex::new();
     let mut seen = std::collections::HashSet::new();
     let mut out = BTreeMap::new();
     for (i, c) in cands.iter().enumerate() {
         let exact = !seen.insert(normalize(&c.text));
-        let likely = earlier.first_then_push(i, &c.text);
-        let skip = exact || matches!(likely, Some((Likely::Duplicate, _)));
-        let conflict = matches!(likely, Some((Likely::Conflict, _)));
+        let likely = earlier.first_then_push(c.text.clone(), &c.text);
+        let (skip, flag) = match likely {
+            Some((Likely::Duplicate, old)) if adds_content(&c.text, &old) => (exact, Flag::Update),
+            Some((Likely::Duplicate, _)) => (true, Flag::None),
+            Some((Likely::Conflict, _)) => (exact, Flag::Conflict),
+            None => (exact, Flag::None),
+        };
         let asked = others[i]
             .as_ref()
             .map(|n| format!("about {n}, who has a job of their own"));
-        let g = place(c, skip, conflict, asked.as_deref(), &RuleVeto, &owner)
-            .map_or("skipped", |p| p.group.as_str());
-        out.insert(c.text.clone(), g.to_owned());
+        let g = place(c, skip, flag, asked.as_deref(), &RuleVeto, &owner).map_or_else(
+            || "skipped".to_owned(),
+            |p| match p.suggest {
+                Suggest::None => p.group.as_str().to_owned(),
+                Suggest::Delete => format!("{}/delete", p.group.as_str()),
+                Suggest::Replace => format!("{}/replace", p.group.as_str()),
+            },
+        );
+        out.insert(c.text.clone(), g);
     }
     out
 }
@@ -65,7 +77,7 @@ fn memories_shape_v2_triage_matches_the_golden() {
     let got = groups();
     if std::env::var_os("TABELION_BLESS").is_some() {
         let v = json!({
-            "_note": "SPEC-09 §1: expected triage group per candidate of memories_shape_v2.json (heuristic extractor, rule veto). Reviewed by hand; see tests/triage_golden.rs.",
+            "_note": "SPEC-09 §1: expected triage group (and default choice) per candidate of memories_shape_v2.json (heuristic extractor, rule veto). Reviewed by hand; see tests/triage_golden.rs.",
             "groups": got,
         });
         std::fs::write(
@@ -108,12 +120,24 @@ fn memories_shape_v2_triage_matches_the_golden() {
             assert_ne!(got.get(t).map(String::as_str), Some("ready"), "{t}");
         }
     }
-    let n = |g: &str| got.values().filter(|x| *x == g).count();
+    // Owner's decision (2026-11-13): a promotion is an update, never a skipped duplicate; a
+    // shorter repeat that adds nothing is skipped.
+    assert_eq!(
+        got["Aitor was promoted to Lead Data Engineer in 2024"],
+        "ask/replace"
+    );
+    assert_eq!(got["Aitor joined the company in 2021"], "skipped");
+    let n = |g: &str| {
+        got.values()
+            .filter(|x| x.split('/').next() == Some(g))
+            .count()
+    };
     println!(
-        "locked {}, ready {}, ask {}, skipped {}",
+        "locked {}, ready {}, ask {}, set aside {}, skipped {}",
         n("locked"),
         n("ready"),
         n("ask"),
+        n("set_aside"),
         n("skipped")
     );
 }

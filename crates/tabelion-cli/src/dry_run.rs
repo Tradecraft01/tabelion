@@ -13,8 +13,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tabelion_core::import::extract2::Drops;
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
-use tabelion_core::import::triage::{place, Group, Placement, Veto};
-use tabelion_core::import::{normalize, Candidate, Labeler, Likely, LikelyIndex};
+use tabelion_core::import::triage::{place, Flag, Group, Placement, Suggest, Veto};
+use tabelion_core::import::{adds_content, normalize, Candidate, Labeler, Likely, LikelyIndex};
 use tabelion_core::MemoryStatus;
 
 use crate::ui::{clean, dim, short, yellow};
@@ -51,8 +51,10 @@ pub enum Dup {
     None,
     /// Same text after normalising: a real import drops it.
     Exact(String),
-    /// Probably the same fact in other words: proposed, flagged, listed last.
+    /// Probably the same fact in other words, adding nothing: skipped silently.
     Likely(String),
+    /// A likely duplicate that adds content (a new role, a date, a number): "update?".
+    Update(String),
     /// The same fact with a different number or a negation: proposed, flagged, listed last.
     Conflict(String),
 }
@@ -62,8 +64,8 @@ pub enum Dup {
 /// ChatGPT). Indexed ([`LikelyIndex`]), so thousands of candidates stay fast.
 pub struct Classifier {
     exact: HashMap<String, String>,
-    known: LikelyIndex<String>,
-    earlier: LikelyIndex<String>,
+    known: LikelyIndex<(String, String)>,
+    earlier: LikelyIndex<(String, String)>,
 }
 
 impl Classifier {
@@ -78,7 +80,7 @@ impl Classifier {
             c.exact
                 .entry(normalize(&k.text))
                 .or_insert_with(|| k.name());
-            c.known.push(k.name(), &k.text);
+            c.known.push((k.name(), k.text.clone()), &k.text);
         }
         c
     }
@@ -86,16 +88,21 @@ impl Classifier {
     /// The flag of the next candidate, which then counts as "earlier" for the ones after it.
     pub fn next(&mut self, text: &str) -> Dup {
         let head: String = text.chars().take(40).collect();
-        let earlier = self
-            .earlier
-            .first_then_push(format!("this import: \"{}…\"", clean(&head)), text);
+        let earlier = self.earlier.first_then_push(
+            (
+                format!("this import: \"{}…\"", clean(&head)),
+                text.to_owned(),
+            ),
+            text,
+        );
         if let Some(name) = self.exact.get(&normalize(text)) {
             return Dup::Exact(name.clone());
         }
         match self.known.first(text).or(earlier) {
             None => Dup::None,
-            Some((Likely::Duplicate, who)) => Dup::Likely(who),
-            Some((Likely::Conflict, who)) => Dup::Conflict(who),
+            Some((Likely::Duplicate, (who, old))) if adds_content(text, &old) => Dup::Update(who),
+            Some((Likely::Duplicate, (who, _))) => Dup::Likely(who),
+            Some((Likely::Conflict, (who, _))) => Dup::Conflict(who),
         }
     }
 }
@@ -119,8 +126,9 @@ fn section(r: &Row<'_>) -> (usize, &'static str) {
             Group::Locked => (0, "locked"),
             Group::Ready => (1, "ready"),
             Group::Ask => (2, "ask"),
+            Group::SetAside => (3, "set aside"),
         },
-        None => (3, "skipped"),
+        None => (4, "skipped"),
     }
 }
 
@@ -146,8 +154,12 @@ pub fn render(
             let rejected = rejected.get(i).copied().unwrap_or(false);
             let asked = asked.get(i).and_then(|a| a.as_deref());
             let skip = rejected || matches!(dup, Dup::Exact(_) | Dup::Likely(_));
-            let conflict = matches!(dup, Dup::Conflict(_));
-            let placed = place(c, skip, conflict, asked, veto, treated_as_you);
+            let flag = match dup {
+                Dup::Conflict(_) => Flag::Conflict,
+                Dup::Update(_) => Flag::Update,
+                _ => Flag::None,
+            };
+            let placed = place(c, skip, flag, asked, veto, treated_as_you);
             Row {
                 c,
                 why: SensitiveLabeler
@@ -190,7 +202,8 @@ pub fn render(
         let flag = match &r.dup {
             Dup::None => String::new(),
             Dup::Exact(id) => format!("  [duplicate of {id}: dropped]"),
-            Dup::Likely(id) => format!("  [likely duplicate of {id}]"),
+            Dup::Likely(id) => format!("  [likely duplicate of {id}, adds nothing]"),
+            Dup::Update(id) => format!("  [updates {id}]"),
             Dup::Conflict(id) => format!("  [conflicts with {id}]"),
         };
         let note =
@@ -218,10 +231,10 @@ pub fn render(
             here = format!(
                 "  → {}{}",
                 clean(&p.why.join("; ")),
-                if p.default_delete {
-                    " (default: delete)"
-                } else {
-                    ""
+                match p.suggest {
+                    Suggest::Delete => " (default: delete)",
+                    Suggest::Replace => " (default: replace; or keep both, keep old)",
+                    Suggest::None => "",
                 }
             );
         }
@@ -244,6 +257,7 @@ pub fn render(
     let count = |f: fn(&Dup) -> bool| rows.iter().filter(|r| f(&r.dup)).count();
     let exact = count(|d| matches!(d, Dup::Exact(_)));
     let likely = count(|d| matches!(d, Dup::Likely(_)));
+    let updates = count(|d| matches!(d, Dup::Update(_)));
     let conflicts = count(|d| matches!(d, Dup::Conflict(_)));
     let rej = rows.iter().filter(|r| r.rejected).count();
     let mut labels: BTreeMap<String, usize> = BTreeMap::new();
@@ -263,10 +277,11 @@ pub fn render(
             .filter(|r| r.placed.as_ref().is_some_and(|p| p.group == g))
             .count()
     };
-    let (locked, ready, ask) = (
+    let (locked, ready, ask, aside) = (
         in_group(Group::Locked),
         in_group(Group::Ready),
         in_group(Group::Ask),
+        in_group(Group::SetAside),
     );
     let skipped = rows.iter().filter(|r| r.placed.is_none()).count();
     let asked_n = rows.iter().filter(|r| r.asked.is_some()).count();
@@ -327,7 +342,7 @@ pub fn render(
         }
     ));
     out.push_str(&format!(
-        "Duplicates: {exact} exact (dropped), {likely} likely, {conflicts} conflicts; {repeats} repeated in the export.\n"
+        "Duplicates: {exact} exact (dropped), {likely} likely adding nothing (skipped), {updates} updates, {conflicts} conflicts; {repeats} repeated in the export.\n"
     ));
     out.push_str(&format!("Rejected before: {rej} (skipped).\n"));
     out.push_str(&format!(
@@ -355,14 +370,15 @@ pub fn render(
                 .join(", ")
         ));
     }
+    // Questions are Ask facts; set-aside summaries are not questions (owner's decision).
     let placed = locked + ready + ask;
     out.push_str(&format!(
-        "Veto: {}. Ask rate: {} % of non-duplicate facts (target ≤ 20 %).\n",
+        "Veto: {}. Ask rate: {} % of {placed} non-duplicate facts, summaries set aside not counted (target ≤ 20 %).\n",
         clean(&veto.name()),
         (ask * 100).checked_div(placed).unwrap_or(0)
     ));
     out.push_str(&format!(
-        "locked {locked}, ready {ready}, ask {ask}, skipped {skipped}\n"
+        "locked {locked}, ready {ready}, ask {ask}, set aside {aside}, skipped {skipped}\n"
     ));
     if asked_n > 0 {
         out.push_str(&format!(

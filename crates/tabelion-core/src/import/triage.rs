@@ -6,11 +6,16 @@
 //! - **Ready**: at least one general label, no protected label, confidence ≥ 0.6, not
 //!   `[long]`, not `[narrative]`, no duplicate or conflict flag, about the owner, and the veto
 //!   agrees it is harmless. Accepted automatically.
-//! - **Ask**: everything else.
+//! - **Ask**: everything else that is not set aside.
+//! - **Set aside**: summaries of past chats (`[narrative]`), even with a protected label: kept
+//!   proposed and unshared, not counted as questions; the wizard lists them on one line
+//!   (owner's decision of 2026-11-13).
 //!
 //! One exception, from the owner's real import (SPEC-09 §7b): a `[long]` sentence that lists
 //! several topics is asked about even with a protected label (it stays proposed and
 //! owner-only), with Delete as the default choice.
+//!
+//! Also asked before Locked: an update of a saved fact ("update?", default Replace).
 //!
 //! In doubt between Locked and Ask: Locked. In doubt between Ready and Ask: Ask. The veto
 //! never moves a fact toward Ready on its own and never removes a label.
@@ -44,6 +49,8 @@ pub enum Group {
     Ready,
     /// The system cannot place it: the owner decides (kept proposed, owner only, until then).
     Ask,
+    /// A summary of past chats: kept proposed and unshared, not a question.
+    SetAside,
 }
 
 impl Group {
@@ -53,6 +60,7 @@ impl Group {
             Group::Locked => "locked",
             Group::Ready => "ready",
             Group::Ask => "ask",
+            Group::SetAside => "set_aside",
         }
     }
 }
@@ -88,8 +96,10 @@ pub enum Flag {
     /// Nothing like it.
     #[default]
     None,
-    /// Probably the same fact in other words.
+    /// Probably the same fact in other words, adding nothing (callers skip it).
     Likely,
+    /// A likely duplicate that adds content words or numbers (a new role, a date): an update.
+    Update,
     /// The same fact with a different number or a negation.
     Conflict,
 }
@@ -124,19 +134,49 @@ pub struct Placement {
     pub labels: Vec<Label>,
     /// Why it landed there (short phrases, shown to the owner; no fact text).
     pub why: Vec<String>,
-    /// The owner's default choice is Delete (a long list of topics, SPEC-09 §7b).
-    pub default_delete: bool,
+    /// The owner's default choice when asked.
+    pub suggest: Suggest,
+}
+
+/// The default choice the wizard and review offer for an Ask fact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Suggest {
+    /// No default beyond the usual cards.
+    #[default]
+    None,
+    /// Delete (a long list of topics, SPEC-09 §7b).
+    Delete,
+    /// Replace the saved fact it updates (Keep both, Keep old are the other choices).
+    Replace,
 }
 
 /// Place one candidate.
 pub fn triage(s: &Signals<'_>) -> Placement {
     let mut labels = s.labels.to_vec();
+    if s.narrative {
+        return Placement {
+            group: Group::SetAside,
+            labels,
+            why: vec!["summary of past chats".into()],
+            suggest: Suggest::None,
+        };
+    }
+    if s.flag == Flag::Update {
+        // Before Locked: accepting it beside the old fact would duplicate it. It waits
+        // proposed and unshared until the owner replaces, keeps both or keeps the old one.
+        return Placement {
+            group: Group::Ask,
+            labels,
+            why: vec!["update?".into()],
+            suggest: Suggest::Replace,
+        };
+    }
     if s.long && s.list {
         return Placement {
             group: Group::Ask,
             labels,
             why: vec!["long list of topics".into()],
-            default_delete: true,
+            suggest: Suggest::Delete,
         };
     }
     let protected: Vec<&str> = labels
@@ -150,7 +190,7 @@ pub fn triage(s: &Signals<'_>) -> Placement {
             group: Group::Locked,
             labels,
             why,
-            default_delete: false,
+            suggest: Suggest::None,
         };
     }
     if let Verdict::Sensitive { label, why } = s.verdict {
@@ -169,7 +209,7 @@ pub fn triage(s: &Signals<'_>) -> Placement {
             group: Group::Locked,
             labels,
             why: vec![format!("veto: {why}")],
-            default_delete: false,
+            suggest: Suggest::None,
         };
     }
     let mut ask = Vec::new();
@@ -185,12 +225,10 @@ pub fn triage(s: &Signals<'_>) -> Placement {
     if s.long {
         ask.push("long sentence".into());
     }
-    if s.narrative {
-        ask.push("narrative, not a fact".into());
-    }
     match s.flag {
         Flag::None => {}
         Flag::Likely => ask.push("may repeat a saved fact".into()),
+        Flag::Update => {}
         Flag::Conflict => ask.push("differs from what you saved before".into()),
     }
     if let Some(who) = s.about_other {
@@ -202,26 +240,26 @@ pub fn triage(s: &Signals<'_>) -> Placement {
             group: Group::Ready,
             why: vec![format!("general: {}", general.join(", "))],
             labels,
-            default_delete: false,
+            suggest: Suggest::None,
         }
     } else {
         Placement {
             group: Group::Ask,
             labels,
             why: ask,
-            default_delete: false,
+            suggest: Suggest::None,
         }
     }
 }
 
 /// Where an import candidate lands (SPEC-09 §1), or `None` when it is skipped (`skip`: an
-/// exact or likely duplicate, or a text rejected before). `conflict`: it conflicts with a
-/// saved fact. `asked`: why the import asks about its origin first (another person), if it
+/// exact duplicate, a likely duplicate that adds nothing, or a text rejected before). `flag`:
+/// [`Flag::Update`] or [`Flag::Conflict`] against a saved fact. `asked`: why the import asks about its origin first (another person), if it
 /// does. `owner_names`: names treated as the owner (a memories file's subject).
 pub fn place(
     c: &super::Candidate,
     skip: bool,
-    conflict: bool,
+    flag: Flag,
     asked: Option<&str>,
     veto: &dyn Veto,
     owner_names: &[String],
@@ -240,7 +278,7 @@ pub fn place(
         long: note == "long" || note.starts_with("long;"),
         list: lists_topics(&c.text),
         narrative: note == "narrative",
-        flag: if conflict { Flag::Conflict } else { Flag::None },
+        flag,
         about_other: other.as_deref(),
         verdict: &verdict,
     }))
@@ -257,9 +295,6 @@ pub fn lists_topics(text: &str) -> bool {
 /// "yo", "mi") is the owner; a subject naming someone not in `owner_names` is not; a subject
 /// naming no one is presumed the owner's (other people's facts carry their name).
 pub fn about_other(text: &str, owner_names: &[String]) -> Option<String> {
-    if let Some(c) = companion(text, owner_names) {
-        return Some(c);
-    }
     let first = text
         .split_whitespace()
         .next()
@@ -294,30 +329,6 @@ pub fn about_other(text: &str, owner_names: &[String]) -> Option<String> {
             .find(|w| fold(w) == head)
             .map_or(other, str::to_owned),
     )
-}
-
-/// A named person the owner is with ("… with Iñaki", "… con Ane", "Laura and I …"): the fact
-/// tells something about them too.
-fn companion(text: &str, owner_names: &[String]) -> Option<String> {
-    let named = persons(text);
-    let owners: Vec<String> = owner_names
-        .iter()
-        .flat_map(|n| n.split_whitespace().map(fold).collect::<Vec<_>>())
-        .collect();
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    toks.windows(2).find_map(|w| {
-        let (a, b) = (
-            fold(w[0]),
-            w[1].trim_matches(|c: char| !c.is_alphanumeric()),
-        );
-        let fb = fold(b);
-        (matches!(a.as_str(), "with" | "con" | "and" | "y")
-            && !owners.contains(&fb)
-            && named
-                .iter()
-                .any(|p| p.split_whitespace().next() == Some(fb.as_str())))
-        .then(|| b.to_owned())
-    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -885,7 +896,6 @@ mod tests {
         let cases: Vec<Tweak> = vec![
             Box::new(|s| s.confidence = 0.59),
             Box::new(|s| s.long = true),
-            Box::new(|s| s.narrative = true),
             Box::new(|s| s.flag = Flag::Likely),
             Box::new(|s| s.flag = Flag::Conflict),
             Box::new(|s| s.about_other = Some("Mikel")),
@@ -911,16 +921,45 @@ mod tests {
         s.list = true;
         let p = triage(&s);
         assert_eq!(p.group, Group::Ask);
-        assert!(p.default_delete);
+        assert_eq!(p.suggest, Suggest::Delete);
         assert_eq!(p.labels, labels, "labels kept: owner-only while it waits");
         // Long but not a list, or a list but not long: as before.
         s.list = false;
         assert_eq!(triage(&s).group, Group::Locked);
         s.long = false;
         s.list = true;
-        assert!(!triage(&s).default_delete);
+        assert_eq!(triage(&s).suggest, Suggest::None);
         assert!(lists_topics("I like tea, coffee, and juice"));
         assert!(!lists_topics("I like tea, mostly green"));
+    }
+
+    #[test]
+    fn summaries_are_set_aside_even_when_protected() {
+        let labels = l(&["family"]);
+        let mut s = sig(&labels, &Verdict::Harmless);
+        s.narrative = true;
+        let p = triage(&s);
+        assert_eq!(p.group, Group::SetAside);
+        assert_eq!(p.labels, labels);
+        s.long = true;
+        s.list = true;
+        assert_eq!(triage(&s).group, Group::SetAside);
+    }
+
+    #[test]
+    fn an_update_is_asked_with_replace_as_default() {
+        let labels = l(&["work"]);
+        let mut s = sig(&labels, &Verdict::Harmless);
+        s.flag = Flag::Update;
+        let p = triage(&s);
+        assert_eq!(p.group, Group::Ask);
+        assert_eq!(p.suggest, Suggest::Replace);
+        assert_eq!(p.why, ["update?"]);
+        // Even with a protected label: never accepted beside the fact it updates.
+        let labels = l(&["health"]);
+        let mut s = sig(&labels, &Verdict::Harmless);
+        s.flag = Flag::Update;
+        assert_eq!(triage(&s).group, Group::Ask);
     }
 
     #[test]
@@ -986,8 +1025,8 @@ mod tests {
         assert_eq!(about_other("The best drink is green tea", &[]), None);
         assert_eq!(
             about_other("I travel to Lisbon every spring with Iñaki", &[]),
-            Some("Iñaki".into()),
-            "a named companion"
+            None,
+            "about the owner, mentioning someone: follows its labels"
         );
         assert_eq!(
             about_other("I am building an app with a friend from university", &[]),

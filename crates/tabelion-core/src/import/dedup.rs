@@ -178,6 +178,14 @@ fn likely_sharing(x: &Words, y: &Words, common: usize) -> Option<Likely> {
     }
 }
 
+/// Does `new` add content words or numbers that `old` lacks (a new role, a date, a value)?
+/// A likely duplicate that adds nothing is skipped silently; one that adds something is asked
+/// about as an update (SPEC-09 §1, owner's decision of 2026-11-13).
+pub fn adds_content(new: &str, old: &str) -> bool {
+    let (n, o) = (words(new), words(old));
+    !n.content.is_subset(&o.content) || !n.numbers.is_subset(&o.numbers)
+}
+
 /// The first of `others` (`(id, text)`) that `text` likely duplicates or conflicts with.
 pub fn first_likely<'a, I: Clone + 'a>(
     text: &str,
@@ -273,6 +281,21 @@ impl<I: Clone> LikelyIndex<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_content_tells_an_update_from_a_repeat() {
+        let old = "Aitor Zubia is a senior data engineer at Txalaparta Analytics in Donostia";
+        assert!(adds_content(
+            "Aitor was promoted to Lead Data Engineer in 2024",
+            old
+        ));
+        let old = "Aitor joined the company in 2021 after five years at a consultancy in Bilbao";
+        assert!(!adds_content("Aitor joined the company in 2021", old));
+        assert!(
+            adds_content("Aitor joined the company in 2022", old),
+            "a number"
+        );
+    }
 
     #[test]
     fn normalize_and_jaccard() {
