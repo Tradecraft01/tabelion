@@ -26,20 +26,32 @@ pub enum Client {
     ClaudeDesktop,
     /// Cursor.
     Cursor,
+    /// Claude Code (user-scoped MCP servers in `~/.claude.json`; SPEC-09 §11).
+    ClaudeCode,
 }
 
 impl Client {
     /// Every supported client.
-    pub const ALL: [Client; 2] = [Client::ClaudeDesktop, Client::Cursor];
+    pub const ALL: [Client; 3] = [Client::ClaudeDesktop, Client::Cursor, Client::ClaudeCode];
 
     /// Parse a command-line name.
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "claude-desktop" | "claude" => Ok(Client::ClaudeDesktop),
             "cursor" => Ok(Client::Cursor),
+            "claude-code" => Ok(Client::ClaudeCode),
             _ => Err(usage(format!(
-                "unknown client {s:?}; use claude-desktop or cursor"
+                "unknown client {s:?}; use claude-desktop, cursor or claude-code"
             ))),
+        }
+    }
+
+    /// The command-line name (`claude-desktop`, `cursor`, `claude-code`).
+    pub fn flag(self) -> &'static str {
+        match self {
+            Client::ClaudeDesktop => "claude-desktop",
+            Client::Cursor => "cursor",
+            Client::ClaudeCode => "claude-code",
         }
     }
 
@@ -48,6 +60,7 @@ impl Client {
         match self {
             Client::ClaudeDesktop => "Claude Desktop",
             Client::Cursor => "Cursor",
+            Client::ClaudeCode => "Claude Code",
         }
     }
 
@@ -63,6 +76,7 @@ impl Client {
                 .unwrap_or_else(|| h.join(".config"))
                 .join("Claude/claude_desktop_config.json"),
             Client::Cursor => h.join(".cursor/mcp.json"),
+            Client::ClaudeCode => h.join(".claude.json"),
         })
     }
 }

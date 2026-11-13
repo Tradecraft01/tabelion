@@ -217,11 +217,7 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             r.skip(&format!(
                 "{}: not connected (tabelion agent add <name> --install {})",
                 c.name(),
-                if c == Client::Cursor {
-                    "cursor"
-                } else {
-                    "claude-desktop"
-                }
+                c.flag()
             ));
             continue;
         };
@@ -264,17 +260,13 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             ),
             Identity::Unknown => problems.push(format!(
                 "the key does not match agent {agent:?}; run `tabelion agent rekey {agent} --install {}`",
-                if c == Client::Cursor { "cursor" } else { "claude-desktop" }
+                c.flag()
             )),
         }
         if f.has_passphrase {
             problems.push("the entry contains TABELION_PASSPHRASE; remove it".into());
         }
-        let flag = if c == Client::Cursor {
-            "cursor"
-        } else {
-            "claude-desktop"
-        };
+        let flag = c.flag();
         if problems.is_empty() {
             let which = match f.command.as_deref() {
                 Some(cmd) if canon(Path::new(cmd)) != me => {

@@ -109,7 +109,10 @@ pub async fn issue_save_grant(dir: &Path, name: &str) -> Result<String> {
 /// (SPEC-09 §7); `--save` / `--no-save` answer it; without a terminal and without a flag the
 /// agent cannot save.
 pub async fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
-    a.only(&["install", "print", "save", "no-save"], 3)?;
+    a.only(
+        &["install", "print", "save", "no-save", "rule", "no-rule"],
+        3,
+    )?;
     if a.has("save") && a.has("no-save") {
         return Err(usage("use either --save or --no-save"));
     }
@@ -208,9 +211,68 @@ pub async fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
             );
         }
     }
+    if !a.has("print") {
+        setup_instruction(client, a)?;
+    }
     if !cfg!(target_os = "macos") {
         println!("(Linux/CI: the door also needs TABELION_PASSPHRASE in its environment.)");
     }
+    Ok(())
+}
+
+/// The setup instruction (SPEC-09 §11): shown with where to paste it (copied on a Mac
+/// terminal); for Claude Code, written into `~/.claude/CLAUDE.md` with the owner's consent
+/// (`--rule` / `--no-rule` answer it; off a terminal, nothing is written).
+fn setup_instruction(client: Option<Client>, a: &Args) -> Result<()> {
+    use crate::rules::{copy, rules_path, where_to_paste, write_rule, SETUP_TEXT};
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    println!();
+    println!("So it asks Tabelion first, give it this instruction:");
+    println!("  {SETUP_TEXT}");
+    if let Some(path) = client.map(rules_path).transpose()?.flatten() {
+        let yes = if a.has("rule") {
+            true
+        } else if a.has("no-rule") || !tty {
+            false
+        } else {
+            println!(
+                "Add it to {} (between Tabelion markers)? [y/N]",
+                tilde(&path)
+            );
+            crate::keys::confirm(crate::keys::stdin_input().as_mut())?
+        };
+        if yes {
+            if write_rule(&path)? {
+                println!(
+                    "{} {} (`tabelion uninstall claude-code` removes it).",
+                    green("Added to"),
+                    tilde(&path)
+                );
+            } else {
+                println!("Already in {}.", tilde(&path));
+            }
+        } else {
+            println!(
+                "{}",
+                dim(&format!(
+                    "Not written. To add it later: tabelion agent rekey <name> --install claude-code --rule, or paste it into {}.",
+                    tilde(&path)
+                ))
+            );
+        }
+        return Ok(());
+    }
+    let c = client.unwrap_or(Client::ClaudeDesktop);
+    let copied = tty && copy(SETUP_TEXT);
+    println!(
+        "Paste it into {}{}.",
+        where_to_paste(c),
+        if copied {
+            " (it is on your clipboard)"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }
 
@@ -253,8 +315,13 @@ fn door_binary_note(bin: &crate::signature::DoorBinary) {
 /// `tabelion uninstall <client>`
 pub fn uninstall(a: &Args) -> Result<()> {
     a.only(&[], 2)?;
-    let c = Client::parse(a.need(1, "client: claude-desktop or cursor")?)?;
+    let c = Client::parse(a.need(1, "client: claude-desktop, cursor or claude-code")?)?;
     let path = c.config_path()?;
+    if let Some(rules) = crate::rules::rules_path(c)? {
+        if crate::rules::remove_rule(&rules)? {
+            println!("Removed Tabelion's instruction from {}.", tilde(&rules));
+        }
+    }
     match clients::uninstall(c)? {
         Uninstalled::NotInstalled => println!("Tabelion is not installed in {}.", c.name()),
         Uninstalled::RestoredBackup(b) => println!(

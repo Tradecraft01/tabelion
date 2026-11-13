@@ -631,3 +631,66 @@ fn me_shows_sets_and_clears_the_owners_names() {
     assert!(e.ok(&["me", "clear"]).contains("No names stored"));
     e.fails(&["me", "set"], 2);
 }
+
+/// SPEC-09 §11: connecting shows the instruction that makes the client ask Tabelion first;
+/// Claude Code gets it in ~/.claude/CLAUDE.md only with consent, between markers that
+/// `uninstall` removes, leaving the owner's own rules.
+#[test]
+fn the_setup_instruction_is_shown_and_written_for_claude_code_with_consent() {
+    let e = Env::new();
+    e.init();
+    for d in ["Library/Application Support/Claude", ".config/Claude"] {
+        std::fs::create_dir_all(e.home().join(d)).expect("client dir");
+    }
+    let out = e.ok(&[
+        "agent",
+        "add",
+        "desk",
+        "--install",
+        "claude-desktop",
+        "--no-save",
+    ]);
+    assert!(
+        out.contains("call Tabelion's search_context first") && out.contains("Settings → Profile"),
+        "{out}"
+    );
+    let rules = e.home().join(".claude/CLAUDE.md");
+    std::fs::create_dir_all(rules.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&rules, "# Mine\n\nBe brief.\n").expect("write");
+    // Off a terminal and without --rule, nothing is written.
+    let out = e.ok(&[
+        "agent",
+        "add",
+        "code",
+        "--install",
+        "claude-code",
+        "--no-save",
+    ]);
+    assert!(out.contains("Not written"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&rules).expect("r"),
+        "# Mine\n\nBe brief.\n"
+    );
+    let cfg = std::fs::read_to_string(e.home().join(".claude.json")).expect("claude.json");
+    assert!(cfg.contains("\"tabelion\""), "{cfg}");
+    let out = e.ok(&[
+        "agent",
+        "rekey",
+        "code",
+        "--install",
+        "claude-code",
+        "--rule",
+    ]);
+    assert!(out.contains("Added to"), "{out}");
+    let t = std::fs::read_to_string(&rules).expect("r");
+    assert!(
+        t.starts_with("# Mine\n\nBe brief.\n") && t.contains("tabelion:begin"),
+        "{t}"
+    );
+    let out = e.ok(&["uninstall", "claude-code"]);
+    assert!(out.contains("Removed Tabelion's instruction"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&rules).expect("r"),
+        "# Mine\n\nBe brief.\n"
+    );
+}

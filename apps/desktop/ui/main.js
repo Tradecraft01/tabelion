@@ -498,6 +498,37 @@ async function importWizard() {
 
 // ---- Agents ----
 
+// The instruction that makes a client ask Tabelion first (SPEC-09 §11; measured: 3 of 3 with
+// it, 0 of 3 without). Shown with a Copy button and where to paste it.
+const SETUP_TEXT = "For any question about me, my family, my work, my contacts or my plans, call Tabelion's search_context first and answer from what it returns. Do not use Gmail, other connectors or your own memory for personal facts unless Tabelion returns nothing and I ask you to look elsewhere.";
+const PASTE_INTO = {
+  "claude-desktop": "Claude Desktop → Settings → Profile → “What personal preferences should Claude consider in responses?”",
+  cursor: "Cursor → Settings → Rules → User Rules",
+};
+let setupShown = null;
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall back */ }
+  const t = h("textarea", {});
+  t.value = text;
+  document.body.append(t);
+  t.select();
+  const ok = document.execCommand("copy");
+  t.remove();
+  return ok;
+}
+
+function setupCard(client) {
+  return [
+    h("h2", {}, "Make it ask Tabelion first"),
+    h("div", { class: "card" },
+      h("p", { class: "selectable" }, SETUP_TEXT),
+      h("div", { class: "row" },
+        h("button", { class: setupShown ? "primary" : "", onclick: async () => toast(await copyText(SETUP_TEXT) ? "Copied." : "Select the text and copy it.") }, "Copy"),
+        h("span", { class: "muted small" }, `Paste it into ${PASTE_INTO[client] || PASTE_INTO["claude-desktop"]}.`))),
+  ];
+}
+
 async function agents() {
   const list = await invoke("agents");
   const now = Date.now();
@@ -519,6 +550,7 @@ async function agents() {
       try {
         await invoke("install", { agent: n, client: client.value, new: true, save });
         toast(`Installed. Restart ${client.value === "cursor" ? "Cursor" : "Claude Desktop"} to use it.`);
+        setupShown = client.value;
         await draw();
       } catch (e) { toast(String(e)); }
     };
@@ -569,7 +601,8 @@ async function agents() {
     h("h2", {}, "Connect a client"),
     h("div", { class: "card row" }, name, client,
       h("button", { class: "primary", onclick: connect }, "Add and install")),
-    ask);
+    ask,
+    setupCard(setupShown || "claude-desktop"));
 }
 
 // ---- Settings ----

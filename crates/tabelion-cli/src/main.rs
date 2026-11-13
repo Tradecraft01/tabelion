@@ -22,6 +22,7 @@ mod proxy;
 mod quick;
 mod review;
 mod review_session;
+mod rules;
 mod signature;
 mod ui;
 mod unlock;
@@ -86,12 +87,15 @@ Bring in what other assistants learned
   tabelion review clear-attribution [--yes]      ask again whose each imported conversation is
 
 AI clients (agents)
-  tabelion agent add <name> [--install claude-desktop|cursor | --print] [--save | --no-save]
+  tabelion agent add <name> [--install claude-desktop|cursor|claude-code | --print] [--save | --no-save]
+                       [--rule | --no-rule]
                                          asks once: let it save what it learns about you (saved
-                                         facts stay locked until you allow reading)
+                                         facts stay locked until you allow reading); shows the
+                                         instruction that makes the client ask Tabelion first
+                                         (Claude Code: offers to write it into ~/.claude/CLAUDE.md)
   tabelion agent save <name>             let an agent save what it learns about you
-  tabelion agent rekey <name> [--install claude-desktop|cursor | --print]
-  tabelion uninstall claude-desktop|cursor
+  tabelion agent rekey <name> [--install claude-desktop|cursor|claude-code | --print] [--rule | --no-rule]
+  tabelion uninstall claude-desktop|cursor|claude-code   (also removes the Claude Code instruction)
   tabelion agents                        agents, their clients and live grants
 
 What agents may see

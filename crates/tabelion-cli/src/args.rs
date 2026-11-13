@@ -43,6 +43,8 @@ const BOOL_FLAGS: &[&str] = &[
     "json",
     "save",
     "no-save",
+    "rule",
+    "no-rule",
     "by-label",
     "verbose",
 ];
