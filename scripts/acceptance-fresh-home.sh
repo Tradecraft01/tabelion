@@ -59,11 +59,38 @@ export TABELION_NO_KEYCHAIN=1
 export TABELION_PASSPHRASE="acceptance-$(openssl rand -hex 12)"
 export TABELION_BIN="$BIN"
 export NO_COLOR=1
+export TABELION_APPROVAL_WAIT=30   # "unanswered" after 30 s instead of a minute (step B)
 unset TABELION_AGENT_KEY
+# Empty client folders inside the throwaway HOME, so the app's connect steps find Claude
+# Desktop, Cursor and Claude Code; whatever they write stays under /tmp.
+mkdir -p "$HOME/Library/Application Support/Claude" "$HOME/.cursor" "$HOME/.claude"
+# Fixtures for step A/B: an export with a source about someone else, and a Markdown export.
+mkdir -p "$T/fixtures"
+python3 -I - "$ROOT/crates/tabelion-core/tests/fixtures/import" "$T/fixtures" <<'PY'
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(os.path.join(out, "export-with-someone-else.zip"), "w") as z:
+    z.write(os.path.join(src, "memories_shape_v2.json"), "memories/shape.json")
+md = os.path.join(src, "markdown_export")
+with zipfile.ZipFile(os.path.join(out, "markdown-memory-export.zip"), "w") as z:
+    for d, _, files in os.walk(md):
+        for f in files:
+            p = os.path.join(d, f)
+            z.write(p, os.path.join("memory-export", os.path.relpath(p, md)))
+PY
+# For scripts/acceptance-agent.sh, run from a second terminal.
+cat >"$T/env.sh" <<ENV
+export HOME="$HOME" TABELION_HOME="$TABELION_HOME" TABELION_NO_KEYCHAIN=1
+export TABELION_PASSPHRASE="$TABELION_PASSPHRASE" TABELION_BIN="$BIN" NO_COLOR=1
+export TABELION_APPROVAL_WAIT="$TABELION_APPROVAL_WAIT"
+ENV
+chmod 600 "$T/env.sh"
 
 "$BIN" init </dev/null >"$T/init.txt" 2>&1
 echo
 echo "Throwaway home: $TABELION_HOME (recovery code in $T/init.txt)"
+echo "Test files: $T/fixtures/export-with-someone-else.zip, $T/fixtures/markdown-memory-export.zip"
+echo "Agent helper (second terminal): scripts/acceptance-agent.sh $T"
 echo "Your real ~/.tabelion and Keychain are not used."
 echo
 cat <<'EOF'
