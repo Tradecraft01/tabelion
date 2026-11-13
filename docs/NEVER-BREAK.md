@@ -32,6 +32,7 @@ If a change touches one of these, stop and write an ADR first.
 - The version lives in the MCP server name (`serverInfo.name = "tabelion.v1"`); tool names are plain (`search_context`, …). A new version is a new server name served alongside, never renamed tools (ADR-0009).
 - Conformance test suite in-repo; any client integration must pass it.
 - Default deny. Grants carry: agent, labels, operations {read, write, act}, TTL, limits {rate, budget, count}.
+- From the v0.1 tag on, whether an existing reason is returned as an error (`isError`) is part of the frozen contract, like the reason code itself (ADR-0025).
 - Deprecation policy: 12 months notice minimum.
 
 ## 6. Store interface

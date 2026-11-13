@@ -13,6 +13,7 @@ Searches are lexical: "where do I work?" found nothing though an accepted `work`
 - A search can return memories that share no word with the query, always within the agent's grants. Label matches come after text matches, so precise questions are unaffected.
 - `owner_away` keeps its reason code; clients that branched on `isError` see a non-error result whose `status` says pending and which carries no data. This is a change in the shape of one refusal inside `tabelion.v1`: it adds fields and flips `isError` for a case where nothing is served. Accepted as the owner's product call (the measured failure was the client treating the wait as a fault); the daemon test `the_owner_away_leaves_the_request_pending` pins the exact result (it needs blocking approval, which the conformance fixture does not run).
 - Owner-denied, label-not-granted and every other refusal are unchanged.
+- **Why this is allowed now** (owner's decision, 2026-11-13): v0.1 is not tagged and no client outside the owner's machine exists, and the reason code `owner_away` is unchanged. From the v0.1 tag on, the error flag of an existing reason is frozen (NEVER-BREAK §5); a change like this one would then need a new version.
 
 ## Migration path
 None for data. Clients need no change; ones that special-cased `isError: true` with `reason: owner_away` should read `status: pending` instead (documented in `docs/door/tools.v1.json` and the conformance README).
