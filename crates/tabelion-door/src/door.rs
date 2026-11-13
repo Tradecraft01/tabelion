@@ -65,6 +65,10 @@ pub struct GrantRequest {
     /// Daemon connection the request came from ("allow once" binds to it; ADR-0012).
     #[serde(default)]
     pub session: Option<uuid::Uuid>,
+    /// Up to 5 matching accepted memories carrying a protected label the agent lacks: the
+    /// facts behind the prompt, shown to the owner only (ADR-0024 §4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matching: Vec<MemoryId>,
 }
 
 /// Owner's decision on a grant request.
@@ -1189,6 +1193,7 @@ where
             reason: a.reason,
             at: now,
             session: session.filter(|_| who.agent_id().is_some()),
+            matching: Vec::new(),
         };
         let content_hash = request_hash(&req);
         let decision = match req.agent_id {
@@ -1466,7 +1471,7 @@ where
         args: &JsonObject,
         first: DenyReason,
     ) -> ToolResponse {
-        let (labels, reason) = match self.labels_to_ask(who, tool, args).await {
+        let (labels, reason, matching) = match self.labels_to_ask(who, tool, args).await {
             Ok(Some(x)) => x,
             Ok(None) => return self.refuse(who, tool, first.code(), Vec::new()),
             Err(f) => return self.respond(who, tool, Err(f)),
@@ -1494,6 +1499,7 @@ where
             reason: Some(reason),
             at: self.clock.now_millis(),
             session,
+            matching,
         };
         let mut rx = self.outcomes.subscribe();
         let (rid, new) = match self.prepare_request(&req).await {
@@ -1529,22 +1535,47 @@ where
 
     /// What to ask the owner for when `tool` was refused: the search's labels (canonical
     /// ones, or ones the agent already holds), else the labels of the memories matching its
-    /// query; for a pack, the non-protected labels in use. `None`: nothing to ask for.
+    /// query; for a pack, the non-protected labels in use. `None`: nothing to ask for. With
+    /// them, up to 5 matching memories carrying a protected label the agent lacks (the facts
+    /// behind the prompt, owner only; ADR-0024 §4).
+    #[allow(clippy::type_complexity)]
     async fn labels_to_ask(
         &self,
         who: &Identity,
         tool: &str,
         args: &JsonObject,
-    ) -> Result<Option<(Vec<Label>, Option<String>)>, Fail> {
+    ) -> Result<Option<(Vec<Label>, Option<String>, Vec<MemoryId>)>, Fail> {
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
         let now = self.clock.now_millis();
         let v = self.vault.read().await;
         let state = v.state(&self.space).ok_or(Fail::Internal)?;
         let mut labels: Vec<Label> = Vec::new();
+        let mut matching: Vec<MemoryId> = Vec::new();
         let reason;
         if tool == "search_context" {
             let a: SearchArgs = parse(args)?;
             reason = a.reason;
+            if !a.query.trim().is_empty() {
+                let held = |l: &Label| {
+                    state
+                        .grants
+                        .values()
+                        .any(|g| g.agent_id == agent && g.is_live(now) && g.labels.contains(l))
+                };
+                let scope = labels_arg(&a.labels, 16).unwrap_or_default();
+                for m in v
+                    .search(&self.space, &scope, &a.query, ASK_FROM_MATCHES)
+                    .await?
+                {
+                    let behind = m
+                        .labels
+                        .iter()
+                        .any(|l| tabelion_core::vocabulary::is_protected(l.as_str()) && !held(l));
+                    if behind && matching.len() < MAX_MATCHING {
+                        matching.push(m.id);
+                    }
+                }
+            }
             let requested = labels_arg(&a.labels, 16)?;
             if !requested.is_empty() {
                 let held = |l: &Label| {
@@ -1586,9 +1617,12 @@ where
         labels.sort();
         labels.dedup();
         labels.truncate(16);
-        Ok((!labels.is_empty()).then_some((labels, reason)))
+        Ok((!labels.is_empty()).then_some((labels, reason, matching)))
     }
 }
+
+/// Most facts listed behind a prompt (SPEC-09 §5).
+const MAX_MATCHING: usize = 5;
 
 /// A request's terms, hashed into the ledger (never the reason text).
 fn request_hash(req: &GrantRequest) -> Hash {

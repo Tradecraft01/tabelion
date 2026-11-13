@@ -11,7 +11,7 @@ use tabelion_core::{
 };
 use tabelion_ledger::{
     ActorId, ActorKind, Hash, Id, Op, Via, ATTRIBUTION_ME_ID, ATTRIBUTION_OTHER_ID,
-    ATTRIBUTION_ROLEPLAY_ID,
+    ATTRIBUTION_ROLEPLAY_ID, VIA_QUICK_ID,
 };
 
 use crate::attribution;
@@ -215,6 +215,13 @@ where
         });
         let r = &d.request;
         let ch = match d.scope {
+            // "Always": the terms granted (ten years, maybe narrowed), not the ones asked.
+            GrantScope::Standing if d.always => terms_hash(
+                d.labels.as_ref().unwrap_or(&r.labels),
+                &r.ops,
+                d.ttl_secs.unwrap_or(r.ttl_secs),
+                &r.limits,
+            ),
             GrantScope::Standing => terms_hash(&r.labels, &r.ops, r.ttl_secs, &r.limits),
             // The labels granted: the request's unless the owner narrowed them.
             GrantScope::Session => hash(
@@ -326,13 +333,16 @@ where
             })
             .unwrap_or_default();
         let (mut ids, mut dropped, mut rejected) = (Vec::new(), 0, 0);
+        let mut item_ids = Vec::with_capacity(items.len());
         for i in items {
             if !known.insert(normalize(&i.content)) {
                 dropped += 1;
+                item_ids.push(None);
                 continue;
             }
             if v.is_rejected(&space, &i.content).await? {
                 rejected += 1;
+                item_ids.push(None);
                 continue;
             }
             let ch = hash(i.content.as_bytes());
@@ -357,12 +367,180 @@ where
                 .await?;
             self.owner_record(owner, Op::MemoryProposed, vec![*id.as_bytes()], ch)?;
             ids.push(id);
+            item_ids.push(Some(id));
         }
         Ok(ImportOutcome {
             proposed: ids,
             duplicates: dropped,
             rejected,
+            item_ids,
         })
+    }
+
+    /// The owner chose quick setup for an import (ADR-0024): one `quick_setup` entry with the
+    /// channel marker, then each fact Tabelion placed is accepted with the `via-qck` marker
+    /// (replacing the memory in `supersedes`, if any). A fact no longer proposed is skipped.
+    /// Returns how many were accepted.
+    pub async fn owner_quick_setup(
+        self: &Arc<Self>,
+        accept: Vec<crate::ipc::QuickAccept>,
+        counts: crate::ipc::QuickCounts,
+        channel: Channel,
+    ) -> Result<usize, DoorError> {
+        let owner = self.vault().read().await.owner();
+        let c = counts;
+        self.owner_record(
+            owner,
+            Op::QuickSetup,
+            via(Vec::new(), channel),
+            hash(
+                format!(
+                    "tabelion.v1/quick-setup/{}/{}/{}/{}/{}",
+                    c.locked, c.ready, c.ask, c.set_aside, c.skipped
+                )
+                .as_bytes(),
+            ),
+        )?;
+        let mut n = 0;
+        for a in accept {
+            let proposed = {
+                let v = self.vault().read().await;
+                v.state(&self.space())
+                    .and_then(|s| s.memories.get(&a.memory_id))
+                    .is_some_and(|m| m.status == MemoryStatus::Proposed)
+            };
+            if !proposed {
+                continue;
+            }
+            match a.supersedes {
+                Some(old) => {
+                    self.replace(a.memory_id, old, None, Some(VIA_QUICK_ID))
+                        .await?;
+                }
+                None => {
+                    let space = self.space();
+                    let mut v = self.vault().write().await;
+                    let ch = v
+                        .state(&space)
+                        .and_then(|s| s.memories.get(&a.memory_id))
+                        .and_then(|m| m.content.as_deref())
+                        .map(|t| hash(t.as_bytes()))
+                        .unwrap_or_default();
+                    v.accept_memory(&space, a.memory_id).await?;
+                    drop(v);
+                    self.owner_record(
+                        owner,
+                        Op::MemoryAccepted,
+                        vec![*a.memory_id.as_bytes(), VIA_QUICK_ID],
+                        ch,
+                    )?;
+                }
+            }
+            n += 1;
+        }
+        if n > 0 {
+            self.refresh_packs_in_background();
+        }
+        Ok(n)
+    }
+
+    /// "Replace it" (SPEC-09 §7b.1): accept the proposal `id` in place of the memory `old`.
+    /// Returns the accepted memory's id.
+    pub async fn owner_replace(
+        self: &Arc<Self>,
+        id: MemoryId,
+        old: MemoryId,
+        labels: Option<Vec<Label>>,
+    ) -> Result<MemoryId, DoorError> {
+        let new = self.replace(id, old, labels, None).await?;
+        self.refresh_packs_in_background();
+        Ok(new)
+    }
+
+    /// The proposal `id` (with `labels`, or its own) is forgotten and re-proposed with
+    /// `provenance.supersedes = old`, accepted, and `old` forgotten (`reason: relabel`, as a
+    /// relabel does). `marker`: the accept entry's channel marker.
+    async fn replace(
+        self: &Arc<Self>,
+        id: MemoryId,
+        old: MemoryId,
+        labels: Option<Vec<Label>>,
+        marker: Option<Id>,
+    ) -> Result<MemoryId, DoorError> {
+        if id == old {
+            return Err(DoorError::Config("a memory cannot replace itself".into()));
+        }
+        let space = self.space();
+        let mut v = self.vault().write().await;
+        let owner = v.owner();
+        let (m, old_live) = {
+            let st = v
+                .state(&space)
+                .ok_or_else(|| DoorError::Config("space not found".into()))?;
+            let m = st
+                .memories
+                .get(&id)
+                .filter(|m| m.status == MemoryStatus::Proposed)
+                .cloned()
+                .ok_or_else(|| DoorError::Config(format!("no proposed memory {id}")))?;
+            let old_live = st.memories.get(&old).is_some_and(|o| !o.status.is_gone());
+            (m, old_live)
+        };
+        if !old_live {
+            return Err(DoorError::Config(format!("no memory {old} to replace")));
+        }
+        let labels = labels
+            .map(tabelion_core::model::normalize_labels)
+            .unwrap_or_else(|| m.labels.clone());
+        if let Some(c) = crate::corrections::of_accept(&m.labels, &labels) {
+            crate::corrections::bump(&v, &space, c).await?;
+        }
+        let content = m.content.clone().unwrap_or_default();
+        let ch = hash(content.as_bytes());
+        v.forget_memory_with(&space, id, Some(tabelion_core::ForgetReason::Relabel))
+            .await?;
+        let new = v
+            .propose_memory(
+                &space,
+                NewMemory {
+                    memory_type: m.memory_type,
+                    content,
+                    labels,
+                    provenance: Provenance {
+                        supersedes: Some(old),
+                        ..m.provenance.clone()
+                    },
+                    confidence: m.confidence,
+                },
+            )
+            .await?;
+        v.accept_memory(&space, new).await?;
+        v.forget_memory_with(&space, old, Some(tabelion_core::ForgetReason::Relabel))
+            .await?;
+        drop(v);
+        let mut accepted_ids = vec![*new.as_bytes()];
+        accepted_ids.extend(marker);
+        self.owner_record(
+            owner,
+            Op::MemoryForgotten,
+            vec![*id.as_bytes()],
+            hash(id.to_string().as_bytes()),
+        )?;
+        self.owner_record(owner, Op::MemoryProposed, vec![*new.as_bytes()], ch)?;
+        self.owner_record(owner, Op::MemoryAccepted, accepted_ids, ch)?;
+        self.owner_record(
+            owner,
+            Op::MemoryForgotten,
+            vec![*old.as_bytes()],
+            hash(old.to_string().as_bytes()),
+        )?;
+        Ok(new)
+    }
+
+    /// The owner's corrections by direction (SPEC-09 §6).
+    pub async fn owner_corrections(&self) -> Result<crate::corrections::Counts, DoorError> {
+        let v = self.vault().read().await;
+        crate::corrections::load(&v, &self.space()).await
     }
 
     /// Accept a proposed memory. With `labels` different from the proposal's, the proposal is
@@ -388,6 +566,12 @@ where
         let relabel = labels
             .map(tabelion_core::model::normalize_labels)
             .filter(|l| *l != m.labels);
+        if let Some(c) = relabel
+            .as_deref()
+            .and_then(|l| crate::corrections::of_accept(&m.labels, l))
+        {
+            crate::corrections::bump(&v, &space, c).await?;
+        }
         let accepted = match relabel {
             None => {
                 v.accept_memory(&space, id).await?;
@@ -448,6 +632,9 @@ where
         let labels = tabelion_core::model::normalize_labels(labels);
         if labels == m.labels {
             return Ok(id);
+        }
+        if let Some(c) = crate::corrections::of_relabel(&m.labels, &labels) {
+            crate::corrections::bump(&v, &space, c).await?;
         }
         let content = m.content.clone().unwrap_or_default();
         let ch = hash(content.as_bytes());
@@ -733,4 +920,7 @@ pub struct ImportOutcome {
     pub duplicates: usize,
     /// Dropped: the owner rejected this text before.
     pub rejected: usize,
+    /// One per item, in order: its proposal, or `None` when it was dropped (ADR-0024 §5).
+    #[serde(default)]
+    pub item_ids: Vec<Option<MemoryId>>,
 }

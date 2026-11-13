@@ -14,8 +14,10 @@ use anyhow::{Context, Result};
 use tabelion_core::import::extract2::Drops;
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
 use tabelion_core::import::triage::{place, Flag, Group, Placement, Suggest, Veto};
-use tabelion_core::import::{adds_content, normalize, Candidate, Labeler, Likely, LikelyIndex};
-use tabelion_core::MemoryStatus;
+use tabelion_core::import::{
+    adds_content, normalize, repairs_subject, Candidate, Labeler, Likely, LikelyIndex,
+};
+use tabelion_core::{MemoryId, MemoryStatus};
 
 use crate::ui::{clean, dim, short, yellow};
 
@@ -23,6 +25,8 @@ use crate::ui::{clean, dim, short, yellow};
 pub struct Known {
     /// Short id.
     pub id: String,
+    /// Full id.
+    pub memory_id: MemoryId,
     /// Text.
     pub text: String,
     /// Accepted (else a pending proposal).
@@ -44,28 +48,59 @@ impl Known {
     }
 }
 
+/// What a candidate was matched with: a memory the space holds, or an earlier candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ref {
+    /// As shown ("accepted 1a2b3c4d", "this import: \"…\"").
+    pub name: String,
+    /// Its text.
+    pub text: String,
+    /// The memory, when the space holds it.
+    pub memory: Option<MemoryId>,
+    /// The earlier candidate of this import, otherwise.
+    pub cand: Option<usize>,
+}
+
 /// How a candidate relates to what the space already holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dup {
     /// Nothing like it.
     None,
     /// Same text after normalising: a real import drops it.
-    Exact(String),
+    Exact(Ref),
     /// Probably the same fact in other words, adding nothing: skipped silently.
-    Likely(String),
+    Likely(Ref),
     /// A likely duplicate that adds content (a new role, a date, a number): "update?".
-    Update(String),
+    Update(Ref),
     /// The same fact with a different number or a negation: proposed, flagged, listed last.
-    Conflict(String),
+    Conflict(Ref),
+    /// The same sentence as a held memory apart from a repaired subject (He → the name):
+    /// accepting it replaces that memory automatically (SPEC-09 §7b.1).
+    Repairs(Ref),
+}
+
+impl Dup {
+    /// What it was matched with.
+    pub fn target(&self) -> Option<&Ref> {
+        match self {
+            Dup::None => None,
+            Dup::Exact(r)
+            | Dup::Likely(r)
+            | Dup::Update(r)
+            | Dup::Conflict(r)
+            | Dup::Repairs(r) => Some(r),
+        }
+    }
 }
 
 /// Duplicate flags for a whole import: each candidate against `known`, then against the
 /// candidates before it in this import (across sources: memories file, conversations,
 /// ChatGPT). Indexed ([`LikelyIndex`]), so thousands of candidates stay fast.
 pub struct Classifier {
-    exact: HashMap<String, String>,
-    known: LikelyIndex<(String, String)>,
-    earlier: LikelyIndex<(String, String)>,
+    exact: HashMap<String, Ref>,
+    known: LikelyIndex<Ref>,
+    earlier: LikelyIndex<Ref>,
+    n: usize,
 }
 
 impl Classifier {
@@ -75,12 +110,19 @@ impl Classifier {
             exact: HashMap::new(),
             known: LikelyIndex::new(),
             earlier: LikelyIndex::new(),
+            n: 0,
         };
         for k in known {
+            let r = Ref {
+                name: k.name(),
+                text: k.text.clone(),
+                memory: Some(k.memory_id),
+                cand: None,
+            };
             c.exact
                 .entry(normalize(&k.text))
-                .or_insert_with(|| k.name());
-            c.known.push((k.name(), k.text.clone()), &k.text);
+                .or_insert_with(|| r.clone());
+            c.known.push(r, &k.text);
         }
         c
     }
@@ -88,23 +130,86 @@ impl Classifier {
     /// The flag of the next candidate, which then counts as "earlier" for the ones after it.
     pub fn next(&mut self, text: &str) -> Dup {
         let head: String = text.chars().take(40).collect();
+        let i = self.n;
+        self.n += 1;
         let earlier = self.earlier.first_then_push(
-            (
-                format!("this import: \"{}…\"", clean(&head)),
-                text.to_owned(),
-            ),
+            Ref {
+                name: format!("this import: \"{}…\"", clean(&head)),
+                text: text.to_owned(),
+                memory: None,
+                cand: Some(i),
+            },
             text,
         );
-        if let Some(name) = self.exact.get(&normalize(text)) {
-            return Dup::Exact(name.clone());
+        if let Some(r) = self.exact.get(&normalize(text)) {
+            return Dup::Exact(r.clone());
         }
-        match self.known.first(text).or(earlier) {
+        let known = self.known.first(text);
+        // A held memory whose subject this one repairs is replaced, not asked about.
+        if let Some((_, r)) = &known {
+            if repairs_subject(text, &r.text) {
+                return Dup::Repairs(r.clone());
+            }
+        }
+        match known.or(earlier) {
             None => Dup::None,
-            Some((Likely::Duplicate, (who, old))) if adds_content(text, &old) => Dup::Update(who),
-            Some((Likely::Duplicate, (who, _))) => Dup::Likely(who),
-            Some((Likely::Conflict, (who, _))) => Dup::Conflict(who),
+            Some((Likely::Duplicate, r)) if adds_content(text, &r.text) => Dup::Update(r),
+            Some((Likely::Duplicate, r)) => Dup::Likely(r),
+            Some((Likely::Conflict, r)) => Dup::Conflict(r),
         }
     }
+}
+
+/// Where one candidate lands in a real import (SPEC-09 §1), shared by the dry-run, `--quick`
+/// and the app's wizard.
+#[derive(Clone, Debug)]
+pub struct Planned {
+    /// How it relates to what is held.
+    pub dup: Dup,
+    /// Rejected by the owner before: skipped.
+    pub rejected: bool,
+    /// Its group, labels and why; `None`: skipped.
+    pub placed: Option<Placement>,
+    /// The memory it replaces when accepted (a repaired subject).
+    pub supersedes: Option<MemoryId>,
+}
+
+/// Plan an import: duplicates, then the triage of each candidate.
+pub fn plan(
+    cands: &[Candidate],
+    known: &[Known],
+    rejected: &[bool],
+    asked: &[Option<String>],
+    treated_as_you: &[String],
+    veto: &dyn Veto,
+) -> Vec<Planned> {
+    let mut dups = Classifier::new(known);
+    cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let dup = dups.next(&c.text);
+            let rejected = rejected.get(i).copied().unwrap_or(false);
+            let asked = asked.get(i).and_then(|a| a.as_deref());
+            let skip = rejected || matches!(dup, Dup::Exact(_) | Dup::Likely(_));
+            let flag = match dup {
+                Dup::Conflict(_) => Flag::Conflict,
+                Dup::Update(_) => Flag::Update,
+                _ => Flag::None,
+            };
+            let placed = place(c, skip, flag, asked, veto, treated_as_you);
+            let supersedes = match &dup {
+                Dup::Repairs(r) if placed.is_some() => r.memory,
+                _ => None,
+            };
+            Planned {
+                dup,
+                rejected,
+                placed,
+                supersedes,
+            }
+        })
+        .collect()
 }
 
 /// One candidate as shown.
@@ -145,21 +250,19 @@ pub fn render(
     veto: &dyn Veto,
 ) -> String {
     let mut out = String::new();
-    let mut dups = Classifier::new(known);
+    let planned = plan(cands, known, rejected, asked, treated_as_you, veto);
     let mut rows: Vec<Row<'_>> = cands
         .iter()
+        .zip(planned)
         .enumerate()
-        .map(|(i, c)| {
-            let dup = dups.next(&c.text);
-            let rejected = rejected.get(i).copied().unwrap_or(false);
+        .map(|(i, (c, p))| {
+            let Planned {
+                dup,
+                rejected,
+                placed,
+                ..
+            } = p;
             let asked = asked.get(i).and_then(|a| a.as_deref());
-            let skip = rejected || matches!(dup, Dup::Exact(_) | Dup::Likely(_));
-            let flag = match dup {
-                Dup::Conflict(_) => Flag::Conflict,
-                Dup::Update(_) => Flag::Update,
-                _ => Flag::None,
-            };
-            let placed = place(c, skip, flag, asked, veto, treated_as_you);
             Row {
                 c,
                 why: SensitiveLabeler
@@ -201,10 +304,11 @@ pub fn render(
         }
         let flag = match &r.dup {
             Dup::None => String::new(),
-            Dup::Exact(id) => format!("  [duplicate of {id}: dropped]"),
-            Dup::Likely(id) => format!("  [likely duplicate of {id}, adds nothing]"),
-            Dup::Update(id) => format!("  [updates {id}]"),
-            Dup::Conflict(id) => format!("  [conflicts with {id}]"),
+            Dup::Exact(r) => format!("  [duplicate of {}: dropped]", r.name),
+            Dup::Likely(r) => format!("  [likely duplicate of {}, adds nothing]", r.name),
+            Dup::Update(r) => format!("  [updates {}]", r.name),
+            Dup::Conflict(r) => format!("  [conflicts with {}]", r.name),
+            Dup::Repairs(r) => format!("  [repairs the subject of {}: replaces it]", r.name),
         };
         let note =
             r.c.note
@@ -392,6 +496,14 @@ pub fn render(
     out
 }
 
+/// The owner's corrections (SPEC-09 §6), as `doctor` and the dry-run print them.
+pub fn corrections_line(c: &tabelion_door::corrections::Counts) -> String {
+    format!(
+        "corrections: {} placed as ready then marked sensitive (target 0), {} asked about and marked sensitive, {} marked not sensitive",
+        c.ready_to_sensitive, c.ask_to_sensitive, c.not_sensitive
+    )
+}
+
 /// Load what the space holds (read-only), check rejections, print the report.
 pub async fn report(
     dir: &Path,
@@ -413,6 +525,7 @@ pub async fn report(
         .filter_map(|m| {
             Some(Known {
                 id: short(&m.id),
+                memory_id: m.id,
                 text: m.content.clone()?,
                 accepted: m.status == MemoryStatus::Accepted,
             })
@@ -435,5 +548,8 @@ pub async fn report(
             veto
         )
     );
+    if let Ok(c) = tabelion_door::corrections::load(&v, &sp).await {
+        println!("{}", dim(&corrections_line(&c)));
+    }
     Ok(())
 }

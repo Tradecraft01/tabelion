@@ -19,6 +19,7 @@ mod ledger_cmd;
 mod me;
 mod memories;
 mod proxy;
+mod quick;
 mod review;
 mod review_session;
 mod signature;
@@ -56,7 +57,7 @@ Your memories
 
 Bring in what other assistants learned
   tabelion import PATH [--from chatgpt|claude] [--conversations] [--extractor auto|heuristic|ollama]
-                       [--tag REF=me|other:NAME|roleplay]... [--verbose] [--dry-run]
+                       [--tag REF=me|other:NAME|roleplay]... [--verbose] [--dry-run | --quick [--json]]
                                          a ChatGPT or Claude export: a .zip, conversations.json, or a
                                          Claude manifest.json / its folder / a zip of its parts. The
                                          memories file is read first; conversations only with
@@ -64,12 +65,18 @@ Bring in what other assistants learned
                                          answers. Conversations that look like another person are
                                          asked about (or held back; --tag decides them). --dry-run
                                          lists every candidate with its labels and why, proposes
-                                         nothing and writes nothing
+                                         nothing and writes nothing. --quick: Tabelion places what
+                                         it can (sensitive facts locked, the rest ready) and asks
+                                         only about real doubts: s sensitive · f fine · d delete
+                                         (p replace · b keep both · o keep old for an update); the
+                                         rest stays waiting. --json: no questions; the last line is
+                                         the result as JSON (the app's wizard)
   tabelion review [--label X] [--from SOURCE] [--by-label]
                                          proposals waiting for you (imports and agents); on a terminal,
                                          grouped by label, one key each: a accept · r reject · l relabel
                                          · A/R the rest of the group · t whose conversation · s skip ·
-                                         q quit (one unlock for the whole batch)
+                                         q quit (one unlock for the whole batch); a likely duplicate:
+                                         o keep old · p replace · b keep both
   tabelion review list [--label X] [--from SOURCE] [--by-label]   just the table
   tabelion review session                        the one-key walk, keys read from stdin when piped
   tabelion review accept <id> [--labels a,b]

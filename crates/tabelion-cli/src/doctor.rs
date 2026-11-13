@@ -186,6 +186,18 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
                 Ok(None) => r.ok("ledger: none yet (created when an agent first connects)"),
                 Err(e) => r.fail(&format!("ledger: {e}")),
             }
+            // SPEC-09 §6: the owner's corrections; the first number should stay 0.
+            match tabelion_door::corrections::load(&v, &space(&cfg, &v)).await {
+                Ok(c) => {
+                    let line = crate::dry_run::corrections_line(&c);
+                    if c.ready_to_sensitive > 0 {
+                        r.warn(&line);
+                    } else {
+                        r.ok(&line);
+                    }
+                }
+                Err(e) => r.warn(&format!("corrections: {e:#}")),
+            }
         }
         Err(e) => r.fail(&format!("cannot open your data: {e:#}")),
     }

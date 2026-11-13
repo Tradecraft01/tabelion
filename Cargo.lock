@@ -3696,6 +3696,7 @@ dependencies = [
  "anyhow",
  "indexmap 2.14.2",
  "rustix",
+ "serde",
  "serde_json",
  "tabelion-core",
  "tabelion-door",

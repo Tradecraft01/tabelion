@@ -27,7 +27,8 @@ use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 pub use dedup::{
-    adds_content, first_likely, jaccard, likely_duplicate, normalize, Likely, LikelyIndex,
+    adds_content, first_likely, jaccard, likely_duplicate, normalize, repairs_subject, Likely,
+    LikelyIndex,
 };
 pub use extract::{extract, extract_memories, Candidate};
 pub use labeler::{KeywordLabeler, Labeler};

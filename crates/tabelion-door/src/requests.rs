@@ -24,8 +24,19 @@ use crate::DoorError;
 /// KeyStore namespace of persisted grant requests.
 pub const NS_REQUESTS: &str = "requests";
 
+/// TTL of an "Always for this app" grant (ADR-0024 §3): ten years, like the save grant
+/// (a grant without expiry would be an event-schema change).
+pub const ALWAYS_TTL_SECS: u64 = 10 * 365 * 86_400;
+
 /// Most pending requests one agent may have stored; more are refused with `rate_limited`.
 pub const MAX_PENDING_PER_AGENT: usize = 32;
+
+/// A general label: canonical and not protected (work, projects, preferences, food, travel,
+/// contact). Only these may be granted "Always" from the prompt (ADR-0024 §3).
+pub fn is_general(label: &str) -> bool {
+    tabelion_core::vocabulary::is_canonical(label)
+        && !tabelion_core::vocabulary::is_protected(label)
+}
 
 fn pending_key(id: &uuid::Uuid) -> String {
     format!("pending/{id}")
@@ -50,6 +61,13 @@ pub enum OwnerDecision {
     /// `min(requested TTL, 3600 s)`. The caller checks that connection is still open.
     /// `labels` may narrow (never widen) the requested labels; the grant carries them.
     Once {
+        /// Non-empty subset of the requested labels, if any.
+        labels: Option<Vec<Label>>,
+    },
+    /// "Always for this app" (ADR-0024 §3): a standing grant for [`ALWAYS_TTL_SECS`], longer
+    /// than the agent asked. Only when every granted label is general (canonical, not
+    /// protected). `labels` may narrow (never widen) the requested labels.
+    Always {
         /// Non-empty subset of the requested labels, if any.
         labels: Option<Vec<Label>>,
     },
@@ -80,6 +98,9 @@ pub struct DecidedRequest {
     /// Where it was decided (SPEC-07.1; absent in records decided before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Channel>,
+    /// "Always for this app" (ADR-0024 §3; absent before).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 /// Where a decision was made.
@@ -275,6 +296,7 @@ where
                 scope: GrantScope::Standing,
                 decided_at: now,
                 channel: Some(channel),
+                always: false,
             };
             let value = seal(vault, space, &dkey, &out)?;
             vault.store().clone().kv_batch(move_ops(value)).await?;
@@ -284,7 +306,10 @@ where
         OwnerDecision::Once { .. } if request.session.is_none() => Err(DoorError::Config(
             "this request did not come over a live connection; allow it for a time instead".into(),
         )),
-        OwnerDecision::Once { .. } | OwnerDecision::Approve { .. } => {
+        OwnerDecision::Once { .. }
+        | OwnerDecision::Approve { .. }
+        | OwnerDecision::Always { .. } => {
+            let always = matches!(decision, OwnerDecision::Always { .. });
             let (ttl_secs, labels, scope) = match decision {
                 OwnerDecision::Approve { ttl_secs, labels } => {
                     (ttl_secs, labels, GrantScope::Standing)
@@ -294,9 +319,11 @@ where
                     labels,
                     GrantScope::Session,
                 ),
+                OwnerDecision::Always { labels } => (None, labels, GrantScope::Standing),
                 OwnerDecision::Deny => unreachable!("handled above"),
             };
             let ttl = match ttl_secs {
+                _ if always => ALWAYS_TTL_SECS,
                 Some(t) if t == 0 || t > request.ttl_secs => {
                     return Err(DoorError::Config(format!(
                         "--ttl must be between 1 and the requested {} seconds",
@@ -319,6 +346,12 @@ where
                 }
                 None => request.labels.clone(),
             };
+            if always && !labels.iter().all(|l| is_general(l.as_str())) {
+                return Err(DoorError::Config(
+                    "\"Always\" is only for general labels; protected labels are asked each time"
+                        .into(),
+                ));
+            }
             let gid = GrantId::new();
             let out = DecidedRequest {
                 approved: true,
@@ -328,6 +361,7 @@ where
                 scope,
                 decided_at: now,
                 channel: Some(channel),
+                always,
                 request,
             };
             let value = seal(vault, space, &dkey, &out)?;

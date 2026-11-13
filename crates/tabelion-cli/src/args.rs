@@ -39,6 +39,8 @@ const BOOL_FLAGS: &[&str] = &[
     "once",
     "conversations",
     "dry-run",
+    "quick",
+    "json",
     "save",
     "no-save",
     "by-label",

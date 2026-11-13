@@ -174,6 +174,9 @@ fn key_rotation_fixture_extends_v1_and_matches() {
     assert_eq!(Op::OwnerNamesSet.code(), 26, "{GUARD}");
     assert_eq!(Op::OwnerNamesSet.name(), "owner_names_set", "{GUARD}");
     assert_eq!(Op::from_code(26), Op::OwnerNamesSet, "{GUARD}");
+    assert_eq!(Op::QuickSetup.code(), 27, "{GUARD}");
+    assert_eq!(Op::QuickSetup.name(), "quick_setup", "{GUARD}");
+    assert_eq!(&VIA_QUICK_ID, b"tabelion:via-qck", "{GUARD}");
     assert_eq!(&VIA_APP_ID, b"tabelion:via-app", "{GUARD}");
     assert_eq!(&VIA_CLI_ID, b"tabelion:via-cli", "{GUARD}");
     assert_eq!(&ATTRIBUTION_ME_ID, b"tabelion:attr-me", "{GUARD}");

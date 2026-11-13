@@ -132,10 +132,20 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
             "tag",
             "verbose",
             "dry-run",
+            "quick",
+            "json",
         ],
         2,
     )?;
     let dry = a.has("dry-run");
+    let quick = a.has("quick");
+    let json_out = a.has("json");
+    if json_out && !quick {
+        return Err(usage("--json goes with --quick"));
+    }
+    if quick && dry {
+        return Err(usage("--quick and --dry-run: use one"));
+    }
     adapters::set_verbose(a.has("verbose"));
     let path = PathBuf::from(a.need(1, "the export (manifest.json, its folder, or a .zip)")?);
     let from = a
@@ -361,25 +371,68 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         }
     }
 
+    let mut yours: Vec<String> = Vec::new();
+    for (o, n) in &subjects {
+        if matches!(decided.get(o), None | Some(Tag::Me)) {
+            yours.push(n.clone());
+        }
+    }
+    if quick {
+        for n in &yours {
+            println!(
+                "Treating '{}' as you (the memories file is about them; if not: --tag ...=other:NAME).",
+                crate::ui::clean(n)
+            );
+        }
+        // SPEC-09 §7: the name becomes one of the owner's stored names.
+        if !yours.is_empty() {
+            crate::me::add_names(&mut owner, &yours).await?;
+        }
+        let names: Vec<String> = serde_json::from_value(
+            owner.call(json!({"op": "owner_names_get"})).await?["names"].clone(),
+        )
+        .unwrap_or_default();
+        let sent: Vec<Candidate> = send.iter().map(|&i| cands[i].clone()).collect();
+        let veto = adapters::veto(choice);
+        let out =
+            crate::quick::run(dir, &mut owner, &sent, &names, veto.as_ref(), import_item).await?;
+        so_far.proposed =
+            out.counts.locked + out.counts.ready + out.counts.ask + out.counts.set_aside;
+        summary(&flags, &held, &others, roleplay, &by, &path, want_conv);
+        if json_out {
+            let held_n: usize = held.iter().map(|o| by[o].len()).sum();
+            println!(
+                "{}",
+                json!({"quick": out, "summary": crate::quick::summary(&out),
+                    "held": held_n, "treated_as_you": yours})
+            );
+            return Ok(());
+        }
+        println!("{}", crate::quick::summary(&out));
+        if !out.ask.is_empty() {
+            if crate::review_session::on_terminal() {
+                let mut input = stdin_input();
+                crate::quick::ask(&mut owner, &out.ask, input.as_mut()).await?;
+            } else {
+                println!(
+                    "{} wait for you: proposed, owner only, served to no agent. tabelion review",
+                    out.ask.len()
+                );
+            }
+        }
+        println!(
+            "{}",
+            dim("Change any of this in Context, or with tabelion list / review.")
+        );
+        return Ok(());
+    }
     let mut proposed_labels: Vec<String> = Vec::new();
     let (mut proposed, mut known, mut rejected) = (0usize, 0usize, 0usize);
     if !send.is_empty() {
         for chunk in send.chunks(BATCH) {
             let items: Vec<ImportItem> = chunk
                 .iter()
-                .map(|&i| {
-                    let c = &cands[i];
-                    ImportItem {
-                        content: c.text.clone(),
-                        labels: c.labels.clone(),
-                        source: c.provenance_source(),
-                        origin_ref: Some(c.origin_ref()),
-                        ts: c.message_ts,
-                        confidence: c.confidence,
-                        derivation: (c.derivation != extract::DERIVATION)
-                            .then(|| c.derivation.clone()),
-                    }
-                })
+                .map(|&i| import_item(&cands[i], &cands[i].labels))
                 .collect();
             let r = owner.call(json!({"op": "import", "items": items})).await?;
             proposed += r["proposed"].as_array().map_or(0, Vec::len);
@@ -392,14 +445,12 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     println!(
         "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
     );
-    let mut yours: Vec<String> = Vec::new();
     for (o, n) in &subjects {
         if matches!(decided.get(o), None | Some(Tag::Me)) {
             println!(
                 "Treating '{}' as you (the memories file is about them; if not: --tag {o}=other:NAME).",
                 crate::ui::clean(n)
             );
-            yours.push(n.clone());
         }
     }
     // SPEC-09 §7: the name becomes one of the owner's stored names, so a door save that says
@@ -435,6 +486,19 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         println!("None of them is visible to any agent until you accept it: tabelion review");
     }
     Ok(())
+}
+
+/// The daemon's import item for a candidate, with `labels`.
+fn import_item(c: &Candidate, labels: &[tabelion_core::Label]) -> ImportItem {
+    ImportItem {
+        content: c.text.clone(),
+        labels: labels.to_vec(),
+        source: c.provenance_source(),
+        origin_ref: Some(c.origin_ref()),
+        ts: c.message_ts,
+        confidence: c.confidence,
+        derivation: (c.derivation != extract::DERIVATION).then(|| c.derivation.clone()),
+    }
 }
 
 /// Marks an attribution group of a memories file's facts about another person.

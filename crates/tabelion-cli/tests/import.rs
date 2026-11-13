@@ -928,3 +928,100 @@ fn the_imported_subject_becomes_the_owners_name_at_the_door() {
         "normalised: {list}"
     );
 }
+
+/// SPEC-09 §3 (`--quick`, the wizard's engine): Locked and Ready are accepted with no
+/// question, nothing sensitive is Ready, Ask and set-aside facts wait, the choice is one ledger
+/// entry, and a fact repairing an older fact's subject replaces it (§7b.1).
+#[test]
+fn quick_setup_places_without_homework() {
+    let e = Env::new();
+    e.init();
+    e.ok(&[
+        "remember",
+        "He works mostly in Python and dbt, and he reviews the team's pull requests every morning",
+        "--labels",
+        "work",
+    ]);
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let out = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--quick",
+        "--json",
+    ]);
+    let last = out.lines().last().expect("json line");
+    let j: serde_json::Value = serde_json::from_str(last).expect("json");
+    let q = &j["quick"];
+    let n = |k: &str| q["counts"][k].as_u64().expect("count");
+    assert_eq!(
+        (n("locked"), n("ready"), n("ask"), n("set_aside")),
+        (10, 9, 6, 4),
+        "{last}"
+    );
+    assert!(n("ask") <= 6, "at most a handful of questions");
+    assert_eq!(j["held"], 1, "Mikel's job waits for attribution");
+    assert_eq!(j["treated_as_you"][0], "Aitor Zubia");
+    let protected = |f: &serde_json::Value| {
+        f["labels"]
+            .as_array()
+            .expect("labels")
+            .iter()
+            .any(|l| tabelion_core::vocabulary::is_protected(l.as_str().expect("label")))
+    };
+    for f in q["ready"].as_array().expect("ready") {
+        assert!(!protected(f), "nothing sensitive is ready: {f}");
+    }
+    for f in q["locked"].as_array().expect("locked") {
+        assert!(protected(f), "{f}");
+    }
+    let update = q["ask"]
+        .as_array()
+        .expect("ask")
+        .iter()
+        .find(|f| f["flag"] == "update")
+        .expect("the promotion is asked about");
+    assert_eq!(update["suggest"], "replace");
+    assert!(update["other"]["id"].is_string());
+    assert!(
+        j["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("4 summaries of past chats set aside"),
+        "{j}"
+    );
+    assert_eq!(q["replaced"], 1, "{last}");
+
+    // Accepted: what Tabelion placed, and the repaired subject in place of "He …".
+    let list = e.ok(&["list"]);
+    assert!(list.contains("Aitor works mostly in Python"), "{list}");
+    assert!(!list.contains("He works mostly in Python"), "{list}");
+    assert!(list.contains("Aitor drinks green tea"), "{list}");
+    let waiting = e.ok(&["review", "list"]);
+    assert!(
+        waiting.contains("promoted to Lead Data Engineer"),
+        "{waiting}"
+    );
+    let ledger = ledger_now(&e);
+    assert_eq!(ledger.matches("quick_setup").count(), 1, "{ledger}");
+
+    // Again: nothing new; every fact is already held.
+    let out = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--quick",
+        "--json",
+    ]);
+    let j: serde_json::Value =
+        serde_json::from_str(out.lines().last().expect("line")).expect("json");
+    let c = &j["quick"]["counts"];
+    assert_eq!(
+        (c["locked"].as_u64(), c["ready"].as_u64(), c["ask"].as_u64()),
+        (Some(0), Some(0), Some(0)),
+        "{j}"
+    );
+    assert!(e.out(&["import", &zip, "--json"]).status.code() == Some(2));
+}

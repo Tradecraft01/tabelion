@@ -208,6 +208,26 @@ pub enum OpCall {
         /// Candidates.
         items: Vec<crate::owner::ImportItem>,
     },
+    /// The owner chose quick setup (ADR-0024): op 27, then accept each placed fact with the
+    /// `tabelion:via-qck` marker. At most 5000 per call.
+    QuickSetup {
+        /// Facts Tabelion placed in Locked or Ready.
+        accept: Vec<QuickAccept>,
+        /// What the import placed.
+        counts: QuickCounts,
+    },
+    /// Accept a proposal in place of another memory (SPEC-09 §7b.1, "replace it").
+    Replace {
+        /// The proposal.
+        memory_id: MemoryId,
+        /// The memory it replaces.
+        old_id: MemoryId,
+        /// Labels to accept it with.
+        #[serde(default)]
+        labels: Option<Vec<Label>>,
+    },
+    /// The owner's corrections, counted by direction (SPEC-09 §6).
+    Corrections,
     /// Accept a proposed memory, optionally with other labels.
     Accept {
         /// Memory.
@@ -333,6 +353,10 @@ pub struct RequestMsg {
     /// prompt says so. Additive.
     #[serde(default)]
     pub contacts_hidden: bool,
+    /// Up to 5 matching memories whose protected labels raised this prompt (ADR-0024 §4):
+    /// ids only; the app reads their text itself. Additive.
+    #[serde(default)]
+    pub matching: Vec<MemoryId>,
 }
 
 impl From<&GrantRequest> for RequestMsg {
@@ -347,6 +371,7 @@ impl From<&GrantRequest> for RequestMsg {
             reason: r.reason.clone(),
             at: r.at,
             contacts_hidden: false,
+            matching: r.matching.clone(),
         }
     }
 }
@@ -372,8 +397,43 @@ pub enum DecisionMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         labels: Option<Vec<Label>>,
     },
+    /// "Always for this app" (ADR-0024 §3): a standing grant for ten years, only for general
+    /// labels, optionally narrowed. Additive.
+    Always {
+        /// Non-empty subset of the requested labels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<Vec<Label>>,
+    },
     /// Refuse.
     Deny,
+}
+
+/// One fact Tabelion placed in quick setup (ADR-0024 §5): accept it, replacing `supersedes`
+/// when the new fact only repairs the old one's subject (SPEC-09 §7b.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickAccept {
+    /// The proposal.
+    pub memory_id: MemoryId,
+    /// The memory it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<MemoryId>,
+}
+
+/// What a quick-setup import placed (counts only; hashed into op 27).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickCounts {
+    /// Locked.
+    pub locked: usize,
+    /// Ready.
+    pub ready: usize,
+    /// Ask.
+    pub ask: usize,
+    /// Set aside.
+    pub set_aside: usize,
+    /// Skipped.
+    pub skipped: usize,
 }
 
 /// One attribution decision on the wire: `{origin, tag: me|other|roleplay, name?}`.
@@ -490,6 +550,31 @@ mod tests {
                 .expect("ser")
             );
         }
+        let c: Call = serde_json::from_value(json!({"id": 4, "op": "decide", "request_id": rid,
+                "decision": {"always": {"labels": ["food"]}}}))
+        .expect("always");
+        assert_eq!(
+            c.op,
+            OpCall::Decide {
+                request_id: rid,
+                decision: DecisionMsg::Always {
+                    labels: Some(vec![Label::new("food").expect("l")])
+                }
+            }
+        );
+        let m = MemoryId::new();
+        let c: Call = serde_json::from_value(json!({"id": 5, "op": "quick_setup",
+            "accept": [{"memory_id": m}, {"memory_id": m, "supersedes": m}],
+            "counts": {"locked": 1, "ready": 1, "ask": 0, "set_aside": 0, "skipped": 0}}))
+        .expect("quick_setup");
+        assert!(matches!(c.op, OpCall::QuickSetup { ref accept, .. } if accept.len() == 2));
+        let c: Call =
+            serde_json::from_value(json!({"id": 6, "op": "replace", "memory_id": m, "old_id": m}))
+                .expect("replace");
+        assert!(matches!(c.op, OpCall::Replace { labels: None, .. }));
+        let c: Call =
+            serde_json::from_value(json!({"id": 7, "op": "corrections"})).expect("corrections");
+        assert_eq!(c.op, OpCall::Corrections);
         assert!(serde_json::from_value::<Call>(json!({"id": 3, "op": "drop_tables"})).is_err());
         let e = serde_json::to_value(Event::Request {
             request: RequestMsg {
@@ -502,6 +587,7 @@ mod tests {
                 reason: None,
                 at: 0,
                 contacts_hidden: true,
+                matching: vec![],
             },
         })
         .expect("event");

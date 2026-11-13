@@ -8,6 +8,7 @@
 pub mod attribution;
 pub mod clock;
 pub mod config;
+pub mod corrections;
 pub mod daemon;
 pub mod door;
 pub mod error;

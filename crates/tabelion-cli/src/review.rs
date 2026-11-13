@@ -29,12 +29,12 @@ fn labels_str(l: &[Label]) -> String {
 /// memories, then against the proposals waiting before it (so the first of a pair is not
 /// flagged). Lexical, never stored; indexed, so a large import stays fast.
 pub(crate) fn likely_flags(
-    accepted: &[(String, &str)],
+    accepted: &[(MemoryId, &str)],
     waiting: &[&Memory],
-) -> HashMap<MemoryId, (Likely, String)> {
+) -> HashMap<MemoryId, (Likely, Other)> {
     let mut known = LikelyIndex::new();
     for (id, t) in accepted {
-        known.push(id.clone(), t);
+        known.push(Other::new(*id, t), t);
     }
     let mut earlier = LikelyIndex::new();
     let mut flags = HashMap::new();
@@ -42,7 +42,7 @@ pub(crate) fn likely_flags(
         let Some(text) = m.content.as_deref() else {
             continue;
         };
-        let before = earlier.first_then_push(short(&m.id), text);
+        let before = earlier.first_then_push(Other::new(m.id, text), text);
         if let Some(f) = known.first(text).or(before) {
             flags.insert(m.id, f);
         }
@@ -50,12 +50,30 @@ pub(crate) fn likely_flags(
     flags
 }
 
+/// The memory a proposal likely duplicates or conflicts with.
+#[derive(Clone, Debug)]
+pub(crate) struct Other {
+    /// Id.
+    pub id: MemoryId,
+    /// Its text.
+    pub text: String,
+}
+
+impl Other {
+    fn new(id: MemoryId, text: &str) -> Self {
+        Self {
+            id,
+            text: text.to_owned(),
+        }
+    }
+}
+
 /// How a flag is shown.
-pub(crate) fn flag_str(f: Option<(Likely, String)>) -> String {
+pub(crate) fn flag_str(f: Option<(Likely, Other)>) -> String {
     match f {
         None => String::new(),
-        Some((Likely::Duplicate, id)) => yellow(&format!("likely dup of {id}")),
-        Some((Likely::Conflict, id)) => yellow(&format!("conflicts with {id}")),
+        Some((Likely::Duplicate, o)) => yellow(&format!("likely dup of {}", short(&o.id))),
+        Some((Likely::Conflict, o)) => yellow(&format!("conflicts with {}", short(&o.id))),
     }
 }
 
@@ -114,11 +132,11 @@ async fn list(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
     let st = v
         .state(&space(&cfg, &v))
         .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-    let accepted: Vec<(String, &str)> = st
+    let accepted: Vec<(MemoryId, &str)> = st
         .memories
         .values()
         .filter(|m| m.status == MemoryStatus::Accepted)
-        .filter_map(|m| Some((short(&m.id), m.content.as_deref()?)))
+        .filter_map(|m| Some((m.id, m.content.as_deref()?)))
         .collect();
     let all = pending(st);
     let mut shown: Vec<&&Memory> = all
