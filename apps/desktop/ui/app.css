@@ -56,6 +56,7 @@ button:active { filter: brightness(0.94); }
 button:disabled { opacity: 0.45; }
 button.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; }
 button.danger { color: var(--danger); }
+button.primary.danger { background: var(--danger); color: var(--accent-text); }
 button.link { border: 0; background: none; box-shadow: none; color: var(--accent); padding: 2px 4px; }
 input[type=text], input[type=password], textarea, select {
   font: inherit; color: var(--text); background: var(--surface);
@@ -137,6 +138,8 @@ tr.click:hover td { background: var(--chip-off); }
 .prompt .fact { display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
 .prompt .fact:last-child { border-bottom: 0; }
 .prompt .fact .text { white-space: pre-wrap; word-break: break-word; }
+.prompt .fact > div:first-child { flex: 1; min-width: 0; }
+.prompt .fact button { flex: none; }
 
 /* ---- import wizard ---- */
 .drop { border: 1.5px dashed var(--line); border-radius: var(--radius); padding: 36px 20px; text-align: center; background: var(--surface); }

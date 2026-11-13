@@ -25,7 +25,7 @@
         "label": "prompt",
         "title": "Tabelion",
         "url": "prompt.html",
-        "width": 460,
+        "width": 540,
         "height": 500,
         "resizable": false,
         "maximizable": false,
