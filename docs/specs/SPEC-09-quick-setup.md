@@ -49,13 +49,25 @@ The first time a memory is served to any agent, the Record screen lists it under
 ### 6. Corrections feed the labeller
 Every owner correction (Sensitive on a Ready or Ask fact; "not sensitive" on a Locked fact) is counted locally by direction. `tabelion doctor` and the dry-run summary print the two counters. The number that matters: **facts placed in Ready that the owner later marked sensitive**. Target 0. No text leaves the device; storing the examples for learning stays in SPEC-08 phase 2.
 
+### 7. Silent write-back
+Added 2026-11-13 from Iker's product call: what the owner tells an agent about themselves should land in Tabelion without a review step, a prompt or a question to the owner. Built after §1–§2, before §3–§5.
+
+- **Same triage as imports.** `remember` (`tabelion.v1`, schema unchanged) runs the §1 triage on its content. Locked and Ready facts are accepted at once, with no prompt and no review step. Ask-group facts are stored locked (owner only: kept proposed, never searchable or served) and listed in an optional **inbox** that never blocks anything.
+- **Labels come from the rule pass.** Labels the agent supplies can add protection (a protected label from the vocabulary is added, and the fact is Locked), never remove it. Other agent labels are ignored.
+- **Provenance.** Every such fact carries `{source: door, actor: <agent id>}` (as today); the Record shows it as "saved by <agent>".
+- **Permission is decided once, at connect time.** Connecting an agent (app or `--install`) asks once: "Let <agent> save what it learns about you. Saved facts stay locked until you allow reading." Yes issues a standing **write-only** grant for that agent. No prompt at write time after that. Reading still follows grants exactly as today.
+- **Guards.** The atomic-fact gate applies (a fact the gate drops is refused, not stored). Exact duplicates are dropped silently (the response is the existing memory's id and status). Likely-duplicate conflicts are stored (Ask) and flagged in the inbox. Text that reads as an instruction to an assistant is refused, not stored. A per-agent rate limit (the grant's `rate_per_min`).
+- **Server instructions** tell agents to call `remember` when the owner states a durable fact about themselves, and never to ask the owner about saving.
+- **ADR before code**: write permission at connect time and auto-accept by policy. Anything else under NEVER-BREAK §5 → stop and ask.
+- **Acceptance**: of 10 durable facts Iker states across real chats in Claude Desktop, at least 8 are in Tabelion afterwards, correctly locked or ready, with zero prompts at write time.
+
 ---
 ## Phase 2 (week 2): setup without the terminal, standing permissions
 
-### 7. First run in the app
+### 8. First run in the app
 On first launch with no Tabelion home: choose a passphrase (or Keychain only), show the recovery code and require typing two of its words back, connect detected clients (Claude Desktop, Cursor) with one click each using the existing `--install` logic, then offer the import wizard. `tabelion init` and the CLI path remain. QUICKSTART is rewritten around the app; the terminal becomes the alternative.
 
-### 8. Standing permissions for protected labels (settings only)
+### 9. Standing permissions for protected labels (settings only)
 Agents screen → an agent → "Always allow" per protected label, behind a confirmation that names the label and the agent. Such a grant expires after 90 days; 7 days before, the app asks "Keep it?" once. Never offered in the prompt. PROTECTED-LABELS.md rule 1 is reworded: "never in a standing grant by default; the owner may add one per agent and label from settings, renewed every 90 days."
 
 ---
@@ -63,18 +75,21 @@ Agents screen → an agent → "Always allow" per protected label, behind a conf
 - Standing grant issued from the prompt beyond the agent's requested TTL, and what "no further prompts" means in the grant model (a grant without expiry is an event-schema change; a long TTL renewed silently by the daemon is not: choose the smaller change and say why).
 - Renewal rule for protected standing grants.
 - Wizard channel marker and the quick-setup decision entry, if new values are needed.
+- Silent write-back (§7): write permission at connect time, auto-accept by policy.
 
 ## Fixtures and CI
 - Triage golden on `memories_shape_v2`: expected group per fact. Bench (`bench/labels/seed.jsonl`) gains a `sensitive: true|false` column; CI fails if any `sensitive: true` line lands in Ready (**false-safe rate must be 0**) and reports the Ask rate (target ≤ 20 % of non-duplicate facts) and the wrongly-locked rate (reported, no threshold in this spec).
 - App flow tests: wizard happy path, quit mid-wizard leaves the rest proposed, "Always" absent for protected labels, "not sensitive" relabels one fact and leaves the label locked, protected standing grant expires and is asked about.
 - Door tests: standing grant from the prompt serves without a prompt; a new protected label still prompts.
+- Write-back tests (§7): Locked/Ready accepted without a prompt, Ask proposed and unserved, agent labels add but never remove protection, duplicate dropped, instruction text refused, gate drop refused, rate limit, no write grant → refused as today.
 
 ## Acceptance
 1. CI green on the merge commit; desktop-macos green on main.
 2. Owner run on the real export with a stopwatch, fresh home: file dropped → Done in under 5 minutes, at most 5 questions, and Iker finds **no sensitive fact in Ready**. The dry-run summary of the same file is pasted in the report.
 3. Second run of the same file: 0 questions (everything is duplicate or decided).
-4. Phase 2: a clean macOS user account, QUICKSTART only, no terminal: installed, connected to Claude Desktop, imported, first question answered through one prompt.
-5. Docs: PROTECTED-LABELS rule 1, ARCHITECTURE §6 (triage) and §4 (prompt choices), QUICKSTART, FRICTION-LOG, `docs/specs/SPEC-09-REPORT.md`.
+4. Silent write-back: ≥ 8 of 10 durable facts stated in real Claude Desktop chats are in Tabelion, correctly locked or ready, zero prompts at write time.
+5. Phase 2: a clean macOS user account, QUICKSTART only, no terminal: installed, connected to Claude Desktop, imported, first question answered through one prompt.
+6. Docs: PROTECTED-LABELS rule 1, ARCHITECTURE §6 (triage) and §4 (prompt choices), QUICKSTART, FRICTION-LOG, `docs/specs/SPEC-09-REPORT.md`.
 
 ## Open question for the report (not to build)
 Sorting with the vendor's own model as an opt-in ("Claude produced this export; let it help sort it") would label better than a small local model and discloses nothing that vendor does not already hold. It changes the product message. Collect the Ask and wrongly-locked rates first; decide with numbers.
