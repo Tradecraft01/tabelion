@@ -392,13 +392,20 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     println!(
         "{proposed} candidate memories proposed ({known} already known, {rejected} rejected before, {repeats} repeated in the export)."
     );
+    let mut yours: Vec<String> = Vec::new();
     for (o, n) in &subjects {
         if matches!(decided.get(o), None | Some(Tag::Me)) {
             println!(
                 "Treating '{}' as you (the memories file is about them; if not: --tag {o}=other:NAME).",
                 crate::ui::clean(n)
             );
+            yours.push(n.clone());
         }
+    }
+    // SPEC-09 §7: the name becomes one of the owner's stored names, so a door save that says
+    // "Aitor …" is the owner's (`tabelion me` shows and edits them).
+    if !yours.is_empty() {
+        crate::me::add_names(&mut owner, &yours).await?;
     }
     summary(&flags, &held, &others, roleplay, &by, &path, want_conv);
     if remembered > 0 {

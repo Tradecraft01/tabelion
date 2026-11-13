@@ -16,6 +16,7 @@ mod home;
 mod import_cmd;
 mod keys;
 mod ledger_cmd;
+mod me;
 mod memories;
 mod proxy;
 mod review;
@@ -48,6 +49,8 @@ Set up
 Your memories
   tabelion list [--labels a,b] [--pending]
   tabelion show <id>
+  tabelion me [set NAME… | clear]        the names that are you: facts agents save about them are
+                                         yours (set from imports; \"I …\" is always yours)
   tabelion remember \"text\" --labels a,b
   tabelion forget <id> [--yes]           destroy a memory (also approves an agent's forget request)
 
@@ -76,7 +79,10 @@ Bring in what other assistants learned
   tabelion review clear-attribution [--yes]      ask again whose each imported conversation is
 
 AI clients (agents)
-  tabelion agent add <name> [--install claude-desktop|cursor | --print]
+  tabelion agent add <name> [--install claude-desktop|cursor | --print] [--save | --no-save]
+                                         asks once: let it save what it learns about you (saved
+                                         facts stay locked until you allow reading)
+  tabelion agent save <name>             let an agent save what it learns about you
   tabelion agent rekey <name> [--install claude-desktop|cursor | --print]
   tabelion uninstall claude-desktop|cursor
   tabelion agents                        agents, their clients and live grants
@@ -382,12 +388,14 @@ async fn run(a: Args) -> Result<()> {
         (Some("show"), _) => memories::show(&dir, &a).await,
         (Some("remember"), _) => memories::remember(&dir, &a).await,
         (Some("forget"), _) => memories::forget(&dir, &a).await,
-        (Some("agent"), Some("add")) => agents::agent_add(&dir, &a, false),
-        (Some("agent"), Some("rekey")) => agents::agent_add(&dir, &a, true),
+        (Some("agent"), Some("add")) => agents::agent_add(&dir, &a, false).await,
+        (Some("agent"), Some("rekey")) => agents::agent_add(&dir, &a, true).await,
+        (Some("agent"), Some("save")) => agents::agent_save(&dir, &a).await,
         (Some("agent"), _) => Err(usage(
-            "use `tabelion agent add <name>` or `tabelion agent rekey <name>`",
+            "use `tabelion agent add <name>`, `tabelion agent rekey <name>` or `tabelion agent save <name>`",
         )),
         (Some("agents"), _) => agents::agents(&dir, &a).await,
+        (Some("me"), _) => me::me(&dir, &a).await,
         (Some("uninstall"), _) => agents::uninstall(&a),
         (Some("grant"), _) => agents::grant(&dir, &a).await,
         (Some("grants"), _) => agents::grants(&dir, &a).await,

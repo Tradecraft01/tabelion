@@ -869,3 +869,58 @@ fn the_document_subject_is_you_and_every_drop_is_listed() {
     );
     assert!(pending_texts(&e).contains("Aitor drinks green tea"));
 }
+
+/// SPEC-09 §7: "Treating '<Name>' as you" stores the name, and a save by an agent that says
+/// "<Name> …" is then the owner's (accepted), while another named person waits for review.
+#[test]
+fn the_imported_subject_becomes_the_owners_name_at_the_door() {
+    let e = Env::new();
+    e.init();
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert!(
+        out.contains("Saved 'Aitor Zubia' as one of your names"),
+        "{out}"
+    );
+    assert!(e.ok(&["me"]).contains("'Aitor Zubia'"));
+    // A second import adds nothing.
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert!(!out.contains("Saved 'Aitor Zubia'"), "{out}");
+
+    e.ok(&["agent", "add", "claude-desktop", "--print", "--save"]);
+    let key = e
+        .ok(&["agent", "rekey", "claude-desktop", "--print"])
+        .lines()
+        .skip_while(|l| !l.starts_with("Agent key for"))
+        .nth(1)
+        .map(|l| l.trim().to_owned())
+        .expect("key");
+    let mut door = Client::spawn(e.cmd(), Some(("claude-desktop", &key)));
+    let save = |door: &mut Client, t: &str| {
+        door.call(
+            "remember",
+            serde_json::json!({"content": t, "provenance": {"derivation": "verbatim"}}),
+        )["structuredContent"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(
+        save(&mut door, "Aitor prefers aisle seats on long flights"),
+        "accepted"
+    );
+    assert_eq!(
+        save(&mut door, "I cook a vegetarian dinner on Fridays"),
+        "accepted"
+    );
+    assert_eq!(
+        save(&mut door, "Laura cooks pasta every Sunday evening"),
+        "proposed"
+    );
+    door.close();
+    let list = e.ok(&["list"]);
+    assert!(
+        list.contains("Aitor cooks a vegetarian dinner on Fridays"),
+        "normalised: {list}"
+    );
+}

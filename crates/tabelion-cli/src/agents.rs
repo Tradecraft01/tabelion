@@ -13,6 +13,8 @@ use tabelion_door::{DecidedRequest, DoorConfig, NS_LEDGER};
 
 use crate::args::{tilde, usage, Args};
 use crate::client::Owner;
+use std::io::IsTerminal as _;
+
 use crate::clients::{self, Client, Uninstalled};
 use crate::memories::agent_name;
 use crate::ui::{by_prefix, clean, dim, excerpt, green, now_ms, short, span, table, utc, yellow};
@@ -74,9 +76,43 @@ async fn usage_count(v: &Vault<SqliteStore>, g: &Grant) -> Result<String> {
     })
 }
 
-/// `tabelion agent add <name> [--install CLIENT | --print]` and `agent rekey <name> …`.
-pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
-    a.only(&["install", "print"], 3)?;
+/// The save grant (ADR-0022 §1): write only, the canonical vocabulary, 10 years, 6 a minute.
+pub const SAVE_TTL_SECS: u64 = 10 * 365 * 86_400;
+/// Saves a minute under the save grant.
+pub const SAVE_RATE_PER_MIN: u32 = 6;
+
+/// The question asked once when an agent is connected (SPEC-09 §7).
+pub fn save_question(name: &str) -> String {
+    format!(
+        "Let {name} save what it learns about you. Saved facts stay locked until you allow reading."
+    )
+}
+
+/// Issue the save grant to `name` (an owner decision, recorded like any grant).
+pub async fn issue_save_grant(dir: &Path, name: &str) -> Result<String> {
+    let cfg = config(dir)?;
+    let agent = agent_by_name(&cfg, name)?;
+    let r = Owner::open(dir)
+        .await?
+        .call(json!({
+            "op": "grant", "agent_id": agent, "labels": tabelion_core::vocabulary::CANONICAL,
+            "ops": {"read": false, "write": true, "act": false},
+            "ttl_secs": SAVE_TTL_SECS,
+            "limits": {"rate_per_min": SAVE_RATE_PER_MIN, "budget": null, "count": null},
+        }))
+        .await?;
+    Ok(r["grant_id"].as_str().unwrap_or("").to_owned())
+}
+
+/// `tabelion agent add <name> [--install CLIENT | --print] [--save | --no-save]` and
+/// `agent rekey <name> …`. On a terminal, adding an agent asks the save question once
+/// (SPEC-09 §7); `--save` / `--no-save` answer it; without a terminal and without a flag the
+/// agent cannot save.
+pub async fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
+    a.only(&["install", "print", "save", "no-save"], 3)?;
+    if a.has("save") && a.has("no-save") {
+        return Err(usage("use either --save or --no-save"));
+    }
     let name = a.need(2, "agent name, e.g. claude-desktop")?;
     let client = a.flag("install").map(Client::parse).transpose()?;
     if client.is_some() && a.has("print") {
@@ -140,17 +176,53 @@ pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
     }
     if rekey {
         println!("The previous key no longer works; grants are unchanged.");
-    } else if !a.has("print") {
-        println!(
-            "{}",
-            dim(&format!(
-                "It can see nothing yet. Grant access, e.g.: tabelion grant {name} --labels food --read"
-            ))
-        );
+    } else {
+        let save = if a.has("save") {
+            true
+        } else if a.has("no-save") || a.has("print") || !std::io::stdin().is_terminal() {
+            false
+        } else {
+            println!("{} [y/N]", save_question(name));
+            crate::keys::confirm(crate::keys::stdin_input().as_mut())?
+        };
+        if save {
+            let id = issue_save_grant(dir, name).await?;
+            println!(
+                "{name} may save what it learns about you (grant {}); saved facts stay locked until you allow reading.",
+                short(&id)
+            );
+        } else if !a.has("print") {
+            println!(
+                "{}",
+                dim(&format!(
+                    "{name} cannot save facts. Allow it later: tabelion agent save {name}"
+                ))
+            );
+        }
+        if !a.has("print") {
+            println!(
+                "{}",
+                dim(&format!(
+                    "It can read nothing yet. Grant access, e.g.: tabelion grant {name} --labels food --read"
+                ))
+            );
+        }
     }
     if !cfg!(target_os = "macos") {
         println!("(Linux/CI: the door also needs TABELION_PASSPHRASE in its environment.)");
     }
+    Ok(())
+}
+
+/// `tabelion agent save <name>`: the save question answered yes after connecting.
+pub async fn agent_save(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&[], 3)?;
+    let name = a.need(2, "agent name (see `tabelion agents`)")?;
+    let id = issue_save_grant(dir, name).await?;
+    println!(
+        "{name} may save what it learns about you (grant {}); saved facts stay locked until you allow reading.",
+        short(&id)
+    );
     Ok(())
 }
 

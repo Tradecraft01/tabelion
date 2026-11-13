@@ -235,9 +235,10 @@ fn pending_lists_agent_proposals_and_forget_requests() {
         .expect("key");
     let tea = id_in_first_row(&e.ok(&["list"]));
     let mut door = Client::spawn(e.cmd(), Some(("cursor", &key)));
+    // About someone else: triaged to Ask, so it waits for review (SPEC-09 §7).
     let r = door.call(
         "remember",
-        json!({"content": "Likes oolong", "labels": ["food"], "provenance": {"derivation": "verbatim"}}),
+        json!({"content": "Laura drinks oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "verbatim"}}),
     );
     assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
     let full_tea = e.ok(&["show", &tea]);
@@ -253,7 +254,7 @@ fn pending_lists_agent_proposals_and_forget_requests() {
 
     let p = e.ok(&["list", "--pending"]);
     assert!(
-        p.contains("door:cursor") && p.contains("new") && p.contains("Likes oolong"),
+        p.contains("door:cursor") && p.contains("new") && p.contains("Laura drinks oolong"),
         "{p}"
     );
     assert!(
@@ -578,4 +579,49 @@ fn uninstall_restores_a_config_that_had_no_mcp_servers_and_keeps_later_edits() {
     let after: Value =
         serde_json::from_str(&std::fs::read_to_string(e.cursor_config()).expect("r")).expect("j");
     assert_eq!(after, json!({"theme": "light"}));
+}
+
+// ---- SPEC-09 §7: silent write-back ----
+
+/// The save question is answered once at connect time: `--save` issues the save grant
+/// (write only, every canonical label, 10 years, 6 a minute); without a terminal or a flag the
+/// agent cannot save; `agent save` allows it later.
+#[test]
+fn saving_is_decided_once_when_the_agent_is_connected() {
+    let e = Env::new();
+    e.init();
+    let out = e.ok(&["agent", "add", "claude-desktop", "--print", "--save"]);
+    assert!(
+        out.contains("claude-desktop may save what it learns about you"),
+        "{out}"
+    );
+    let g = e.ok(&["grants", "--agent", "claude-desktop"]);
+    assert!(
+        g.contains("write") && g.contains("credentials") && g.contains("work"),
+        "{g}"
+    );
+    assert!(!g.contains("read"), "write only: {g}");
+
+    let out = e.ok(&["agent", "add", "cursor"]);
+    assert!(out.contains("cursor cannot save facts"), "{out}");
+    assert!(!e.ok(&["grants", "--agent", "cursor"]).contains("write"));
+    let out = e.ok(&["agent", "save", "cursor"]);
+    assert!(
+        out.contains("cursor may save what it learns about you"),
+        "{out}"
+    );
+    assert!(e.ok(&["grants", "--agent", "cursor"]).contains("write"));
+    e.fails(&["agent", "add", "x", "--save", "--no-save"], 2);
+}
+
+#[test]
+fn me_shows_sets_and_clears_the_owners_names() {
+    let e = Env::new();
+    e.init();
+    assert!(e.ok(&["me"]).contains("No names stored"));
+    let out = e.ok(&["me", "set", "Iker Pascual", "  Iker "]);
+    assert!(out.contains("Your names: 'Iker Pascual', 'Iker'."), "{out}");
+    assert!(e.ok(&["me"]).contains("'Iker Pascual'"));
+    assert!(e.ok(&["me", "clear"]).contains("No names stored"));
+    e.fails(&["me", "set"], 2);
 }

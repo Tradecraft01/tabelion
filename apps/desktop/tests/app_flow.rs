@@ -449,7 +449,8 @@ async fn context_and_agents_screens() {
     let r = agent
         .tool(
             "remember",
-            json!({"content": "Ana prefers WhatsApp", "labels": ["contact"], "provenance": {"derivation": "verbatim"}}),
+            // About someone else: triaged to Ask, so it waits for review (SPEC-09 §7).
+            json!({"content": "Ana lives in Getxo near the beach", "labels": ["contact"], "provenance": {"derivation": "verbatim"}}),
         )
         .await;
     assert_eq!(r["status"], "proposed", "{r}");
