@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use tabelion_core::projection::GrantStatus;
 use tabelion_core::{
-    import::LikelyIndex, AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory, MemoryStatus,
-    Ops, SpaceId, SpaceState, SqliteStore, Vault,
+    import::{adds_content, Likely, LikelyIndex},
+    AgentId, Grant, GrantId, GrantScope, Label, Limits, Memory, MemoryId, MemoryStatus, Ops,
+    SpaceId, SpaceState, SqliteStore, Vault,
 };
 use tabelion_door::{Channel, DecidedRequest, DoorConfig, NS_LEDGER};
 use tabelion_ledger::{ActorKind, LedgerEntry, Op};
@@ -67,6 +68,8 @@ pub struct DecidedView {
     pub granted_ttl_secs: Option<u64>,
     /// "once" for a session grant.
     pub once: bool,
+    /// "Always for this app" (ADR-0024).
+    pub always: bool,
     /// When decided (unix ms).
     pub decided_at: i64,
     /// Who or where: `app`, `cli`, `system`; `None` for decisions recorded before SPEC-07.1.
@@ -91,6 +94,7 @@ impl From<&DecidedRequest> for DecidedView {
                 .then(|| d.labels.clone().unwrap_or_else(|| d.request.labels.clone())),
             granted_ttl_secs: d.ttl_secs,
             once: d.scope == GrantScope::Session,
+            always: d.always,
             decided_at: d.decided_at,
             by: d.channel.map(|c| match c {
                 Channel::App => "app",
@@ -122,6 +126,7 @@ fn record_decisions(
         granted_labels: None,
         granted_ttl_secs: None,
         once: false,
+        always: false,
         decided_at: e.ts,
         by: match e.actor.kind {
             ActorKind::System => Some("system"),
@@ -362,10 +367,15 @@ pub fn record(entries: &[LedgerEntry], cfg: &DoorConfig, now: i64, offset_min: i
 }
 
 /// The record's words for ops whose name says too little (ADR-0023).
-fn what(op: Op) -> Option<&'static str> {
-    match op {
-        Op::MemoryAlreadyHeld => Some("tried to save something you already have"),
-        Op::OwnerNamesSet => Some("changed your names"),
+fn what(e: &LedgerEntry) -> Option<&'static str> {
+    match (e.actor.kind, e.op) {
+        (_, Op::MemoryAlreadyHeld) => Some("tried to save something you already have"),
+        (_, Op::OwnerNamesSet) => Some("changed your names"),
+        (_, Op::QuickSetup) => Some("chose quick setup for an import"),
+        (_, Op::MemoryAccepted) if e.via() == Some(tabelion_ledger::Via::Quick) => {
+            Some("placed by Tabelion (quick setup)")
+        }
+        (ActorKind::Agent, Op::MemoryProposed) => Some("saved a fact"),
         _ => None,
     }
 }
@@ -387,7 +397,7 @@ pub fn entries(
             seq: e.seq,
             ts: e.ts,
             op: e.op.name(),
-            what: what(e.op),
+            what: what(e),
             kind: kind(e),
             objects: e
                 .objects()
@@ -422,8 +432,11 @@ pub struct MemoryView {
     pub source: String,
     /// Who wrote it (an agent's name, "You", or the importer).
     pub actor: String,
-    /// When (unix ms).
-    pub ts: i64,
+    /// The agent that saved it through the door ("saved by <agent>", SPEC-09 §7).
+    pub saved_by: Option<String>,
+    /// When the source says it was said (unix ms); `None` when the source has no date (a
+    /// memories file: never shown as 1970, SPEC-09 §7b.4).
+    pub ts: Option<i64>,
     /// How it was derived.
     pub derivation: String,
     /// Where in the source.
@@ -438,6 +451,20 @@ pub struct MemoryView {
     pub forget_requested_by: Option<String>,
     /// Close to an accepted memory (review queue only).
     pub possible_duplicate: bool,
+    /// The memory it updates, repeats or conflicts with (review queue only, SPEC-09 §7b.1).
+    pub other: Option<OtherView>,
+}
+
+/// The memory a proposal is close to, and how.
+#[derive(Clone, Debug, Serialize)]
+pub struct OtherView {
+    /// Id.
+    pub id: String,
+    /// Its text.
+    pub content: String,
+    /// `update` (adds information: default replace), `duplicate` or `conflict` (default keep
+    /// the old one).
+    pub kind: &'static str,
 }
 
 fn status(s: MemoryStatus) -> &'static str {
@@ -478,7 +505,9 @@ fn memory_view(
         Vec::new()
     };
     readable_by.sort();
+    let saved_by = (m.provenance.source == "door").then(|| actor.clone());
     MemoryView {
+        saved_by,
         id: m.id.to_string(),
         content: m.content.clone().unwrap_or_default(),
         labels: m.labels.clone(),
@@ -490,7 +519,7 @@ fn memory_view(
         status: status(m.status).into(),
         source: m.provenance.source.clone(),
         actor,
-        ts: m.provenance.ts,
+        ts: (m.provenance.ts > 0).then_some(m.provenance.ts),
         derivation: m.provenance.derivation.clone(),
         origin_ref: m.provenance.origin_ref.clone(),
         supersedes: m.provenance.supersedes.map(|s| s.to_string()),
@@ -498,6 +527,7 @@ fn memory_view(
         readable_by,
         forget_requested_by: m.forget_proposed.as_ref().map(|f| agent_name(names, &f.by)),
         possible_duplicate: false,
+        other: None,
     }
 }
 
@@ -548,8 +578,10 @@ pub fn context(
         .collect();
     memories.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
     let mut texts = LikelyIndex::new();
-    for t in accepted.iter().filter_map(|m| m.content.as_deref()) {
-        texts.push((), t);
+    for m in &accepted {
+        if let Some(t) = m.content.as_deref() {
+            texts.push((m.id, t.to_owned()), t);
+        }
     }
     let mut review: Vec<MemoryView> = st
         .memories
@@ -557,7 +589,19 @@ pub fn context(
         .filter(|m| m.status == MemoryStatus::Proposed)
         .map(|m| {
             let mut mv = memory_view(m, st, &names, now);
-            mv.possible_duplicate = texts.first(&mv.content).is_some();
+            mv.other =
+                texts
+                    .first(&mv.content)
+                    .map(|(l, (id, t)): (Likely, (MemoryId, String))| OtherView {
+                        id: id.to_string(),
+                        kind: match l {
+                            Likely::Duplicate if adds_content(&mv.content, &t) => "update",
+                            Likely::Duplicate => "duplicate",
+                            Likely::Conflict => "conflict",
+                        },
+                        content: t,
+                    });
+            mv.possible_duplicate = mv.other.is_some();
             mv
         })
         .collect();
@@ -586,6 +630,58 @@ pub fn memory(
         .get(&id)
         .filter(|m| !m.status.is_gone())
         .map(|m| memory_view(m, st, &agent_names(cfg), now)))
+}
+
+/// A memory served to an agent for the first time in the last 7 days (SPEC-09 §4).
+#[derive(Clone, Debug, Serialize)]
+pub struct FirstShared {
+    /// The memory (accepted, still live).
+    pub memory: MemoryView,
+    /// When it was first served (unix ms).
+    pub at: i64,
+    /// To which agent.
+    pub agent: String,
+}
+
+/// How long a memory stays under "Shared for the first time".
+pub const FIRST_SHARED_MS: i64 = 7 * DAY_MS;
+
+/// Memories first served to an agent within [`FIRST_SHARED_MS`] of `now`, newest first. From
+/// the record: the first search or pack that named each memory.
+pub fn first_shared(
+    entries: &[LedgerEntry],
+    v: &Vault<SqliteStore>,
+    cfg: &DoorConfig,
+    now: i64,
+) -> Result<Vec<FirstShared>, Error> {
+    let st = state(v, &space(cfg, v))?;
+    let names = agent_names(cfg);
+    let mut first: BTreeMap<[u8; 16], (i64, [u8; 16])> = BTreeMap::new();
+    for e in entries.iter().filter(|e| {
+        e.actor.kind == ActorKind::Agent
+            && matches!(e.op, Op::ContextSearched | Op::ContextPackServed)
+    }) {
+        for id in e.objects() {
+            first.entry(*id).or_insert((e.ts, e.actor.id));
+        }
+    }
+    let mut out: Vec<FirstShared> = first
+        .into_iter()
+        .filter(|(_, (ts, _))| *ts >= now - FIRST_SHARED_MS)
+        .filter_map(|(id, (ts, agent))| {
+            let m = st
+                .memories
+                .get(&MemoryId::from_uuid(uuid::Uuid::from_bytes(id)))
+                .filter(|m| m.status == MemoryStatus::Accepted)?;
+            Some(FirstShared {
+                memory: memory_view(m, st, &names, now),
+                at: ts,
+                agent: agent_name(&names, &AgentId::from_uuid(uuid::Uuid::from_bytes(agent))),
+            })
+        })
+        .collect();
+    out.sort_by_key(|f| std::cmp::Reverse(f.at));
+    Ok(out)
 }
 
 // ---- Agents ----
@@ -836,15 +932,25 @@ mod tests {
 
     #[test]
     fn the_record_says_what_a_dropped_save_and_a_name_change_were() {
+        let held = entry(ActorKind::Agent, Op::MemoryAlreadyHeld, 1, vec![]);
         assert_eq!(
-            what(Op::MemoryAlreadyHeld),
+            what(&held),
             Some("tried to save something you already have")
         );
-        assert_eq!(what(Op::OwnerNamesSet), Some("changed your names"));
-        assert_eq!(what(Op::MemoryProposed), None);
-        let held = entry(ActorKind::Agent, Op::MemoryAlreadyHeld, 1, vec![]);
         assert_eq!(kind(&held), Kind::Write);
         let names = entry(ActorKind::Member, Op::OwnerNamesSet, 2, vec![VIA_APP_ID]);
+        assert_eq!(what(&names), Some("changed your names"));
         assert_eq!(kind(&names), Kind::Owner);
+        let saved = entry(ActorKind::Agent, Op::MemoryProposed, 3, vec![[1; 16]]);
+        assert_eq!(what(&saved), Some("saved a fact"));
+        let placed = entry(
+            ActorKind::Member,
+            Op::MemoryAccepted,
+            4,
+            vec![[1; 16], tabelion_ledger::VIA_QUICK_ID],
+        );
+        assert_eq!(what(&placed), Some("placed by Tabelion (quick setup)"));
+        let own = entry(ActorKind::Member, Op::MemoryProposed, 5, vec![[1; 16]]);
+        assert_eq!(what(&own), None);
     }
 }

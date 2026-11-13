@@ -133,3 +133,15 @@ tr.click:hover td { background: var(--chip-off); }
 .prompt .actions { margin-top: auto; display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
 .prompt .actions .left { margin-right: auto; }
 .prompt .hint { font-size: 12px; color: var(--muted); min-height: 16px; margin: 6px 0 0; }
+.prompt .facts { max-height: 128px; overflow: auto; }
+.prompt .fact { display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.prompt .fact:last-child { border-bottom: 0; }
+.prompt .fact .text { white-space: pre-wrap; word-break: break-word; }
+
+/* ---- import wizard ---- */
+.drop { border: 1.5px dashed var(--line); border-radius: var(--radius); padding: 36px 20px; text-align: center; background: var(--surface); }
+.drop.over { border-color: var(--accent); background: var(--chip); }
+.doubt .content-text { font-size: 15px; margin: 4px 0 10px; white-space: pre-wrap; }
+.doubt .before { border-left: 3px solid var(--line); padding: 2px 0 2px 10px; margin: 0 0 10px; }
+.steps { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+details summary { cursor: default; }

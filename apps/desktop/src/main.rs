@@ -560,6 +560,8 @@ async fn cli(core: &Core, args: &[&str]) -> Res<String> {
         .args(args)
         .arg("--dir")
         .arg(&core.home)
+        // The record marks owner decisions made through the CLI it runs as the app's.
+        .env("TABELION_OWNER_CLIENT", "app")
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -582,21 +584,99 @@ fn client_arg(client: &str) -> Res<&'static str> {
     }
 }
 
+/// Connect a client. A new agent is asked once whether it may save what it learns
+/// (SPEC-09 §7): `save` true issues the write-only save grant, false issues none.
 #[tauri::command]
-async fn install(core: State<'_, Core>, agent: String, client: String, new: bool) -> Res<String> {
+async fn install(
+    core: State<'_, Core>,
+    agent: String,
+    client: String,
+    new: bool,
+    save: Option<bool>,
+) -> Res<String> {
     let c = client_arg(&client)?;
     let verb = if new { "add" } else { "rekey" };
-    cli(&core, &["agent", verb, &agent, "--install", c]).await
+    let mut args = vec!["agent", verb, &agent, "--install", c];
+    if new {
+        args.push(if save == Some(true) {
+            "--save"
+        } else {
+            "--no-save"
+        });
+    }
+    cli(&core, &args).await
+}
+
+/// Let an agent save what it learns (the save grant), after it was connected without.
+#[tauri::command]
+async fn allow_saving(core: State<'_, Core>, agent: String) -> Res<String> {
+    cli(&core, &["agent", "save", &agent]).await
+}
+
+/// The wizard's import (SPEC-09 §3): quick setup through the CLI (`--quick --json`). `path`:
+/// a dropped file or folder; none opens the picker. Returns `None` when nothing was picked.
+#[tauri::command]
+async fn quick_import(
+    app: AppHandle,
+    path: Option<String>,
+    folder: bool,
+    conversations: bool,
+) -> Res<Option<Value>> {
+    let core = app.state::<Core>();
+    let path = match path {
+        Some(p) => PathBuf::from(p),
+        None => match pick(&app, None, folder).await {
+            Some(p) => p,
+            None => return Ok(None),
+        },
+    };
+    let p = path.display().to_string();
+    let mut args = vec!["import", p.as_str(), "--quick", "--json"];
+    if conversations {
+        args.push("--conversations");
+    }
+    let out = cli(&core, &args).await?;
+    let last = out.lines().last().unwrap_or_default();
+    serde_json::from_str(last)
+        .map(Some)
+        .map_err(|_| "The import did not finish; nothing it found is shared.".to_owned())
 }
 
 #[tauri::command]
-async fn import(app: AppHandle) -> Res<Option<String>> {
-    let core = app.state::<Core>();
-    let Some(path) = pick(&app, None, false).await else {
-        return Ok(None);
-    };
-    let p = path.display().to_string();
-    cli(&core, &["import", &p]).await.map(Some)
+async fn replace(
+    core: State<'_, Core>,
+    id: String,
+    old_id: String,
+    labels: Option<Vec<String>>,
+) -> Res<Value> {
+    owner(
+        &core,
+        json!({"op": "replace", "memory_id": id, "old_id": old_id, "labels": labels}),
+    )
+    .await
+}
+
+/// Memories by id (the facts behind a prompt, SPEC-09 §5): read here, never over the socket.
+#[tauri::command]
+async fn memories(core: State<'_, Core>, ids: Vec<String>) -> Res<Vec<views::MemoryView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    let mut out = Vec::new();
+    for id in ids.iter().take(5) {
+        if let Some(m) = views::memory(&v, &cfg, id, now_ms()).map_err(msg)? {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// "Shared for the first time" (SPEC-09 §4).
+#[tauri::command]
+async fn first_shared(core: State<'_, Core>) -> Res<Vec<views::FirstShared>> {
+    let (entries, _) = chain(&core).await.map_err(msg)?;
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::first_shared(&entries, &v, &cfg, now_ms()).map_err(msg)
 }
 
 #[tauri::command]
@@ -822,11 +902,15 @@ fn main() {
             relabel,
             accept,
             reject,
+            replace,
+            memories,
+            first_shared,
+            quick_import,
+            allow_saving,
             revoke,
             set_redaction,
             agents,
             install,
-            import,
             export_markdown,
             check_recovery,
             settings,

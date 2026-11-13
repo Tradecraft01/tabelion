@@ -70,7 +70,7 @@ for (const b of document.querySelectorAll("nav button[data-s]")) {
 async function draw() {
   const main = $("main");
   try {
-    const screen = { requests, record, context, agents, settings }[section] || record;
+    const screen = { requests, record, context, agents, settings, import: importWizard }[section] || record;
     clear(main, await screen());
   } catch (e) {
     clear(main, h("section", {}, h("p", { class: "error" }, String(e))));
@@ -123,6 +123,7 @@ function decisionText(d) {
   if (d.kind === "unlock") return "Unlocked";
   if (d.kind === "revoke") return "Grant revoked";
   if (!d.approved) return "Denied";
+  if (d.always) return "Always for this app";
   return d.once ? "Allowed once" : `Allowed for ${shortSpan(d.granted_ttl_secs || d.ttl_secs)}`;
 }
 
@@ -143,7 +144,32 @@ function byTitle(by) {
 
 function n(x, one, many) { return `${x} ${x === 1 ? one : many}`; }
 
+// "Shared for the first time" (SPEC-09 §4): one tap marks a fact sensitive.
+function firstShared(list) {
+  if (!list.length) return null;
+  return [
+    h("h2", {}, `Shared for the first time (${list.length})`),
+    h("p", { class: "muted small" }, "Facts an agent read for the first time this week. What was already sent can't be recalled; marking one sensitive locks it from the next read and teaches the labeller."),
+    h("div", { class: "card list" }, list.map((f) => {
+      const area = h("span", {});
+      return h("div", { class: "item spread" },
+        h("div", {},
+          h("div", { class: "content-text" }, f.memory.content.length > 160 ? `${f.memory.content.slice(0, 160)}…` : f.memory.content),
+          h("div", { class: "row small muted" }, chips(f.memory.labels), `read by ${f.agent} · ${when(f.at)}`)),
+        h("div", { class: "row" }, area, h("button", { onclick: (ev) => {
+          const sel = labelSelect(PROTECTED, "pii");
+          ev.target.classList.add("hidden");
+          clear(area, sel, h("button", { class: "primary", onclick: async () => {
+            try { await invoke("relabel", { id: f.memory.id, labels: [...new Set([...f.memory.labels, sel.value])] }); toast("Locked. The next read needs your approval."); await draw(); }
+            catch (e) { toast(String(e)); }
+          } }, "Lock it"));
+        } }, "This is sensitive")));
+    })),
+  ];
+}
+
 async function record() {
+  const shared = await invoke("first_shared").catch(() => []);
   const r = await invoke("record", { offsetMin: tz() });
   const w = r.week;
   const detail = h("div", {});
@@ -192,6 +218,7 @@ async function record() {
         } }, "Export…"))),
     hero,
     h("p", { class: "muted" }, `Every call through the door, signed and chained. ${r.total_entries} entries in all.`),
+    firstShared(shared),
     r.rows.length
       ? h("div", { class: "card" }, h("table", {},
           h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", { class: "n" }, "Reads"), h("th", { class: "n" }, "Writes"),
@@ -237,21 +264,51 @@ function showMemory(m) {
           catch (e) { toast(String(e)); }
         } }, "Save labels")),
       h("div", {}, "Readable by"), h("div", {}, m.readable_by.length ? m.readable_by.join(", ") : "No agent"),
-      h("div", {}, "From"), h("div", {}, `${m.actor} · ${m.source}${m.origin_ref ? ` · ${m.origin_ref}` : ""}`),
+      h("div", {}, "From"), h("div", {}, fromText(m)),
       h("div", {}, "Derived"), h("div", {}, `${m.derivation} · confidence ${Math.round(m.confidence * 100)}%`),
-      h("div", {}, "Added"), h("div", {}, when(m.accepted_at || m.ts)),
+      h("div", {}, "Added"), h("div", {}, m.accepted_at || m.ts ? when(m.accepted_at || m.ts) : "—"),
       m.supersedes ? [h("div", {}, "Replaces"), h("div", { class: "mono" }, m.supersedes.slice(0, 8))] : null,
       m.forget_requested_by ? [h("div", {}, "Forget"), h("div", {}, `${m.forget_requested_by} asked to forget this`)] : null),
     h("div", { class: "row", style: "margin-top:12px" }, forget)));
+}
+
+// Where a memory came from: "saved by <agent>" for what an agent saved (SPEC-09 §7).
+function fromText(m) {
+  if (m.saved_by) return `saved by ${m.saved_by}`;
+  return `${m.actor} · ${m.source}${m.origin_ref ? ` · ${m.origin_ref}` : ""}`;
+}
+
+const OTHER_TEXT = { update: "adds to what you saved before", duplicate: "possible duplicate", conflict: "differs from what you saved before" };
+
+// Keep old / replace / keep both, for a proposal close to an accepted memory (SPEC-09 §7b.1).
+// The default is first and primary: replace for an update, keep the old one otherwise.
+function choices(m, after) {
+  const replace = h("button", { onclick: async () => {
+    try { await invoke("replace", { id: m.id, oldId: m.other.id, labels: null }); toast("Replaced."); await after(); }
+    catch (e) { toast(String(e)); }
+  } }, "Replace it");
+  const both = h("button", { onclick: async () => {
+    try { await invoke("accept", { id: m.id, labels: null }); toast("Kept both."); await after(); }
+    catch (e) { toast(String(e)); }
+  } }, "Keep both");
+  const old = h("button", { onclick: async () => {
+    try { await invoke("reject", { id: m.id }); toast("Kept the old one."); await after(); }
+    catch (e) { toast(String(e)); }
+  } }, "Keep the old one");
+  const ordered = m.other.kind === "update" ? [replace, both, old] : [old, replace, both];
+  ordered[0].classList.add("primary");
+  return ordered;
 }
 
 function reviewItem(m) {
   const input = labelsInput(m.labels);
   return h("div", { class: "item" },
     h("div", { class: "content-text" }, m.content),
+    m.other ? h("div", { class: "small muted" }, "Before: ", h("span", { class: "selectable" }, m.other.content)) : null,
     h("div", { class: "row small muted" },
-      `${m.actor} · ${m.source} · ${Math.round(m.confidence * 100)}%`,
-      m.possible_duplicate ? h("span", { class: "chip", title: "Close to something you already accepted" }, "possible duplicate") : null),
+      m.saved_by ? `saved by ${m.saved_by}` : `${m.actor} · ${m.source} · ${Math.round(m.confidence * 100)}%`,
+      m.other ? h("span", { class: "chip", title: "Close to something you already accepted" }, OTHER_TEXT[m.other.kind]) : null),
+    m.other ? h("div", { class: "row", style: "margin-top:6px" }, choices(m, draw)) : null,
     h("div", { class: "row", style: "margin-top:6px" }, input,
       h("button", { class: "primary", onclick: async () => {
         const labels = parseLabels(input.value);
@@ -271,11 +328,11 @@ async function context() {
   const side = h("div", { class: "labels" },
     h("button", { class: contextLabel === null ? "active" : "", onclick: () => pick(null) }, "All"),
     c.labels.map((l) => h("button", { class: contextLabel === l.label ? "active" : "", onclick: () => pick(l.label) }, l.label, h("span", { class: "muted" }, l.count))),
-    h("button", { class: contextLabel === "__review" ? "active" : "", onclick: () => pick("__review"), style: "margin-top:10px" }, "To review", h("span", { class: "muted" }, c.review.length)));
+    h("button", { class: contextLabel === "__review" ? "active" : "", onclick: () => pick("__review"), style: "margin-top:10px" }, "Inbox", h("span", { class: "muted" }, c.review.length)));
   const body = contextLabel === "__review"
     ? h("div", {},
-        h("p", { class: "muted" }, "Proposed by agents or imported. Nothing here is searchable or served until you accept it."),
-        c.review.length ? h("div", { class: "card list" }, c.review.map(reviewItem)) : h("p", { class: "muted" }, "Nothing to review."))
+        h("p", { class: "muted" }, "What Tabelion couldn't place on its own. It is kept locked: nothing here is searchable or served until you decide, and nothing waits on it."),
+        c.review.length ? h("div", { class: "card list" }, c.review.map(reviewItem)) : h("p", { class: "muted" }, "Nothing in the inbox."))
     : h("div", {},
         detailEl,
         c.memories.length
@@ -289,14 +346,154 @@ async function context() {
           : h("p", { class: "muted" }, "No memories yet. Add one from a terminal with `tabelion remember`, or import a ChatGPT or Claude export."));
   return h("section", {},
     h("div", { class: "spread" }, h("h1", {}, "Context"),
-      h("button", { onclick: async () => {
-        try {
-          const out = await invoke("import");
-          if (out) { toast("Imported. Review the proposals."); contextLabel = "__review"; await draw(); }
-        } catch (e) { toast(String(e)); }
-      } }, "Import…")),
+      h("button", { onclick: () => { wiz = { step: "drop" }; section = "import"; refreshState(); } }, "Import…")),
     h("p", { class: "muted" }, "What agents may be shown, by label. An agent sees a memory only if it was granted all of its labels."),
     h("div", { class: "split" }, side, body));
+}
+
+// ---- Import wizard (SPEC-09 §3) ----
+// Drop the file → summary → one card per real doubt → done. Tabelion places the rest: what
+// looks sensitive is locked, the rest is ready. Whatever is not decided stays in the inbox,
+// locked and unshared (fail closed).
+
+const PROTECTED = ["health", "mental", "legal", "finance", "family", "minor", "pii", "credentials"];
+const GENERAL = ["work", "projects", "preferences", "food", "travel", "contact"];
+let wiz = { step: "drop" };
+
+function labelSelect(options, chosen) {
+  return h("select", {}, options.map((l) => h("option", { value: l, selected: l === chosen }, l)));
+}
+
+async function runImport(path, folder) {
+  wiz = { step: "working", conversations: wiz.conversations };
+  draw();
+  try {
+    const r = await invoke("quick_import", { path: path || null, folder: !!folder, conversations: !!wiz.conversations });
+    if (!r) { wiz = { step: "drop" }; return draw(); }
+    wiz = { step: "summary", r, i: 0, tally: { sensitive: 0, fine: 0, deleted: 0, replaced: 0, both: 0, kept_old: 0 } };
+  } catch (e) {
+    wiz = { step: "drop", error: String(e) };
+  }
+  draw();
+}
+
+listen("tauri://drag-enter", () => document.querySelector(".drop")?.classList.add("over"));
+listen("tauri://drag-leave", () => document.querySelector(".drop")?.classList.remove("over"));
+listen("tauri://drag-drop", (e) => {
+  const paths = (e.payload && e.payload.paths) || [];
+  if (section === "import" && wiz.step === "drop" && paths.length) runImport(paths[0], false);
+});
+
+function factList(facts) {
+  return h("div", { class: "card list" }, facts.map((f) =>
+    h("div", { class: "item" }, h("div", { class: "content-text" }, f.text), h("div", {}, chips(f.labels)))));
+}
+
+async function answerDoubt(f, op, key) {
+  try {
+    await op();
+    wiz.tally[key] += 1;
+    wiz.i += 1;
+  } catch (e) { toast(String(e)); }
+  draw();
+}
+
+function doubtCard(f, n, total) {
+  const q = wiz.r.quick;
+  const area = h("div", {});
+  const update = f.flag && f.other && f.other.id;
+  const sensitive = h("button", { onclick: () => {
+    const sel = labelSelect(PROTECTED, f.labels.find((l) => PROTECTED.includes(l)) || "pii");
+    clear(area, h("div", { class: "row" }, "Lock it as", sel,
+      h("button", { class: "primary", onclick: () => answerDoubt(f, () => invoke("accept", { id: f.id, labels: [...new Set([...f.labels, sel.value])] }), "sensitive") }, "Lock it")));
+  } }, "Sensitive");
+  const fine = h("button", { onclick: () => {
+    const sel = labelSelect(GENERAL, f.labels.find((l) => GENERAL.includes(l)) || "preferences");
+    clear(area, h("div", { class: "row" }, "Ready to use, labelled", sel,
+      h("button", { class: "primary", onclick: () => answerDoubt(f, () => invoke("accept", { id: f.id, labels: [sel.value] }), "fine") }, "Keep it")));
+  } }, "Fine");
+  const del = twoTap(h("button", { class: "danger" }), "Delete", "Delete — imports skip it", () => answerDoubt(f, () => invoke("reject", { id: f.id }), "deleted"));
+  let buttons = [sensitive, fine, del];
+  if (update) {
+    const replace = h("button", { onclick: () => answerDoubt(f, () => invoke("replace", { id: f.id, oldId: f.other.id, labels: null }), "replaced") }, "Replace it");
+    const both = h("button", { onclick: () => answerDoubt(f, () => invoke("accept", { id: f.id, labels: null }), "both") }, "Keep both");
+    const old = h("button", { onclick: () => answerDoubt(f, () => invoke("reject", { id: f.id }), "kept_old") }, "Keep the old one");
+    buttons = f.suggest === "replace" ? [replace, both, old] : [old, replace, both];
+  } else if (f.suggest === "delete") {
+    buttons = [del, sensitive, fine];
+  }
+  buttons[0].classList.add("primary");
+  return h("section", {},
+    h("div", { class: "steps" }, `Question ${n} of ${total}`),
+    h("h1", {}, "Is this right?"),
+    h("div", { class: "card doubt" },
+      h("div", { class: "content-text selectable" }, f.text),
+      update || (f.flag && f.other) ? h("div", { class: "before small" }, h("span", { class: "muted" }, "Before: "), h("span", { class: "selectable" }, f.other.text)) : null,
+      h("div", { class: "row small muted" }, f.labels.length ? ["Suggested: ", chips(f.labels)] : "No label fits", " · ", f.why.join("; ")),
+      h("div", { class: "row", style: "margin-top:12px" }, buttons),
+      area),
+    h("div", { class: "row", style: "margin-top:12px" },
+      h("button", { class: "link", onclick: () => { wiz.step = "done"; draw(); } }, `Decide the rest later (${total - n + 1} stay locked in the inbox)`)),
+    h("p", { class: "muted small" }, `${q.counts.locked} locked and ${q.counts.ready} ready were placed without asking.`));
+}
+
+async function importWizard() {
+  if (wiz.step === "drop") {
+    const conv = h("input", { type: "checkbox", checked: !!wiz.conversations, onchange: (e) => { wiz.conversations = e.target.checked; } });
+    return h("section", {},
+      h("div", { class: "steps" }, "Import · 1 of 3"),
+      h("h1", {}, "Bring in what other assistants learned"),
+      h("p", { class: "muted" }, "A ChatGPT or Claude export: the .zip, its folder, or the memories file. It is read on this Mac; nothing leaves it."),
+      wiz.error ? h("p", { class: "error" }, wiz.error) : null,
+      h("div", { class: "drop" },
+        h("p", {}, "Drop the export here"),
+        h("div", { class: "row", style: "justify-content:center" },
+          h("button", { class: "primary", onclick: () => runImport(null, false) }, "Choose a file…"),
+          h("button", { onclick: () => runImport(null, true) }, "Choose a folder…"))),
+      h("label", { class: "row small", style: "margin-top:10px" }, conv, "Also read past conversations (slower; off by default)"),
+      h("p", { class: "muted small" }, "Tabelion places what it can: anything that looks sensitive is locked, the rest is ready to use. It asks you only about real doubts."));
+  }
+  if (wiz.step === "working") {
+    return h("section", {}, h("div", { class: "steps" }, "Import"), h("h1", {}, "Reading…"),
+      h("p", { class: "muted" }, "Labelling and placing each fact on this Mac. Nothing is shared while this runs."));
+  }
+  const q = wiz.r.quick;
+  if (wiz.step === "summary") {
+    const asks = q.ask.length;
+    return h("section", {},
+      h("div", { class: "steps" }, "Import · 2 of 3"),
+      h("h1", {}, "Found what it could"),
+      h("p", { class: "hero" }, wiz.r.summary.split(". ")[0] + "."),
+      h("p", {}, wiz.r.summary.split(". ").slice(1).join(". ")),
+      wiz.r.held ? h("p", { class: "muted small" }, `${wiz.r.held} fact(s) that may be about someone else were left out. Import again from a terminal to decide them.`) : null,
+      q.locked.length ? h("details", {}, h("summary", {}, `Locked as sensitive (${q.locked.length}): readable only with your approval each time`), factList(q.locked)) : null,
+      q.ready.length ? h("details", {}, h("summary", {}, `Ready to use (${q.ready.length}): agents you grant these labels can read them`), factList(q.ready)) : null,
+      q.set_aside.length ? h("details", {}, h("summary", {}, `${q.set_aside.length} summaries of past chats set aside`), h("p", { class: "muted small" }, "Kept locked in the inbox, never shared until you accept one."), factList(q.set_aside)) : null,
+      h("div", { class: "row", style: "margin-top:16px" },
+        asks
+          ? h("button", { class: "primary", onclick: () => { wiz.step = "doubts"; draw(); } }, asks === 1 ? "Answer 1 question" : `Answer ${asks} questions`)
+          : h("button", { class: "primary", onclick: () => { wiz.step = "done"; draw(); } }, "Done"),
+        asks ? h("button", { class: "link", onclick: () => { wiz.step = "done"; draw(); } }, "Decide later") : null));
+  }
+  if (wiz.step === "doubts") {
+    if (wiz.i >= q.ask.length) { wiz.step = "done"; return importWizard(); }
+    return doubtCard(q.ask[wiz.i], wiz.i + 1, q.ask.length);
+  }
+  const t = wiz.tally;
+  const left = q.ask.length - wiz.i;
+  const answered = [
+    t.sensitive && `${t.sensitive} locked`, t.fine && `${t.fine} ready`, t.deleted && `${t.deleted} deleted`,
+    t.replaced && `${t.replaced} replaced`, t.both && `${t.both} kept beside the old one`, t.kept_old && `${t.kept_old} old kept`,
+  ].filter(Boolean);
+  return h("section", {},
+    h("div", { class: "steps" }, "Import · 3 of 3"),
+    h("h1", {}, "Done"),
+    h("p", {}, `${q.counts.locked} locked as sensitive, ${q.counts.ready} ready to use.`),
+    answered.length ? h("p", {}, `Your answers: ${answered.join(", ")}.`) : null,
+    left > 0 ? h("p", { class: "muted" }, `${left} still in the inbox, locked and unshared until you decide.`) : null,
+    h("div", { class: "row", style: "margin-top:12px" },
+      h("button", { class: "primary", onclick: () => { section = "context"; contextLabel = null; refreshState(); } }, "Change any of this in Context"),
+      left > 0 ? h("button", { onclick: () => { section = "context"; contextLabel = "__review"; refreshState(); } }, "Open the inbox") : null));
 }
 
 // ---- Agents ----
@@ -313,6 +510,22 @@ async function agents() {
   };
   const name = h("input", { type: "text", placeholder: "name, e.g. claude-desktop", spellcheck: "false" });
   const client = h("select", {}, h("option", { value: "claude-desktop" }, "Claude Desktop"), h("option", { value: "cursor" }, "Cursor"));
+  const ask = h("div", {});
+  // Asked once, when connecting (SPEC-09 §7): saving needs no prompt afterwards.
+  const connect = () => {
+    const n = name.value.trim();
+    if (!n) return;
+    const go = (save) => async () => {
+      try {
+        await invoke("install", { agent: n, client: client.value, new: true, save });
+        toast(`Installed. Restart ${client.value === "cursor" ? "Cursor" : "Claude Desktop"} to use it.`);
+        await draw();
+      } catch (e) { toast(String(e)); }
+    };
+    clear(ask, h("div", { class: "card" },
+      h("p", {}, `Let ${n} save what it learns about you. Saved facts stay locked until you allow reading.`),
+      h("div", { class: "row" }, h("button", { onclick: go(false) }, "Don't allow"), h("button", { class: "primary", onclick: go(true) }, "Allow"))));
+  };
   return h("section", {},
     h("h1", {}, "Agents"),
     h("p", { class: "muted" }, "Each AI client that connects has its own key and its own grants. Works with every model, owned by none."),
@@ -335,6 +548,12 @@ async function agents() {
                 catch (e) { toast(String(e)); }
               })))))
         : h("p", { class: "muted small", style: "margin:8px 0 0" }, "No live grants. It may ask; you'll see the prompt."),
+      a.grants.some((g) => g.ops.write) ? null : h("div", { class: "row", style: "margin-top:8px" },
+        h("span", { class: "muted small" }, "It can't save what it learns about you."),
+        twoTap(h("button", { title: "A write-only grant: what it saves stays locked until you allow reading" }), "Let it save", "Allow saving", async () => {
+          try { await invoke("allow_saving", { agent: a.name }); toast("It can now save what it learns. Saved facts stay locked until you allow reading."); await draw(); }
+          catch (e) { toast(String(e)); }
+        })),
       a.expired.length
         ? h("details", { style: "margin-top:8px" },
             h("summary", { class: "muted small" }, `Expired (${a.expired.length}): searches for these labels are refused as grant_expired until it asks again`),
@@ -349,7 +568,8 @@ async function agents() {
       : h("p", { class: "muted" }, "No agents yet."),
     h("h2", {}, "Connect a client"),
     h("div", { class: "card row" }, name, client,
-      h("button", { class: "primary", onclick: () => name.value.trim() && install(name.value.trim(), client.value, true)() }, "Add and install")));
+      h("button", { class: "primary", onclick: connect }, "Add and install")),
+    ask);
 }
 
 // ---- Settings ----

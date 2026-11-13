@@ -82,9 +82,9 @@ Agents screen → an agent → "Always allow" per protected label, behind a conf
 
 ---
 ## ADRs expected (stop and ask if more are needed)
-- Standing grant issued from the prompt beyond the agent's requested TTL, and what "no further prompts" means in the grant model (a grant without expiry is an event-schema change; a long TTL renewed silently by the daemon is not: choose the smaller change and say why).
+- Standing grant issued from the prompt beyond the agent's requested TTL, and what "no further prompts" means in the grant model (a grant without expiry is an event-schema change; a long TTL renewed silently by the daemon is not: choose the smaller change and say why). → ADR-0024 §3: a ten-year TTL, the save grant's, with no renewal machinery at all (smaller than a silent renewal).
 - Renewal rule for protected standing grants.
-- Wizard channel marker and the quick-setup decision entry, if new values are needed.
+- Wizard channel marker and the quick-setup decision entry, if new values are needed. → ADR-0024: op 27 `quick_setup`, marker `tabelion:via-qck`.
 - Silent write-back (§7): write permission at connect time, auto-accept by policy.
 - Write-back ledger ops and `save_refused` (ADR-0023, owner's answers to batch 2): op 25 `memory_already_held`, op 26 `owner_names_set`, reason `save_refused` with a fixed hint per cause.
 

@@ -463,6 +463,35 @@ async fn context_and_agents_screens() {
     assert_eq!(c.labels[0].label.as_str(), "contact");
     assert_eq!(c.review.len(), 1);
     assert_eq!(c.review[0].actor, "claude-desktop");
+    assert_eq!(
+        c.review[0].saved_by.as_deref(),
+        Some("claude-desktop"),
+        "saved by <agent>"
+    );
+    assert!(c.review[0].ts.is_some());
+    assert!(c.memories[0].saved_by.is_none(), "added by the owner");
+    drop(v);
+    // Shared for the first time (SPEC-09 §4): the phone number, once the agent reads it.
+    let (_, entries) = record_of(&h, &s).await;
+    let v = s.reader().await.expect("reader");
+    assert!(views::first_shared(&entries, &v, &cfg, now)
+        .expect("first")
+        .is_empty());
+    drop(v);
+    let r = agent
+        .tool("search_context", json!({"query": "phone"}))
+        .await;
+    assert_eq!(r["count"], 1, "{r}");
+    let (_, entries) = record_of(&h, &s).await;
+    let v = s.reader().await.expect("reader");
+    let first = views::first_shared(&entries, &v, &cfg, tabelion_desktop::now_ms()).expect("first");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].memory.content, SECRET);
+    assert_eq!(first[0].agent, "claude-desktop");
+    let week_later = tabelion_desktop::now_ms() + views::FIRST_SHARED_MS + 1;
+    assert!(views::first_shared(&entries, &v, &cfg, week_later)
+        .expect("first")
+        .is_empty());
     // Contact details per label (ADR-0020): `contact` by default; protected labels never offered.
     let shown = views::shown_in(&v, &cfg).expect("shown_in");
     assert_eq!(shown.shown, ["contact"]);
@@ -522,4 +551,53 @@ async fn context_and_agents_screens() {
         .expect("agents")[0]
         .expired
         .is_empty());
+}
+
+/// The inbox (SPEC-09 §7b.1): a proposal close to an accepted memory shows it and how
+/// ("update": default replace); replacing it supersedes the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_inbox_offers_replace_for_an_update() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    let old = owner_call(
+        &h.dir,
+        json!({"op": "remember", "content": "Aitor joined Hiru Labs in 2021", "labels": ["work"]}),
+    )
+    .await
+    .expect("remember");
+    let out = owner_call(
+        &h.dir,
+        json!({"op": "import", "items": [{
+            "content": "Aitor joined Hiru Labs in 2021 as lead designer",
+            "labels": ["work"], "source": "import:claude:memories",
+            "origin_ref": "memories/m1", "ts": 0, "confidence": 0.8}]}),
+    )
+    .await
+    .expect("import");
+    let new = out["item_ids"][0].as_str().expect("id").to_owned();
+    let v = s.reader().await.expect("reader");
+    let c = views::context(&v, &cfg, None, tabelion_desktop::now_ms()).expect("context");
+    let item = c.review.iter().find(|m| m.id == new).expect("in the inbox");
+    let other = item.other.as_ref().expect("close to the old one");
+    assert_eq!(other.kind, "update");
+    assert_eq!(other.id, old["memory_id"].as_str().expect("id"));
+    assert_eq!(other.content, "Aitor joined Hiru Labs in 2021");
+    assert!(item.ts.is_none(), "a memories file has no date: never 1970");
+    drop(v);
+    owner_call(
+        &h.dir,
+        json!({"op": "replace", "memory_id": new, "old_id": other.id}),
+    )
+    .await
+    .expect("replace");
+    let v = s.reader().await.expect("reader");
+    let c = views::context(&v, &cfg, Some("work"), tabelion_desktop::now_ms()).expect("context");
+    assert_eq!(c.memories.len(), 1);
+    assert_eq!(
+        c.memories[0].content,
+        "Aitor joined Hiru Labs in 2021 as lead designer"
+    );
+    assert_eq!(c.memories[0].supersedes.as_deref(), Some(other.id.as_str()));
+    assert!(c.review.is_empty());
 }
