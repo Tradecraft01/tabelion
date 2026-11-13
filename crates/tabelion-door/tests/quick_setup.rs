@@ -245,7 +245,7 @@ async fn a_prompt_lists_the_protected_facts_behind_it() {
         json!({"query": "penicillin"}),
     )
     .await;
-    assert!(r.is_error, "{r:?}");
+    assert_eq!(r.body["status"], "pending", "{r:?}");
     let asked = seen.0.lock().expect("lock").clone();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0].matching, vec![f.health]);

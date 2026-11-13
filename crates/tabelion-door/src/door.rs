@@ -738,8 +738,10 @@ where
             );
         }
         let limit = a.limit as usize;
+        // Labels the question names ("where do I work?" → work; ADR-0025).
+        let named = named_labels(&a.query);
         let mut window = (limit * 8).max(64);
-        let hits = loop {
+        let mut hits = loop {
             let found = v.search(&self.space, &wanted, &a.query, window).await?;
             let exhausted = found.len() < window || window >= 1 << 16;
             let hits: Vec<_> = found
@@ -755,16 +757,41 @@ where
             }
             window *= 8;
         };
-        // ADR-0021: nothing in scope, but memories outside the agent's grants match its words.
-        // With blocking approval, ask the owner (as a refusal would) instead of answering an
-        // empty list; without anything outside, the empty answer stands.
+        // Then memories carrying a named label (all requested labels too), newest first.
+        if hits.len() < limit && !named.is_empty() {
+            let have: std::collections::HashSet<MemoryId> =
+                hits.iter().map(|(m, _)| m.id).collect();
+            let mut more: Vec<&tabelion_core::Memory> = state
+                .accepted_memories()
+                .filter(|m| !have.contains(&m.id))
+                .filter(|m| m.labels.iter().any(|l| named.contains(l)))
+                .filter(|m| wanted.iter().all(|w| m.labels.contains(w)))
+                .collect();
+            more.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
+            for m in more {
+                let through = visible_through(m, &grants);
+                if !through.is_empty() {
+                    hits.push((m, pii_allowed(&through)));
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        // ADR-0021: nothing in scope, but memories outside the agent's grants match its words
+        // or carry a label it names (ADR-0025). With blocking approval, ask the owner (as a
+        // refusal would) instead of answering an empty list; without anything outside, the
+        // empty answer stands.
         if hits.is_empty()
             && a.labels.is_empty()
             && self.approval_wait.is_some()
-            && !v
-                .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
-                .await?
-                .is_empty()
+            && (state
+                .accepted_memories()
+                .any(|m| m.labels.iter().any(|l| named.contains(l)))
+                || !v
+                    .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
+                    .await?
+                    .is_empty())
         {
             return Err(DenyReason::LabelNotGranted.into());
         }
@@ -1524,12 +1551,37 @@ where
                 DenyReason::OwnerDenied.code(),
                 vec![*rid.as_bytes()],
             ),
-            _ => self.refuse(
-                who,
-                tool,
-                DenyReason::OwnerAway.code(),
-                vec![*rid.as_bytes()],
-            ),
+            // ADR-0025: the owner hasn't answered. Recorded as the refusal it is, answered as a
+            // pending result (not an error) that serves nothing.
+            _ => {
+                let r = self.refuse(
+                    who,
+                    tool,
+                    DenyReason::OwnerAway.code(),
+                    vec![*rid.as_bytes()],
+                );
+                if r.body["reason"] != DenyReason::OwnerAway.code() {
+                    return r;
+                }
+                let mut body = json!({
+                    "status": "pending",
+                    "reason": DenyReason::OwnerAway.code(),
+                    "request_id": rid,
+                    "hint": crate::policy::OWNER_AWAY_HINT,
+                });
+                match tool {
+                    "search_context" => {
+                        body["results"] = json!([]);
+                        body["count"] = json!(0);
+                    }
+                    "get_context_pack" => body["memories"] = json!(0),
+                    _ => {}
+                }
+                ToolResponse {
+                    is_error: false,
+                    body,
+                }
+            }
         }
     }
 
@@ -1601,6 +1653,34 @@ where
                 {
                     labels.extend(m.labels.iter().cloned());
                 }
+                // The labels its question names that the owner uses (ADR-0025).
+                let named = named_labels(&a.query);
+                let mut by_label: Vec<&tabelion_core::Memory> = state
+                    .accepted_memories()
+                    .filter(|m| m.labels.iter().any(|l| named.contains(l)))
+                    .collect();
+                by_label.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
+                for l in &named {
+                    if by_label.iter().any(|m| m.labels.contains(l)) {
+                        labels.push(l.clone());
+                    }
+                }
+                let held = |l: &Label| {
+                    state
+                        .grants
+                        .values()
+                        .any(|g| g.agent_id == agent && g.is_live(now) && g.labels.contains(l))
+                };
+                for m in by_label {
+                    let behind = m.labels.iter().any(|l| {
+                        named.contains(l)
+                            && tabelion_core::vocabulary::is_protected(l.as_str())
+                            && !held(l)
+                    });
+                    if behind && matching.len() < MAX_MATCHING && !matching.contains(&m.id) {
+                        matching.push(m.id);
+                    }
+                }
             }
         } else {
             let a: PackArgs = parse(args)?;
@@ -1619,6 +1699,14 @@ where
         labels.truncate(16);
         Ok((!labels.is_empty()).then_some((labels, reason, matching)))
     }
+}
+
+/// The labels a query names (ADR-0025).
+fn named_labels(query: &str) -> Vec<Label> {
+    tabelion_core::vocabulary::labels_named(query)
+        .into_iter()
+        .filter_map(|l| Label::new(l).ok())
+        .collect()
 }
 
 /// Most facts listed behind a prompt (SPEC-09 §5).

@@ -100,8 +100,10 @@ pub fn hint_for(code: &str) -> Option<&'static str> {
     .then_some(REQUEST_HINT)
 }
 
-/// The hint when the owner hasn't decided within the wait (ADR-0019).
-pub const OWNER_AWAY_HINT: &str = "the owner has not decided yet; ask again later";
+/// The hint when the owner hasn't decided within the wait (ADR-0019; worded by ADR-0025).
+pub const OWNER_AWAY_HINT: &str = "The owner has not answered yet. Tell them to approve it \
+in Tabelion, then ask again. Do not call request_grant for this and do not look for this fact in \
+other sources.";
 
 /// The fixed hint on refusals a grant would fix. Never data.
 pub const REQUEST_HINT: &str = "Call request_grant now with the labels and operations you need; \

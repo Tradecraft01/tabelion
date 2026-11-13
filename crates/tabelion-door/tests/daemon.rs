@@ -1154,21 +1154,29 @@ async fn the_owner_away_leaves_the_request_pending() {
     let (_f, home, _task, key) =
         start_waiting(Duration::from_secs(60), Some(Duration::from_millis(400))).await;
     let mut door = mcp(&home, &key, json!([])).await;
-    let r = tool(
-        &mut door,
-        1,
-        "search_context",
-        json!({"query": "", "labels": ["health"]}),
-    )
-    .await;
-    assert_eq!(
-        r,
-        json!({"error": "access_denied", "reason": "owner_away",
-               "hint": "the owner has not decided yet; ask again later"})
-    );
+    // ADR-0025: not an error; pending, serving nothing, with the fixed hint.
+    door.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "search_context", "arguments": {"query": "", "labels": ["health"]}}}))
+        .await;
+    let m = loop {
+        let m = door.recv().await.expect("reply");
+        if m["id"] == 1 {
+            break m;
+        }
+    };
+    assert_eq!(m["result"]["isError"], false, "{m}");
+    let r = m["result"]["structuredContent"].clone();
     let (mut owner, _) = Peer::connect(&home, json!({"v": 1, "hello": {"role": "owner"}})).await;
     let p = owner.call(2, json!({"op": "pending"})).await;
     assert_eq!(p["ok"]["requests"][0]["labels"], json!(["health"]), "{p}");
+    assert_eq!(
+        r,
+        json!({"status": "pending", "reason": "owner_away",
+               "request_id": p["ok"]["requests"][0]["request_id"],
+               "hint": tabelion_door::policy::OWNER_AWAY_HINT,
+               "results": [], "count": 0})
+    );
+    assert!(tabelion_door::policy::OWNER_AWAY_HINT.contains("Do not call request_grant"));
     // request_grant waits the same way and says it is still pending.
     let r = tool(
         &mut door,
@@ -1182,7 +1190,7 @@ async fn the_owner_away_leaves_the_request_pending() {
         r["request_id"], p["ok"]["requests"][0]["request_id"],
         "same request reused"
     );
-    assert_eq!(r["hint"], "the owner has not decided yet; ask again later");
+    assert_eq!(r["hint"], tabelion_door::policy::OWNER_AWAY_HINT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

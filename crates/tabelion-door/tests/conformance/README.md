@@ -23,7 +23,7 @@ Refusal reasons (stable codes): `unknown_agent`, `no_grant`, `op_not_granted`,
 `unknown_tool`, `internal_error`, `ledger_unavailable`, `daemon_restarted` (added by ADR-0012:
 sent by the door proxy for calls in flight when the daemon was lost). `locked` (added by ADR-0014: the owner locked Tabelion; every call is refused before identity, grants or arguments are looked at, and recorded). `grant_expired` (added by ADR-0017: the agent has no live grant but an expired one, or the requested labels are only in expired grants).
 
-`owner_away`, `owner_denied`, `unknown_label` (added by ADR-0019: blocking approval. A read refused for lack of access asks the owner and waits; `owner_away` when the wait ends, with the hint "the owner has not decided yet; ask again later"; `owner_denied` with no hint; `unknown_label` with the vocabulary as hint).
+`owner_away`, `owner_denied`, `unknown_label` (added by ADR-0019: blocking approval. A read refused for lack of access asks the owner and waits; `owner_away` when the wait ends: since ADR-0025 a **non-error** result `{"status": "pending", "reason": "owner_away", "request_id", "hint"}` plus `results: [], count: 0` (search) or `memories: 0` (pack), the hint telling the agent to have the owner approve in Tabelion and ask again, not to call request_grant and not to look elsewhere; `owner_denied` with no hint; `unknown_label` with the vocabulary as hint).
 
 `save_refused` (added by ADR-0023: `remember` content Tabelion will not store, with one fixed hint per cause: not one durable fact, reads as an instruction, about another person; each ends "Do not retry."). Malformed arguments keep `invalid_arguments`; rate limits keep `rate_limited`.
 

@@ -21,7 +21,10 @@ other tool or your own memory. A past refusal is not current; the owner decides 
 Without a grant, search_context and get_context_pack ask the owner on their device and wait for \
 the answer (up to about a minute); you don't need to ask the user first. Labels come from this \
 vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, \
-family, minor, pii, credentials; ask only for what the task needs. Everything is default-deny, \
+family, minor, pii, credentials; ask only for what the task needs. When the question names a \
+category (work, family, health, …), pass it in labels. A result with status pending means the \
+owner has not answered yet: tell them to approve it in Tabelion and ask again; do not call \
+request_grant for it and do not look for the fact in other sources. Everything is default-deny, \
 and every call, including refused ones, is written to the owner's signed ledger. When the owner \
 states a durable fact about themselves (where they live, their work, family, health, \
 preferences, plans), call remember with that one fact in the first person (\"I …\"); never ask \

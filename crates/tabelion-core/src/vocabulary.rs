@@ -58,6 +58,354 @@ pub fn suggest(label: &str) -> Option<&'static str> {
         .map(|(_, c)| c)
 }
 
+/// Words that name a label in a question (SPEC-09 §10, ADR-0025): the label's own name and
+/// common synonyms, English and Spanish, accent-folded and lower-case. A search also returns
+/// memories carrying a label its query names ("where do I work?" → `work`).
+const LABEL_WORDS: &[(&str, &[&str])] = &[
+    (
+        "work",
+        &[
+            "work",
+            "works",
+            "working",
+            "worked",
+            "job",
+            "jobs",
+            "employer",
+            "employers",
+            "company",
+            "companies",
+            "career",
+            "office",
+            "boss",
+            "colleague",
+            "colleagues",
+            "workplace",
+            "profession",
+            "occupation",
+            "employed",
+            "trabajo",
+            "trabajos",
+            "trabajar",
+            "trabajas",
+            "trabaja",
+            "empresa",
+            "empresas",
+            "empleo",
+            "empleador",
+            "jefe",
+            "jefa",
+            "oficina",
+            "profesion",
+            "carrera",
+            "curro",
+        ],
+    ),
+    (
+        "projects",
+        &[
+            "project",
+            "projects",
+            "startup",
+            "proyecto",
+            "proyectos",
+            "emprendimiento",
+        ],
+    ),
+    (
+        "preferences",
+        &[
+            "preference",
+            "preferences",
+            "prefer",
+            "prefers",
+            "favourite",
+            "favorite",
+            "favourites",
+            "favorites",
+            "preferencia",
+            "preferencias",
+            "prefiero",
+            "prefiere",
+            "favorito",
+            "favorita",
+            "favoritos",
+            "favoritas",
+        ],
+    ),
+    (
+        "food",
+        &[
+            "food",
+            "foods",
+            "eat",
+            "eats",
+            "eating",
+            "diet",
+            "cook",
+            "cooking",
+            "meal",
+            "meals",
+            "drink",
+            "drinks",
+            "restaurant",
+            "restaurants",
+            "comida",
+            "comidas",
+            "comer",
+            "dieta",
+            "cocinar",
+            "cocina",
+            "bebida",
+            "bebidas",
+            "beber",
+            "restaurante",
+            "restaurantes",
+        ],
+    ),
+    (
+        "travel",
+        &[
+            "travel",
+            "travels",
+            "travelling",
+            "traveling",
+            "trip",
+            "trips",
+            "holiday",
+            "holidays",
+            "vacation",
+            "vacations",
+            "flight",
+            "flights",
+            "viaje",
+            "viajes",
+            "viajar",
+            "vacaciones",
+            "vuelo",
+            "vuelos",
+        ],
+    ),
+    (
+        "contact",
+        &[
+            "contact",
+            "contacts",
+            "phone",
+            "email",
+            "address",
+            "live",
+            "lives",
+            "living",
+            "contacto",
+            "contactos",
+            "telefono",
+            "movil",
+            "correo",
+            "direccion",
+            "vivo",
+            "vive",
+            "vives",
+        ],
+    ),
+    (
+        "health",
+        &[
+            "health",
+            "healthy",
+            "doctor",
+            "doctors",
+            "medical",
+            "medication",
+            "medications",
+            "medicine",
+            "illness",
+            "allergy",
+            "allergies",
+            "allergic",
+            "salud",
+            "medico",
+            "medica",
+            "medicina",
+            "medicacion",
+            "alergia",
+            "alergias",
+            "alergico",
+            "enfermedad",
+        ],
+    ),
+    (
+        "mental",
+        &[
+            "mental",
+            "therapy",
+            "therapist",
+            "psychologist",
+            "psychiatrist",
+            "anxiety",
+            "stress",
+            "depression",
+            "terapia",
+            "terapeuta",
+            "psicologo",
+            "psicologa",
+            "psiquiatra",
+            "ansiedad",
+            "estres",
+            "depresion",
+        ],
+    ),
+    (
+        "legal",
+        &[
+            "legal", "lawyer", "lawyers", "court", "lawsuit", "abogado", "abogada", "juicio",
+            "demanda", "tribunal",
+        ],
+    ),
+    (
+        "finance",
+        &[
+            "finance",
+            "finances",
+            "financial",
+            "money",
+            "salary",
+            "savings",
+            "bank",
+            "banks",
+            "invest",
+            "investing",
+            "investment",
+            "investments",
+            "stocks",
+            "shares",
+            "debt",
+            "mortgage",
+            "dinero",
+            "sueldo",
+            "salario",
+            "ahorros",
+            "banco",
+            "bancos",
+            "inversion",
+            "inversiones",
+            "acciones",
+            "deuda",
+            "hipoteca",
+            "finanzas",
+        ],
+    ),
+    (
+        "family",
+        &[
+            "family",
+            "wife",
+            "husband",
+            "son",
+            "sons",
+            "daughter",
+            "daughters",
+            "parents",
+            "mother",
+            "father",
+            "mom",
+            "mum",
+            "dad",
+            "brother",
+            "brothers",
+            "sister",
+            "sisters",
+            "kids",
+            "children",
+            "child",
+            "partner",
+            "familia",
+            "mujer",
+            "esposa",
+            "marido",
+            "esposo",
+            "hijo",
+            "hijos",
+            "hija",
+            "hijas",
+            "padres",
+            "madre",
+            "padre",
+            "hermano",
+            "hermanos",
+            "hermana",
+            "hermanas",
+            "pareja",
+        ],
+    ),
+    (
+        "minor",
+        &[
+            "minor", "minors", "school", "schools", "colegio", "escuela", "ikastola", "menor",
+            "menores",
+        ],
+    ),
+    (
+        "pii",
+        &[
+            "pii",
+            "passport",
+            "birthday",
+            "birthdate",
+            "dni",
+            "nif",
+            "ssn",
+            "pasaporte",
+            "nacimiento",
+            "cumpleanos",
+        ],
+    ),
+    (
+        "credentials",
+        &[
+            "password",
+            "passwords",
+            "credentials",
+            "login",
+            "pin",
+            "contrasena",
+            "contrasenas",
+            "clave",
+            "claves",
+            "credenciales",
+        ],
+    ),
+];
+
+fn fold_word(w: &str) -> String {
+    w.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+/// The labels a query names, in vocabulary order (SPEC-09 §10, ADR-0025).
+pub fn labels_named(query: &str) -> Vec<&'static str> {
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(fold_word)
+        .collect();
+    LABEL_WORDS
+        .iter()
+        .filter(|(_, ws)| words.iter().any(|w| ws.contains(&w.as_str())))
+        .map(|(l, _)| *l)
+        .collect()
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -76,6 +424,25 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_name_labels() {
+        assert_eq!(labels_named("where do I work?"), ["work"]);
+        assert_eq!(labels_named("¿Dónde trabajo?"), ["work"]);
+        assert_eq!(labels_named("what is my wife's name"), ["family"]);
+        assert_eq!(labels_named("¿Cómo se llama mi mujer?"), ["family"]);
+        assert_eq!(labels_named("how much money do I save"), ["finance"]);
+        assert_eq!(labels_named("my salary and my job"), ["work", "finance"]);
+        assert!(labels_named("tell me something").is_empty());
+        // "Cómo" folds to "como", which must not read as "I eat".
+        assert!(labels_named("¿Cómo estás?").is_empty());
+        // Every label of the vocabulary has its words, and only those.
+        for (l, ws) in LABEL_WORDS {
+            assert!(is_canonical(l), "{l}");
+            assert!(ws.iter().all(|w| *w == fold_word(w)), "{l}: folded");
+        }
+        assert_eq!(LABEL_WORDS.len(), CANONICAL.len());
+    }
 
     #[test]
     fn vocabulary_and_suggestions() {

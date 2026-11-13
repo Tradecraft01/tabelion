@@ -72,6 +72,41 @@ Iker's real import and review this morning: 19 facts, 13 accepted, 6 rejected, 5
 4. **Source date.** `tabelion show` prints no source date for facts from a memories file (it printed `1970-01-01 00:00`): the export date when the export carries one, else nothing.
 
 ---
+## Phase 1b: findings from the signed build (owner's tests, 2026-11-13)
+Built after Phase 1, on the same branch, one push.
+
+### 10. Search recall (highest priority)
+"where do I work?" returned nothing although an accepted `work` fact says "Territory Manager at Headout": search is lexical and that sentence has no word "work". Without changing the tool schema:
+- Query words that name a label or a common synonym (EN/ES map in `vocabulary`, all 14 labels: work/job/employer/company/trabajo/empresa → work; wife/husband/son/daughter/parents/mujer/marido/hijo/hija → family; money/salary/savings/dinero → finance; …) also match memories carrying that label. Text matches rank first, then label matches, newest first.
+- Grants and ask-on-empty apply as today: a label match outside the grant raises the prompt for that label.
+- Server instructions: when the question names a category, pass it in `labels`.
+- Tests: the case above, in English and Spanish.
+
+### 11. Setup instruction
+Measured: with this text in the client's user preferences Claude called Tabelion first 3 of 3 and opened nothing else; without it, 0 of 3.
+> For any question about me, my family, my work, my contacts or my plans, call Tabelion's search_context first and answer from what it returns. Do not use Gmail, other connectors or your own memory for personal facts unless Tabelion returns nothing and I ask you to look elsewhere.
+- The connect step (CLI now; the app's Agents screen; Phase 2's first run) shows this text with a copy action and says where to paste it for Claude Desktop.
+- For Claude Code and Cursor, `tabelion agent add --install` offers to write the equivalent rule into the client's rules file, with the owner's consent and a marker so it is removed cleanly.
+
+### 12. Timeout path
+After `owner_away` Claude Desktop showed the call as "Failed", called `request_grant` (a second approval) and offered to search Gmail. `owner_away` becomes a normal, non-error result with `status: "pending"` (reason code kept). Its text: the owner has not answered yet; tell them to approve in Tabelion and ask again; do not call `request_grant` for the same thing and do not use other sources for this fact.
+
+### 13. Record screen
+- "Denied" counted three things. Split: **denied by you** · **refused automatically** (no permission yet) · **unanswered**.
+- The owner's rows show what was done (accepted, rejected, forgot, settings) instead of "Other".
+- Entries say it in words ("Allowed claude-desktop to read contact for 10 minutes"); ids stay as a secondary column.
+
+### 14. Smaller fixes
+- The menu-bar "Requests" opens the main window's Requests screen even when a prompt window is open.
+- The .dmg has an Applications shortcut beside the app icon.
+- Settings: "unless a grant includes pii" in plain words.
+- Optional setting: require the Mac password or Touch ID to unlock (off by default; SECURITY.md says so).
+- PRIOR-ART.md: Claude's built-in memory as documented on 2026-11-13, with the support article link and date.
+
+### ADR
+- ADR-0025: label words in `search_context` queries, the instruction sentence, and `owner_away` as a pending (non-error) result.
+
+---
 ## Phase 2 (week 2): setup without the terminal, standing permissions
 
 ### 8. First run in the app
