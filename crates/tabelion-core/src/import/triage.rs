@@ -331,6 +331,277 @@ pub fn about_other(text: &str, owner_names: &[String]) -> Option<String> {
     )
 }
 
+/// Whose fact a door `remember` is (owner's decision of 2026-11-13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// The owner's: the text, normalised to start with the owner's stored name when one is
+    /// stored and the form allows it.
+    Owner(String),
+    /// About another named person (the grammatical subject): who.
+    Other(String),
+}
+
+const ADVERBS: &[&str] = &[
+    "usually",
+    "always",
+    "often",
+    "never",
+    "sometimes",
+    "really",
+    "also",
+    "still",
+    "mostly",
+    "normally",
+    "generally",
+    "rarely",
+    "just",
+    "only",
+    "now",
+    "currently",
+    "actually",
+    "already",
+    "typically",
+    "seldom",
+    "occasionally",
+    "regularly",
+    "recently",
+    "mainly",
+    "probably",
+    "definitely",
+    "even",
+    "hardly",
+];
+
+/// Third person of an English verb after "I" (None: not sure, leave the fact as it is).
+fn third_person(verb: &str) -> Option<String> {
+    let v = verb.to_lowercase();
+    let same = [
+        "can",
+        "could",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "must",
+        "did",
+        "had",
+        "was",
+        "used",
+        "can't",
+        "cannot",
+        "won't",
+        "wouldn't",
+        "couldn't",
+        "shouldn't",
+        "didn't",
+        "wasn't",
+        "went",
+        "got",
+        "made",
+        "took",
+        "saw",
+        "came",
+        "began",
+        "became",
+        "left",
+        "met",
+        "bought",
+        "built",
+        "grew",
+        "felt",
+        "found",
+        "gave",
+        "knew",
+        "lost",
+        "ran",
+        "sold",
+        "spent",
+        "taught",
+        "told",
+        "thought",
+        "won",
+        "wrote",
+        "broke",
+        "chose",
+        "drove",
+        "ate",
+        "fell",
+        "flew",
+        "forgot",
+        "held",
+        "kept",
+        "led",
+        "paid",
+        "said",
+        "sent",
+        "sat",
+        "slept",
+        "spoke",
+        "stood",
+        "swam",
+        "understood",
+        "woke",
+        "wore",
+    ];
+    if same.contains(&v.as_str()) || (v.ends_with("ed") && v.len() > 3) {
+        return Some(v);
+    }
+    let fixed = match v.as_str() {
+        "am" => Some("is"),
+        "have" => Some("has"),
+        "haven't" => Some("hasn't"),
+        "do" => Some("does"),
+        "don't" => Some("doesn't"),
+        "go" => Some("goes"),
+        _ => None,
+    };
+    if let Some(f) = fixed {
+        return Some(f.to_owned());
+    }
+    if !v.chars().all(|c| c.is_ascii_alphabetic()) || !super::gate::is_finite_verb(&v) {
+        return None;
+    }
+    let b = v.as_bytes();
+    let n = b.len();
+    Some(
+        if ["s", "sh", "ch", "x", "z", "o"]
+            .iter()
+            .any(|e| v.ends_with(e))
+        {
+            format!("{v}es")
+        } else if n > 1 && b[n - 1] == b'y' && !b"aeiou".contains(&b[n - 2]) {
+            format!("{}ies", &v[..n - 1])
+        } else {
+            format!("{v}s")
+        },
+    )
+}
+
+fn bare(w: &str) -> String {
+    w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .replace('’', "'")
+}
+
+/// "my" → "<Name>'s", "me"/"myself" → "<Name>" after the opening (None: another first-person
+/// subject later, so the fact is left as it is).
+fn rest_as(name: &str, words: &[&str]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for w in words {
+        let b = bare(w);
+        let lower = b.to_lowercase();
+        if matches!(lower.as_str(), "i" | "i'm" | "i've" | "i'd" | "i'll") {
+            return None;
+        }
+        let tail = &w[w.find(b.as_str()).map_or(0, |i| i + b.len())..];
+        let head = &w[..w.find(b.as_str()).unwrap_or(0)];
+        let rep = match lower.as_str() {
+            "my" | "mine" => Some(format!("{name}'s")),
+            "me" | "myself" => Some(name.to_owned()),
+            _ => None,
+        };
+        out.push(rep.map_or_else(|| (*w).to_owned(), |r| format!("{head}{r}{tail}")));
+    }
+    Some(out)
+}
+
+/// Whose fact `text` is, at the door. The owner's when it is in the first person, its subject
+/// is "the user", "User" or "the owner" (EN, ES), or its subject is one of `names` (the
+/// owner's stored names); those forms are normalised to start with the first stored name
+/// ("I live…" → "Iker lives…", "The user's dentist…" → "Iker's dentist…"). Another named
+/// subject is [`Whose::Other`]. A subject naming no one is presumed the owner's.
+pub fn as_owner(text: &str, names: &[String]) -> Whose {
+    let text = text.trim();
+    let name = names
+        .first()
+        .and_then(|n| n.split_whitespace().next())
+        .map(str::to_owned);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let Some(first) = words.first() else {
+        return Whose::Owner(String::new());
+    };
+    let f = bare(first).to_lowercase();
+    // "The user …", "User …", "The owner …", "El usuario …" (and possessives).
+    let lead = |n: usize| -> String {
+        words[..n.min(words.len())]
+            .iter()
+            .map(|w| bare(w).to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let third = [
+        (2, "the user"),
+        (2, "the user's"),
+        (2, "the owner"),
+        (2, "the owner's"),
+        (1, "user"),
+        (1, "user's"),
+        (2, "el usuario"),
+        (2, "la usuaria"),
+        (2, "el propietario"),
+        (2, "la propietaria"),
+    ];
+    if let Some((n, form)) = third.iter().find(|(n, form)| lead(*n) == *form) {
+        let poss = form.ends_with("'s");
+        let who = name.clone().unwrap_or_else(|| "The owner".into());
+        let mut head = if poss { format!("{who}'s") } else { who };
+        // Keep the punctuation after the replaced words ("The user, …").
+        let last = words[n - 1];
+        let kept = last
+            .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+            .len();
+        head.push_str(&last[kept..]);
+        let rest = words[*n..].join(" ");
+        return Whose::Owner(if rest.is_empty() {
+            head
+        } else {
+            format!("{head} {rest}")
+        });
+    }
+    if matches!(f.as_str(), "i" | "i'm" | "i've" | "i'd" | "my") {
+        let Some(name) = name else {
+            return Whose::Owner(text.to_owned());
+        };
+        let normalised = (|| -> Option<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut i = 1;
+            match f.as_str() {
+                "my" => out.push(format!("{name}'s")),
+                "i'm" => out.push(format!("{name} is")),
+                "i've" => out.push(format!("{name} has")),
+                "i" => {
+                    out.push(name.clone());
+                    while i < words.len()
+                        && ADVERBS.contains(&bare(words[i]).to_lowercase().as_str())
+                    {
+                        out.push(words[i].to_owned());
+                        i += 1;
+                    }
+                    let v = words.get(i)?;
+                    let b = bare(v);
+                    if b.len() != v.len() {
+                        return None;
+                    }
+                    out.push(third_person(&b)?);
+                    i += 1;
+                }
+                _ => return None,
+            }
+            out.extend(rest_as(&name, &words[i..])?);
+            Some(out.join(" "))
+        })();
+        return Whose::Owner(normalised.unwrap_or_else(|| text.to_owned()));
+    }
+    if matches!(f.as_str(), "yo" | "mi" | "mis") {
+        return Whose::Owner(text.to_owned());
+    }
+    match about_other(text, names) {
+        Some(other) => Whose::Other(other),
+        None => Whose::Owner(text.to_owned()),
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Rule veto: a wider cue list than the labeller. Folded words; `*` ends a prefix; several
 // words are a phrase. Strong cues lock (with their label); weak cues ask.
@@ -1034,6 +1305,99 @@ mod tests {
         );
         // A capitalised opening counts as a name (persons() over-counts: the safe side, Ask).
         assert!(about_other("Green tea is the best drink", &[]).is_some());
+    }
+
+    #[test]
+    fn the_four_owner_forms_are_normalised_to_the_stored_name() {
+        let names = vec!["Iker Pascual".to_owned()];
+        let own = |t: &str| match as_owner(t, &names) {
+            Whose::Owner(s) => s,
+            Whose::Other(o) => panic!("{t}: about {o}"),
+        };
+        // 1. First person.
+        assert_eq!(
+            own("I live in Bilbao with two cats"),
+            "Iker lives in Bilbao with two cats"
+        );
+        assert_eq!(
+            own("I usually cook pasta on Sundays"),
+            "Iker usually cooks pasta on Sundays"
+        );
+        assert_eq!(
+            own("I'm allergic to penicillin"),
+            "Iker is allergic to penicillin"
+        );
+        assert_eq!(own("I have two sons"), "Iker has two sons");
+        assert_eq!(
+            own("I worked at Kutxa Labs until 2023"),
+            "Iker worked at Kutxa Labs until 2023"
+        );
+        assert_eq!(
+            own("My dentist is in Irun near my office"),
+            "Iker's dentist is in Irun near Iker's office"
+        );
+        assert_eq!(own("I study Basque"), "Iker studies Basque");
+        assert_eq!(
+            own("I watch films on Fridays"),
+            "Iker watches films on Fridays"
+        );
+        // A second first-person subject: left as it is (still the owner's).
+        assert_eq!(
+            own("I moved to Bilbao because I love the sea"),
+            "I moved to Bilbao because I love the sea"
+        );
+        // 2. "the user" / "User" / "the owner".
+        assert_eq!(own("The user lives in Bilbao"), "Iker lives in Bilbao");
+        assert_eq!(
+            own("User prefers window seats"),
+            "Iker prefers window seats"
+        );
+        assert_eq!(
+            own("The owner's dentist is in Irun"),
+            "Iker's dentist is in Irun"
+        );
+        assert_eq!(own("El usuario vive en Bilbao"), "Iker vive en Bilbao");
+        // 3. A stored name.
+        assert_eq!(
+            own("Iker prefers window seats on trains"),
+            "Iker prefers window seats on trains"
+        );
+        assert_eq!(
+            own("Pascual works at Hiru Labs"),
+            "Pascual works at Hiru Labs"
+        );
+        // 4. Another named person.
+        assert_eq!(
+            as_owner("Laura works as a nurse in Pamplona", &names),
+            Whose::Other("Laura".into())
+        );
+        // About the owner, mentioning someone: the owner's.
+        assert_eq!(
+            own("I travel to Lisbon every spring with Iñaki"),
+            "Iker travels to Lisbon every spring with Iñaki"
+        );
+        // Spanish first person stays as written.
+        assert_eq!(
+            own("Vivo en Hondarribia desde 2019"),
+            "Vivo en Hondarribia desde 2019"
+        );
+    }
+
+    #[test]
+    fn without_a_stored_name_the_forms_stay_the_owners() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            as_owner("I live in Bilbao", &none),
+            Whose::Owner("I live in Bilbao".into())
+        );
+        assert_eq!(
+            as_owner("The user lives in Bilbao", &none),
+            Whose::Owner("The owner lives in Bilbao".into())
+        );
+        assert_eq!(
+            as_owner("Iker lives in Bilbao", &none),
+            Whose::Other("Iker".into())
+        );
     }
 
     #[test]

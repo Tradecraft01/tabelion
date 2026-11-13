@@ -60,7 +60,7 @@ async fn p95_under_100ms_with_50k_memories() {
         grant(
             &mut v,
             reader.agent_id().expect("id"),
-            &["food", "work", "travel", "contact"],
+            &["food", "work", "travel", "contact", "preferences"],
             ops(true, true, true),
             Limits::default(),
         )
@@ -90,13 +90,21 @@ async fn p95_under_100ms_with_50k_memories() {
         ), // denied
         (
             "remember",
-            json!({"content": "Prefers aisle seats", "labels": ["travel"], "provenance": {"derivation": "verbatim"}}),
+            json!({"content": "I prefer aisle seats on long train trips", "labels": ["travel"], "provenance": {"derivation": "verbatim"}}),
         ),
     ];
     let mut per_tool: std::collections::BTreeMap<&str, Vec<Duration>> = Default::default();
     let mut all = Vec::new();
     for round in 0..60 {
         for (tool, a) in &calls {
+            // SPEC-09 §7: every round saves a new fact (the full write-back path, not the
+            // duplicate shortcut).
+            let mut a = a.clone();
+            if *tool == "remember" {
+                a["content"] = json!(format!(
+                    "I prefer aisle seats on long train trips to city {round}"
+                ));
+            }
             let t = Instant::now();
             let r = f.door.call(&reader, tool, args(a.clone())).await;
             let d = t.elapsed();

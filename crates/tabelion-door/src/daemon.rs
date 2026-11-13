@@ -796,6 +796,11 @@ where
             )
             .await
             .map(|n| json!({"saved": n})),
+        OpCall::OwnerNamesGet => door.owner_names().await.map(|n| json!({"names": n})),
+        OpCall::OwnerNamesSet { names } => door
+            .set_owner_names(&names)
+            .await
+            .map(|n| json!({"names": n})),
         OpCall::ClearAttribution => door
             .owner_clear_attribution()
             .await

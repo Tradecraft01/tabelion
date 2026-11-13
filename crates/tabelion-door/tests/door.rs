@@ -253,8 +253,11 @@ async fn rate_and_count_limits_and_counts_survive_restart() {
     denied(&r, "count_exhausted");
 }
 
+/// ADR-0022: by default a door save is triaged (a Ready fact accepted at once); with
+/// `review.auto_accept: false` every save stays proposed. Stored labels come from the rule
+/// pass, so a write grant must cover them.
 #[tokio::test]
-async fn remember_goes_to_review_or_auto_accepts() {
+async fn remember_is_triaged_or_kept_for_review_by_policy() {
     let f = fixture().await;
     let erin = agent("erin");
     {
@@ -273,7 +276,54 @@ async fn remember_goes_to_review_or_auto_accepts() {
         &erin,
         "remember",
         json!({
-            "content": "Likes oolong", "labels": ["food"], "provenance": {"derivation": "verbatim"}
+            "content": "I drink oolong tea every afternoon", "labels": ["food"],
+            "provenance": {"derivation": "verbatim"}
+        }),
+    )
+    .await;
+    assert_eq!(r.body["status"], "accepted", "{r:?}");
+    assert_eq!(
+        call(&f, &erin, "search_context", json!({"query": "oolong"}))
+            .await
+            .body["count"],
+        1
+    );
+    let c = chain(&f).await;
+    let ops: Vec<Op> = c.entries().iter().rev().take(3).map(|e| e.op).collect();
+    assert_eq!(
+        ops,
+        vec![Op::ContextSearched, Op::MemoryAccepted, Op::MemoryProposed]
+    );
+
+    // The rule pass labels it `health`, outside erin's grant.
+    denied(
+        &call(
+            &f,
+            &erin,
+            "remember",
+            json!({
+                "content": "I have been allergic to penicillin since childhood", "labels": ["food"],
+                "provenance": {"derivation": "verbatim"}
+            }),
+        )
+        .await,
+        "label_not_granted",
+    );
+
+    {
+        let mut v = f.door.vault().write().await;
+        let sp = v.personal_space();
+        v.set_policy(&sp, "review", json!({"auto_accept": false}))
+            .await
+            .expect("policy");
+    }
+    let r = call(
+        &f,
+        &erin,
+        "remember",
+        json!({
+            "content": "I cook a vegetarian dinner on Fridays", "memory_type": "preference",
+            "confidence": 0.8, "provenance": {"derivation": "summary"}
         }),
     )
     .await;
@@ -290,51 +340,12 @@ async fn remember_goes_to_review_or_auto_accepts() {
         assert_eq!(m.provenance.source, "door");
         assert_eq!(m.provenance.actor, erin.agent_id().expect("id").to_string());
     }
-    // Proposed memories are not readable yet.
+    // Proposed memories are not readable.
     assert_eq!(
-        call(&f, &erin, "search_context", json!({"query": "oolong"}))
+        call(&f, &erin, "search_context", json!({"query": "vegetarian"}))
             .await
             .body["count"],
         0
-    );
-
-    denied(
-        &call(&f, &erin, "remember", json!({
-            "content": "x", "labels": ["food", "health"], "provenance": {"derivation": "verbatim"}
-        })).await,
-        "label_not_granted",
-    );
-
-    {
-        let mut v = f.door.vault().write().await;
-        let sp = v.personal_space();
-        v.set_policy(&sp, "review", json!({"auto_accept": true}))
-            .await
-            .expect("policy");
-    }
-    let r = call(
-        &f,
-        &erin,
-        "remember",
-        json!({
-            "content": "Likes sencha", "labels": ["food"], "memory_type": "preference",
-            "confidence": 0.8, "provenance": {"derivation": "summary"}
-        }),
-    )
-    .await;
-    assert_eq!(r.body["status"], "accepted");
-    assert_eq!(
-        call(&f, &erin, "search_context", json!({"query": "sencha"}))
-            .await
-            .body["count"],
-        1
-    );
-
-    let c = chain(&f).await;
-    let ops: Vec<Op> = c.entries().iter().rev().take(3).map(|e| e.op).collect();
-    assert_eq!(
-        ops,
-        vec![Op::ContextSearched, Op::MemoryAccepted, Op::MemoryProposed]
     );
 }
 
@@ -421,7 +432,7 @@ async fn forget_of_others_memories_is_proposed_for_owner_review() {
     // Another agent's memory is proposed too.
     let (ivy, _) = writer(&f, "ivy", &["food"]).await;
     let ivys = mem_id(&call(&f, &ivy, "remember", json!({
-        "content": "Ivy's note", "labels": ["food"], "provenance": {"derivation": "verbatim"}
+        "content": "I cook a vegetarian dinner on Fridays", "labels": ["food"], "provenance": {"derivation": "verbatim"}
     })).await);
     let r = call(&f, &gus, "forget", json!({"memory_id": ivys.to_string()})).await;
     assert_eq!(r.body["status"], "forget_proposed");
@@ -475,7 +486,7 @@ async fn forget_of_others_memories_is_proposed_for_owner_review() {
 async fn agent_forgets_its_own_memory_directly_under_its_current_grant() {
     let f = fixture().await;
     let (gus, first) = writer(&f, "gus", &["food"]).await;
-    let remember = json!({"content": "Gus's draft", "labels": ["food"], "provenance": {"derivation": "verbatim"}});
+    let remember = json!({"content": "I drink oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "verbatim"}});
     let mine = mem_id(&call(&f, &gus, "remember", remember.clone()).await);
     let r = call(&f, &gus, "forget", json!({"memory_id": mine.to_string()})).await;
     assert_eq!(r.body, json!({"memory_id": mine, "status": "forgotten"}));
@@ -503,7 +514,8 @@ async fn agent_forgets_its_own_memory_directly_under_its_current_grant() {
     }
     let r = call(&f, &gus, "forget", json!({"memory_id": older.to_string()})).await;
     assert_eq!(r.body["status"], "forget_proposed");
-    assert_eq!(memory_state(&f, older).await.status, MemoryStatus::Proposed);
+    // Still there (accepted at save time by the triage, ADR-0022), only proposed for forgetting.
+    assert_eq!(memory_state(&f, older).await.status, MemoryStatus::Accepted);
 }
 
 #[tokio::test]

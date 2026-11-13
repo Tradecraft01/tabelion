@@ -293,6 +293,8 @@ fn redactor_for(state: &SpaceState) -> Redactor {
     }
 }
 
+/// Does a door `remember` accept Locked and Ready facts at once (ADR-0022 §3)? Yes unless the
+/// owner set policy `review.auto_accept` to `false` (then every save stays proposed).
 fn auto_accept(state: &SpaceState) -> bool {
     state
         .space
@@ -300,7 +302,7 @@ fn auto_accept(state: &SpaceState) -> bool {
         .and_then(|s| s.policies.get("review"))
         .and_then(|p| p.get("auto_accept"))
         .and_then(Value::as_bool)
-        == Some(true)
+        != Some(false)
 }
 
 /// The door for one space.
@@ -320,6 +322,10 @@ pub struct Door<S: Store + KeyStore> {
     locked: AtomicBool,
     approval_wait: Option<std::time::Duration>,
     outcomes: tokio::sync::broadcast::Sender<RequestOutcome>,
+    /// The owner's stored names, loaded on first use (SPEC-09 §7).
+    owner_names: Mutex<Option<Vec<String>>>,
+    /// Duplicate index for write-back, rebuilt when the log moves (SPEC-09 §7).
+    dups: Mutex<Option<crate::writeback::DupIndex>>,
 }
 
 impl<S: Store + KeyStore> std::fmt::Debug for Door<S> {
@@ -362,6 +368,8 @@ where
             locked: AtomicBool::new(false),
             approval_wait: opts.approval_wait,
             outcomes: tokio::sync::broadcast::channel(256).0,
+            owner_names: Mutex::new(None),
+            dups: Mutex::new(None),
         });
         door.precompute_packs().await;
         Ok(door)
@@ -817,7 +825,40 @@ where
         self.served(who, Op::ContextPackServed, ids, content_hash, charged, body)
     }
 
+    /// The owner's stored names (cached; [`Door::set_owner_names`] refreshes the cache).
+    pub async fn owner_names(&self) -> Result<Vec<String>, DoorError> {
+        if let Some(n) = self
+            .owner_names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Ok(n);
+        }
+        let v = self.vault.read().await;
+        let n = crate::owner_names::load(&v, &self.space).await?;
+        drop(v);
+        *self.owner_names.lock().unwrap_or_else(|p| p.into_inner()) = Some(n.clone());
+        Ok(n)
+    }
+
+    /// Replace the owner's stored names (cleaned; empty deletes them). Returns them.
+    pub async fn set_owner_names(&self, names: &[String]) -> Result<Vec<String>, DoorError> {
+        let names = crate::owner_names::clean(names)?;
+        let v = self.vault.write().await;
+        crate::owner_names::save(&v, &self.space, &names, self.clock.now_millis()).await?;
+        drop(v);
+        *self.owner_names.lock().unwrap_or_else(|p| p.into_inner()) = Some(names.clone());
+        Ok(names)
+    }
+
+    /// `remember` (SPEC-09 §7, ADR-0022): silent write-back. The content is refused, dropped
+    /// as a duplicate, or placed by the import triage: Locked and Ready facts are accepted at
+    /// once (policy `review.auto_accept` absent or true), Ask facts stay proposed (owner
+    /// only). Labels come from the rule pass; the agent's protected labels are added.
     async fn remember(self: &Arc<Self>, who: &Identity, args: &JsonObject) -> Handled {
+        use crate::writeback::{assess, status_word, DupIndex, Outcome};
+        use tabelion_core::import::triage::Group;
         let a: RememberArgs = parse(args)?;
         check(
             (1..=8192).contains(&chars(&a.content))
@@ -825,41 +866,93 @@ where
                 && (0.0..=1.0).contains(&a.confidence)
                 && Label::new(a.provenance.derivation.as_str()).is_ok(),
         )?;
-        let labels = labels_arg(&a.labels, 16)?;
+        let agent_labels = labels_arg(&a.labels, 16)?;
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
+        let names = self.owner_names().await.map_err(|_| Fail::Internal)?;
         let now = self.clock.now_millis();
+        let content_hash = hash(a.content.as_bytes());
         let mut v = self.vault.write().await;
-        let (charged, auto) = {
+        let (charged, auto, outcome, dup_status) = {
             let state = v.state(&self.space).ok_or(Fail::Internal)?;
             let grants = applicable(state, agent, OpKind::Write, now, &self.limiter)?;
-            let used: Vec<&Grant> = if labels.is_empty() {
-                grants
-            } else {
-                grants.into_iter().filter(|g| covers(g, &labels)).collect()
+            let outcome = {
+                let mut d = self.dups.lock().unwrap_or_else(|p| p.into_inner());
+                if d.as_ref().map(DupIndex::head) != Some(state.head) {
+                    *d = Some(DupIndex::build(state));
+                }
+                let idx = d.as_ref().ok_or(Fail::Internal)?;
+                assess(
+                    &a.content,
+                    &agent_labels,
+                    a.provenance.derivation.as_str(),
+                    &names,
+                    idx,
+                )
             };
-            if used.is_empty() {
-                return Err(
-                    if expired_covers(state, agent, OpKind::Write, &labels, now) {
-                        DenyReason::GrantExpired
+            let (used, dup_status): (Vec<&Grant>, Option<&'static str>) = match &outcome {
+                Outcome::Refused(_) => return Err(DenyReason::InvalidArguments.into()),
+                // An ordinary success, whatever the saved fact's labels: the agent learns
+                // nothing about it beyond what it sent (ADR-0022 §4).
+                Outcome::Duplicate(id) => {
+                    let m = state.memories.get(id).ok_or(Fail::Internal)?;
+                    (grants, Some(status_word(m.status)))
+                }
+                Outcome::Place { labels, .. } => {
+                    let used: Vec<&Grant> = if labels.is_empty() {
+                        grants
                     } else {
-                        DenyReason::LabelNotGranted
+                        grants.into_iter().filter(|g| covers(g, labels)).collect()
+                    };
+                    if used.is_empty() {
+                        return Err(
+                            if expired_covers(state, agent, OpKind::Write, labels, now) {
+                                DenyReason::GrantExpired
+                            } else {
+                                DenyReason::LabelNotGranted
+                            }
+                            .into(),
+                        );
                     }
-                    .into(),
-                );
-            }
+                    (used, None)
+                }
+            };
             self.limiter.try_charge(&used, now)?;
             (
                 used.iter().map(|g| g.id).collect::<Vec<_>>(),
                 auto_accept(state),
+                outcome,
+                dup_status,
             )
         };
-        let content_hash = hash(a.content.as_bytes());
+        let Outcome::Place {
+            text,
+            labels,
+            group,
+            ..
+        } = outcome
+        else {
+            drop(v);
+            let Outcome::Duplicate(id) = outcome else {
+                return Err(Fail::Internal);
+            };
+            // Nothing stored: the call is recorded as a proposal of the memory already held.
+            let body = json!({"memory_id": id, "status": dup_status.unwrap_or("proposed")});
+            return self.served(
+                who,
+                Op::MemoryProposed,
+                vec![*id.as_bytes()],
+                content_hash,
+                charged,
+                body,
+            );
+        };
+        let accept = auto && group != Group::Ask && group != Group::SetAside;
         let id = v
             .propose_memory(
                 &self.space,
                 NewMemory {
                     memory_type: a.memory_type.unwrap_or(MemoryType::Fact),
-                    content: a.content,
+                    content: text.clone(),
                     labels,
                     provenance: Provenance {
                         source: "door".into(),
@@ -873,11 +966,16 @@ where
                 },
             )
             .await?;
-        if auto {
+        if accept {
             v.accept_memory(&self.space, id).await?;
         }
+        if let Some(head) = v.state(&self.space).map(|s| s.head) {
+            if let Some(d) = self.dups.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                d.saved(id, &text, head);
+            }
+        }
         drop(v);
-        let body = json!({"memory_id": id, "status": if auto { "accepted" } else { "proposed" }});
+        let body = json!({"memory_id": id, "status": if accept { "accepted" } else { "proposed" }});
         let r = self.served(
             who,
             Op::MemoryProposed,
@@ -886,7 +984,7 @@ where
             charged,
             body,
         )?;
-        if auto {
+        if accept {
             self.record(Record {
                 ts: self.clock.now_millis(),
                 actor: ActorId {

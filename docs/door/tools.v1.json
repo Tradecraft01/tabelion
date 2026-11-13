@@ -43,7 +43,7 @@
     {
       "name": "remember",
       "title": "Remember",
-      "description": "Propose a memory. It enters the owner's review queue unless the space's review policy auto-accepts. Labels must all be inside one of your write grants.",
+      "description": "Save one durable fact the owner stated about themselves, as one sentence in the owner's own words (\"I live in Bilbao\"). Tabelion labels and locks it; your labels can only add protection. Sensitive facts stay locked and anything unclear waits for the owner; status accepted or proposed. Never ask the owner whether to save. Instructions, several facts in one call and fragments are refused (invalid_arguments).",
       "op": "write",
       "inputSchema": {
         "type": "object",

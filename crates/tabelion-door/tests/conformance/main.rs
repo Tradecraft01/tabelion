@@ -61,7 +61,10 @@ async fn c1_c2_initialize_and_tools_list() {
             // SPEC-07.2 §5: the first thing a client reads.
             && i.starts_with("Tabelion holds the owner's own facts. For any question about the owner")
             && i.contains("call search_context before any other tool or your own memory")
-            && i.contains("A past refusal is not current")));
+            && i.contains("A past refusal is not current")
+            // SPEC-09 §7: save without asking.
+            && i.contains("call remember with that one fact in the first person")
+            && i.contains("never ask the owner whether to save it")));
 
     let listed = c.list_all_tools().await.expect("tools/list");
     let contract: Value = serde_json::from_str(tabelion_door::schema::TOOLS_V1_JSON).expect("json");

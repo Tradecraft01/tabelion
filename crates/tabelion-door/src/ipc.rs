@@ -235,6 +235,13 @@ pub enum OpCall {
     },
     /// Forget every attribution decision.
     ClearAttribution,
+    /// The owner's stored names (SPEC-09 §7).
+    OwnerNamesGet,
+    /// Replace the owner's stored names (≤ 8, each ≤ 64 characters; empty deletes them).
+    OwnerNamesSet {
+        /// Names ("Iker", "Iker Pascual").
+        names: Vec<String>,
+    },
     /// Give an accepted memory other labels: it is forgotten (`reason: relabel`) and an
     /// accepted copy with `provenance.supersedes` takes its place (SPEC-07, ADR-0013 lineage).
     Relabel {
