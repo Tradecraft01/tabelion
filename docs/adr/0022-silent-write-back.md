@@ -22,6 +22,11 @@ Date: 2026-11-13 · Status: accepted (owner's product call, SPEC-09 §7) · Touc
 5. **Provenance** stays `{source: "door", actor: <agent id>, derivation: <agent's>}`. The Record and Context show door facts as "saved by <agent name>".
 6. **Text changes inside `tabelion.v1`** (additive per NEVER-BREAK §5): `remember`'s description ("Save a durable fact the owner stated about themselves. Tabelion labels and locks it; your labels can only add protection…") and the server instructions ("When the owner states a durable fact about themselves, call remember. Never ask the owner whether to save.").
 
+## Amendment (2026-11-13, owner's review of batch 1)
+- **Owner names.** The door reads the owner's names from the KeyStore namespace `owner` (`<space>/names`, sealed, bound to its key; owner IPC ops `owner_names_get|set`; `tabelion me`). No event and no schema change, like the attribution decisions; **no ledger entry** either, since a new ledger op would need its own ADR (open question). A fact in the first person, with the subject "the user"/"User"/"the owner", or with a stored name as subject is the owner's and is normalised to start with the first stored name; another named subject goes to Ask.
+- **Duplicates.** A likely duplicate that adds no content word is dropped like an exact one; one that adds information is an update and goes to Ask (even with a protected label), as does a conflict.
+- The instruction check runs on the normalised text, so "The user prefers…" is a fact and "When the user asks, …" stays an instruction.
+
 ## Consequences
 - With the save grant, a door fact can be served to another agent only through that agent's read grant on all of its labels; Locked facts still need a per-request approval; Ask facts are never served.
 - **Existence signal.** An agent with the save grant can tell whether a text it sends is an exact duplicate only by its id being one it did not create (e.g. `forget` then answers `forget_proposed`, which the owner sees). Same class as ADR-0019's signal; revisit before Teams.
