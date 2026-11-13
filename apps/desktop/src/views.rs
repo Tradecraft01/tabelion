@@ -277,6 +277,8 @@ pub struct EntryView {
     pub ts: i64,
     /// Op name (`context_searched`, …).
     pub op: String,
+    /// How the record says it, when the op name isn't enough (ADR-0023).
+    pub what: Option<&'static str>,
     /// Counted as.
     pub kind: Kind,
     /// Object ids (UUIDs).
@@ -359,6 +361,15 @@ pub fn record(entries: &[LedgerEntry], cfg: &DoorConfig, now: i64, offset_min: i
     }
 }
 
+/// The record's words for ops whose name says too little (ADR-0023).
+fn what(op: Op) -> Option<&'static str> {
+    match op {
+        Op::MemoryAlreadyHeld => Some("tried to save something you already have"),
+        Op::OwnerNamesSet => Some("changed your names"),
+        _ => None,
+    }
+}
+
 /// Entries of one row (actor on a local day), newest first.
 pub fn entries(
     entries: &[LedgerEntry],
@@ -376,6 +387,7 @@ pub fn entries(
             seq: e.seq,
             ts: e.ts,
             op: e.op.name(),
+            what: what(e.op),
             kind: kind(e),
             objects: e
                 .objects()
@@ -820,5 +832,19 @@ mod tests {
         let ts = 20_759 * DAY_MS + 23 * 3_600_000 + 30 * 60_000;
         assert_eq!(local_day(ts, 60), "2026-11-03");
         assert_eq!(local_day(ts, -300), "2026-11-02");
+    }
+
+    #[test]
+    fn the_record_says_what_a_dropped_save_and_a_name_change_were() {
+        assert_eq!(
+            what(Op::MemoryAlreadyHeld),
+            Some("tried to save something you already have")
+        );
+        assert_eq!(what(Op::OwnerNamesSet), Some("changed your names"));
+        assert_eq!(what(Op::MemoryProposed), None);
+        let held = entry(ActorKind::Agent, Op::MemoryAlreadyHeld, 1, vec![]);
+        assert_eq!(kind(&held), Kind::Write);
+        let names = entry(ActorKind::Member, Op::OwnerNamesSet, 2, vec![VIA_APP_ID]);
+        assert_eq!(kind(&names), Kind::Owner);
     }
 }

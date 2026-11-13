@@ -798,7 +798,7 @@ where
             .map(|n| json!({"saved": n})),
         OpCall::OwnerNamesGet => door.owner_names().await.map(|n| json!({"names": n})),
         OpCall::OwnerNamesSet { names } => door
-            .set_owner_names(&names)
+            .set_owner_names(&names, channel)
             .await
             .map(|n| json!({"names": n})),
         OpCall::ClearAttribution => door

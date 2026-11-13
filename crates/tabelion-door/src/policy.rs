@@ -56,6 +56,8 @@ pub enum DenyReason {
     OwnerDenied,
     /// A label outside the canonical vocabulary (ADR-0019); the hint lists the vocabulary.
     UnknownLabel,
+    /// `remember` content Tabelion will not store (ADR-0023); the hint gives the cause.
+    SaveRefused,
 }
 
 impl DenyReason {
@@ -76,6 +78,7 @@ impl DenyReason {
             DenyReason::OwnerAway => "owner_away",
             DenyReason::OwnerDenied => "owner_denied",
             DenyReason::UnknownLabel => "unknown_label",
+            DenyReason::SaveRefused => "save_refused",
         }
     }
 }

@@ -913,9 +913,13 @@ fn the_imported_subject_becomes_the_owners_name_at_the_door() {
         save(&mut door, "I cook a vegetarian dinner on Fridays"),
         "accepted"
     );
+    let r = door.call(
+        "remember",
+        serde_json::json!({"content": "Laura cooks pasta every Sunday evening", "provenance": {"derivation": "verbatim"}}),
+    );
     assert_eq!(
-        save(&mut door, "Laura cooks pasta every Sunday evening"),
-        "proposed"
+        r["structuredContent"]["reason"], "save_refused",
+        "another person's fact is not stored: {r}"
     );
     door.close();
     let list = e.ok(&["list"]);

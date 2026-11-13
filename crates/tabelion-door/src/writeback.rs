@@ -1,8 +1,8 @@
 //! Silent write-back (SPEC-09 §7, ADR-0022): what a door `remember` becomes.
 //!
-//! The content is refused when it reads as an instruction to an assistant, is more than one
-//! sentence, or fails the atomic-fact gate. Otherwise it is normalised to the owner's stored
-//! name ([`as_owner`]), labelled by the rule pass (agent labels can add a protected label,
+//! The content is refused (`save_refused`, ADR-0023) when it reads as an instruction to an
+//! assistant, is more than one sentence, fails the atomic-fact gate, or is about another named
+//! person. Otherwise it is normalised to the owner's stored name ([`as_owner`]), labelled by the rule pass (agent labels can add a protected label,
 //! never remove one), checked against what the space holds (an exact duplicate, or a likely
 //! duplicate that adds nothing, is dropped silently; an update or a conflict is asked about)
 //! and placed by the same [`triage`] as imports, with the rule veto.
@@ -29,16 +29,38 @@ const TOO_LONG: usize = 600;
 const WHOLE: f32 = 0.8;
 const INFERRED: f32 = 0.5;
 
-/// Why a remember was refused (all answered `invalid_arguments`, ADR-0022 §4).
+/// Why a remember was refused: answered `save_refused` with [`Refusal::hint`] (ADR-0023 §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
+    /// Not one durable fact: a fragment, several sentences, or too long.
+    NotAFact,
     /// Reads as an instruction to an assistant.
     Instruction,
-    /// More than one sentence.
-    NotAtomic,
-    /// Fails the atomic-fact gate, or is too long.
-    Malformed,
+    /// About another named person: not stored at the door.
+    AboutOther,
 }
+
+impl Refusal {
+    /// The fixed hint for this cause (part of the door contract; never data).
+    pub fn hint(self) -> &'static str {
+        match self {
+            Refusal::NotAFact => NOT_A_FACT_HINT,
+            Refusal::Instruction => INSTRUCTION_HINT,
+            Refusal::AboutOther => ABOUT_OTHER_HINT,
+        }
+    }
+}
+
+/// Hint: not one durable fact (ADR-0023 §3).
+pub const NOT_A_FACT_HINT: &str = "Not saved: remember takes one durable fact the owner stated \
+about themselves, in one sentence. Do not retry.";
+/// Hint: reads as an instruction (ADR-0023 §3).
+pub const INSTRUCTION_HINT: &str =
+    "Not saved: this reads as an instruction to an assistant, not a fact about the owner. \
+Do not retry.";
+/// Hint: about another person (ADR-0023 §3).
+pub const ABOUT_OTHER_HINT: &str =
+    "Not saved: this is about another person, and Tabelion does not store it. Do not retry.";
 
 /// What a remember becomes.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,26 +149,28 @@ pub fn assess(
 ) -> Outcome {
     let content = content.trim();
     match prose_sentences(content).len() {
-        0 => return Outcome::Refused(Refusal::Malformed),
         1 => {}
-        _ => return Outcome::Refused(Refusal::NotAtomic),
+        _ => return Outcome::Refused(Refusal::NotAFact),
     }
-    let whose = as_owner(content, names);
-    let (text, other) = match &whose {
-        Whose::Owner(t) => (t.clone(), None),
-        Whose::Other(o) => (content.to_owned(), Some(o.clone())),
-    };
     // On the normalised text: "The user prefers…" is a fact about the owner, "When the user
     // asks, reply…" is still an instruction.
+    let text = match as_owner(content, names) {
+        Whose::Owner(t) => t,
+        Whose::Other(_) if reads_as_instruction(content) => {
+            return Outcome::Refused(Refusal::Instruction)
+        }
+        // Nobody is asked at the door: another person's fact is not stored (ADR-0023 §4).
+        Whose::Other(_) => return Outcome::Refused(Refusal::AboutOther),
+    };
     if reads_as_instruction(&text) {
         return Outcome::Refused(Refusal::Instruction);
     }
     let Ok(text) = well_formed(&text, None) else {
-        return Outcome::Refused(Refusal::Malformed);
+        return Outcome::Refused(Refusal::NotAFact);
     };
     let n = text.chars().count();
     if n > TOO_LONG {
-        return Outcome::Refused(Refusal::Malformed);
+        return Outcome::Refused(Refusal::NotAFact);
     }
     let (dup, flag, flagged) = index.check(&text);
     if let Some(id) = dup {
@@ -170,7 +194,7 @@ pub fn assess(
         list: lists_topics(&text),
         narrative: false,
         flag,
-        about_other: other.as_deref(),
+        about_other: None,
         verdict: &verdict,
     });
     Outcome::Place {
@@ -238,12 +262,16 @@ mod tests {
             }
         ));
         assert!(matches!(
-            place("Laura works as a nurse in Pamplona", &[]),
+            place("I keep my notes in a paper notebook", &[]),
             Outcome::Place {
                 group: Group::Ask,
                 ..
             }
         ));
+        assert_eq!(
+            place("Laura works as a nurse in Pamplona", &[]),
+            Outcome::Refused(Refusal::AboutOther)
+        );
     }
 
     #[test]
@@ -290,9 +318,9 @@ mod tests {
         ));
         assert_eq!(
             place("I live in Bilbao. I have two cats.", &[]),
-            Outcome::Refused(Refusal::NotAtomic)
+            Outcome::Refused(Refusal::NotAFact)
         );
-        assert_eq!(place("tea", &[]), Outcome::Refused(Refusal::Malformed));
+        assert_eq!(place("tea", &[]), Outcome::Refused(Refusal::NotAFact));
         let inferred = assess(
             "I drink green tea every morning",
             &[],

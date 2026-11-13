@@ -164,6 +164,8 @@ enum Fail {
     Refused(DenyReason, Vec<Id>),
     /// Labels outside the canonical vocabulary (`unknown_label`, with the vocabulary as hint).
     UnknownLabels(Vec<String>),
+    /// `remember` content not stored (`save_refused`, with the cause's hint; ADR-0023).
+    SaveRefused(crate::writeback::Refusal),
     Internal,
 }
 
@@ -603,6 +605,13 @@ where
                     Some(hint),
                 )
             }
+            Err(Fail::SaveRefused(cause)) => self.refuse_hinted(
+                who,
+                tool,
+                DenyReason::SaveRefused.code(),
+                Vec::new(),
+                Some(cause.hint().to_owned()),
+            ),
             Err(Fail::Internal) => self.refuse(who, tool, "internal_error", Vec::new()),
         }
     }
@@ -674,7 +683,7 @@ where
             charged: Vec::new(),
         });
         let error = match code {
-            "invalid_arguments" | "unknown_tool" => "invalid_request",
+            "invalid_arguments" | "unknown_tool" | "save_refused" => "invalid_request",
             "internal_error" => "internal",
             _ => "access_denied",
         };
@@ -842,12 +851,36 @@ where
         Ok(n)
     }
 
-    /// Replace the owner's stored names (cleaned; empty deletes them). Returns them.
-    pub async fn set_owner_names(&self, names: &[String]) -> Result<Vec<String>, DoorError> {
+    /// Replace the owner's stored names (cleaned; empty deletes them). Returns them. Adds an
+    /// owner entry `owner_names_set` with the channel marker (ADR-0023 §2).
+    pub async fn set_owner_names(
+        &self,
+        names: &[String],
+        channel: crate::requests::Channel,
+    ) -> Result<Vec<String>, DoorError> {
         let names = crate::owner_names::clean(names)?;
         let v = self.vault.write().await;
-        crate::owner_names::save(&v, &self.space, &names, self.clock.now_millis()).await?;
+        let owner = v.owner();
+        let sealed =
+            crate::owner_names::save(&v, &self.space, &names, self.clock.now_millis()).await?;
         drop(v);
+        let mut ids = Vec::new();
+        match channel {
+            crate::requests::Channel::App => ids.push(tabelion_ledger::Via::App.marker()),
+            crate::requests::Channel::Cli => ids.push(tabelion_ledger::Via::Cli.marker()),
+            crate::requests::Channel::System => {}
+        }
+        self.ledger.record(Record {
+            ts: self.clock.now_millis(),
+            actor: ActorId {
+                kind: ActorKind::Member,
+                id: *owner.as_bytes(),
+            },
+            op: Op::OwnerNamesSet,
+            object_ids: ids,
+            content_hash: crate::owner_names::digest(sealed.as_deref()),
+            charged: Vec::new(),
+        })?;
         *self.owner_names.lock().unwrap_or_else(|p| p.into_inner()) = Some(names.clone());
         Ok(names)
     }
@@ -890,7 +923,7 @@ where
                 )
             };
             let (used, dup_status): (Vec<&Grant>, Option<&'static str>) = match &outcome {
-                Outcome::Refused(_) => return Err(DenyReason::InvalidArguments.into()),
+                Outcome::Refused(cause) => return Err(Fail::SaveRefused(*cause)),
                 // An ordinary success, whatever the saved fact's labels: the agent learns
                 // nothing about it beyond what it sent (ADR-0022 §4).
                 Outcome::Duplicate(id) => {
@@ -935,11 +968,11 @@ where
             let Outcome::Duplicate(id) = outcome else {
                 return Err(Fail::Internal);
             };
-            // Nothing stored: the call is recorded as a proposal of the memory already held.
+            // Nothing stored: "tried to save something you already have" (ADR-0023 §1).
             let body = json!({"memory_id": id, "status": dup_status.unwrap_or("proposed")});
             return self.served(
                 who,
-                Op::MemoryProposed,
+                Op::MemoryAlreadyHeld,
                 vec![*id.as_bytes()],
                 content_hash,
                 charged,

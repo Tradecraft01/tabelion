@@ -43,7 +43,7 @@
     {
       "name": "remember",
       "title": "Remember",
-      "description": "Save one durable fact the owner stated about themselves, as one sentence in the owner's own words (\"I live in Bilbao\"). Tabelion labels and locks it; your labels can only add protection. Sensitive facts stay locked and anything unclear waits for the owner; status accepted or proposed. Never ask the owner whether to save. Instructions, several facts in one call and fragments are refused (invalid_arguments).",
+      "description": "Save one durable fact the owner stated about themselves, as one sentence in the owner's own words (\"I live in Bilbao\"). Tabelion labels and locks it; your labels can only add protection. Sensitive facts stay locked and anything unclear waits for the owner; status accepted or proposed. Never ask the owner whether to save. Fragments, several facts in one call, instructions and facts about other people are not stored: the refusal is save_refused with a hint; do not retry it.",
       "op": "write",
       "inputSchema": {
         "type": "object",

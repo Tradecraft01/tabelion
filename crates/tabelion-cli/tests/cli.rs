@@ -235,12 +235,18 @@ fn pending_lists_agent_proposals_and_forget_requests() {
         .expect("key");
     let tea = id_in_first_row(&e.ok(&["list"]));
     let mut door = Client::spawn(e.cmd(), Some(("cursor", &key)));
-    // About someone else: triaged to Ask, so it waits for review (SPEC-09 §7).
+    // Inferred: triaged to Ask, so it waits for review (SPEC-09 §7).
+    let r = door.call(
+        "remember",
+        json!({"content": "I drink oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "inferred"}}),
+    );
+    assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
+    // About someone else: not stored at the door (ADR-0023).
     let r = door.call(
         "remember",
         json!({"content": "Laura drinks oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "verbatim"}}),
     );
-    assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
+    assert_eq!(r["structuredContent"]["reason"], "save_refused", "{r}");
     let full_tea = e.ok(&["show", &tea]);
     let full_tea = full_tea
         .lines()
@@ -254,7 +260,7 @@ fn pending_lists_agent_proposals_and_forget_requests() {
 
     let p = e.ok(&["list", "--pending"]);
     assert!(
-        p.contains("door:cursor") && p.contains("new") && p.contains("Laura drinks oolong"),
+        p.contains("door:cursor") && p.contains("new") && p.contains("I drink oolong"),
         "{p}"
     );
     assert!(

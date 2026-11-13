@@ -38,7 +38,7 @@ Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer th
 | `attribution_set` | `decisions[]` (≤ 1000): `{origin, tag: me\|other\|roleplay, name?}` (`name` only with `other`, ≤ 64 chars) | `{saved}` | SPEC-05b review (ADR-0016 §5) |
 | `clear_attribution` | — | `{cleared}` | SPEC-05b review (ADR-0016 §5) |
 | `owner_names_get` | — | `{names}` | SPEC-09 §7 |
-| `owner_names_set` | `names[]` (≤ 8, each 1–64 chars with a letter; `[]` deletes them) | `{names}` (cleaned) | SPEC-09 §7: sealed in the KeyStore namespace `owner`; no event, no ledger entry |
+| `owner_names_set` | `names[]` (≤ 8, each 1–64 chars with a letter; `[]` deletes them) | `{names}` (cleaned) | SPEC-09 §7: sealed in the KeyStore namespace `owner`; no event; owner ledger entry `owner_names_set` with the channel marker (ADR-0023) |
 | `relabel` | `memory_id, labels[]` (≥ 1) | `{memory_id}` (the new one) | SPEC-07 (ADR-0014) |
 | `set_redaction` | `flagged[]` (≤ 256 strings, 1–256 chars), `shown_in[]?` (labels whose emails/phones are shown; protected labels refused) | `{flagged}` | SPEC-07 (ADR-0014); `shown_in` SPEC-07.2 (ADR-0020) |
 | `lock` / `unlock` | — | `{locked}` | SPEC-07 (ADR-0014) |

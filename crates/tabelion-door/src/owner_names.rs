@@ -6,8 +6,8 @@
 //!
 //! Kept beside the attribution decisions, in the KeyStore namespace [`NS_OWNER`] under
 //! `<space>/names`, sealed with [`Vault::seal_record`] and bound to that key. No event and no
-//! schema change, like the attribution decisions; no ledger entry either (a new ledger op
-//! would need its own ADR: open question in the SPEC-09 report).
+//! schema change, like the attribution decisions. Every change adds an owner ledger entry
+//! `owner_names_set` carrying [`digest`] of the sealed value, never a name (ADR-0023 §2).
 
 use serde::{Deserialize, Serialize};
 use tabelion_core::{Encrypted, KeyStore, KvOp, SpaceId, Store, Vault};
@@ -75,14 +75,29 @@ pub async fn load<S: Store + KeyStore>(
     Ok(r.names)
 }
 
-/// Replace the stored names (an empty list deletes them).
+/// The `owner_names_set` content hash (ADR-0023 §2): of the sealed value as stored (`None`:
+/// the names were cleared). Never an unkeyed hash of the names themselves.
+pub fn digest(sealed: Option<&[u8]>) -> tabelion_ledger::Hash {
+    match sealed {
+        Some(v) => {
+            let mut b = b"tabelion/v1/owner-names\0".to_vec();
+            b.extend_from_slice(v);
+            libsodium_rs::crypto_hash::sha256::hash(&b)
+        }
+        None => libsodium_rs::crypto_hash::sha256::hash(b"tabelion.v1/owner-names-cleared"),
+    }
+}
+
+/// Replace the stored names (an empty list deletes them). Returns the sealed value stored
+/// (`None` when cleared).
 pub async fn save<S: Store + KeyStore + Clone>(
     vault: &Vault<S>,
     space: &SpaceId,
     names: &[String],
     now_ms: i64,
-) -> Result<(), DoorError> {
+) -> Result<Option<Vec<u8>>, DoorError> {
     let k = key(space);
+    let mut stored = None;
     let op = if names.is_empty() {
         KvOp::Delete {
             ns: NS_OWNER.into(),
@@ -97,15 +112,17 @@ pub async fn save<S: Store + KeyStore + Clone>(
             .map_err(|_| DoorError::Corrupt("owner names"))?,
         );
         let sealed = vault.seal_record(space, NS_OWNER, &k, &pt)?;
+        let value = serde_json::to_vec(&sealed).map_err(|_| DoorError::Corrupt("owner names"))?;
+        stored = Some(value.clone());
         KvOp::Put {
             ns: NS_OWNER.into(),
             key: k,
-            value: serde_json::to_vec(&sealed).map_err(|_| DoorError::Corrupt("owner names"))?,
+            value,
         }
     };
     let mut store = vault.store().clone();
     store.kv_batch(vec![op]).await?;
-    Ok(())
+    Ok(stored)
 }
 
 #[cfg(test)]

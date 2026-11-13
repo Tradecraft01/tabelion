@@ -165,6 +165,15 @@ fn key_rotation_fixture_extends_v1_and_matches() {
         "request_superseded",
         "{GUARD}"
     );
+    assert_eq!(Op::MemoryAlreadyHeld.code(), 25, "{GUARD}");
+    assert_eq!(
+        Op::MemoryAlreadyHeld.name(),
+        "memory_already_held",
+        "{GUARD}"
+    );
+    assert_eq!(Op::OwnerNamesSet.code(), 26, "{GUARD}");
+    assert_eq!(Op::OwnerNamesSet.name(), "owner_names_set", "{GUARD}");
+    assert_eq!(Op::from_code(26), Op::OwnerNamesSet, "{GUARD}");
     assert_eq!(&VIA_APP_ID, b"tabelion:via-app", "{GUARD}");
     assert_eq!(&VIA_CLI_ID, b"tabelion:via-cli", "{GUARD}");
     assert_eq!(&ATTRIBUTION_ME_ID, b"tabelion:attr-me", "{GUARD}");

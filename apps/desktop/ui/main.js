@@ -168,7 +168,7 @@ async function record() {
           es.map((e) => h("tr", {},
             h("td", { class: "mono" }, e.seq),
             h("td", {}, new Date(e.ts).toLocaleTimeString(), e.clock_adjusted ? h("span", { class: "muted", title: "Clock adjusted: the writer raised the time to keep the record in order" }, " ⟳") : null),
-            h("td", {}, e.op.replaceAll("_", " ")),
+            h("td", {}, e.what || e.op.replaceAll("_", " ")),
             h("td", {}, e.objects.length ? e.objects.map((id) =>
               h("button", { class: "link mono", title: "Open if it is a memory", onclick: () => openMemory(id) }, id.slice(0, 8))) : h("span", { class: "muted" }, "—")))))),
         h("p", { class: "muted small" }, "The record holds ids, operations and times. Memory text is never in it; open a memory to read it."));

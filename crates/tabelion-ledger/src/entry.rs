@@ -217,6 +217,12 @@ ops! {
     /// A newer request from the same agent replaced a pending one (ADR-0019): actor
     /// `System`, `object_ids = [old request, new request]`.
     RequestSuperseded = 24, "request_superseded";
+    /// Door: an agent's `remember` stored nothing because the fact is already held (ADR-0023):
+    /// `object_ids = [existing memory]`.
+    MemoryAlreadyHeld = 25, "memory_already_held";
+    /// The owner changed their names (ADR-0023): `content_hash` = the sealed record's hash,
+    /// never a name; `object_ids = [channel marker]`.
+    OwnerNamesSet = 26, "owner_names_set";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.
