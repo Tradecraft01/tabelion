@@ -801,6 +801,33 @@ pub fn memory(
         .map(|m| memory_view(m, st, &agent_names(cfg), now)))
 }
 
+/// Sensitive facts agents saved today (local day of `offset_min`), locked: accepted through the
+/// door with a protected label. Shown as one quiet line; never a prompt (owner's review).
+pub fn saved_locked_today(
+    v: &Vault<SqliteStore>,
+    cfg: &DoorConfig,
+    now: i64,
+    offset_min: i32,
+) -> Result<Vec<MemoryView>, Error> {
+    let st = state(v, &space(cfg, v))?;
+    let names = agent_names(cfg);
+    let today = local_day(now, offset_min);
+    let mut out: Vec<MemoryView> = st
+        .memories
+        .values()
+        .filter(|m| m.status == MemoryStatus::Accepted && m.provenance.source == "door")
+        .filter(|m| {
+            m.labels
+                .iter()
+                .any(|l| tabelion_core::vocabulary::is_protected(l.as_str()))
+        })
+        .filter(|m| local_day(m.accepted_at.unwrap_or(m.provenance.ts), offset_min) == today)
+        .map(|m| memory_view(m, st, &names, now))
+        .collect();
+    out.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
+    Ok(out)
+}
+
 /// A memory served to an agent for the first time in the last 7 days (SPEC-09 §4).
 #[derive(Clone, Debug, Serialize)]
 pub struct FirstShared {

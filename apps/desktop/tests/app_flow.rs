@@ -632,3 +632,44 @@ async fn the_inbox_offers_replace_for_an_update() {
     assert_eq!(c.memories[0].supersedes.as_deref(), Some(other.id.as_str()));
     assert!(c.review.is_empty());
 }
+
+/// Owner's review of phase 1: what an agent saved today and Tabelion locked is one quiet line
+/// on the Record (no prompt); a harmless save is not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sensitive_facts_saved_today_are_listed_quietly() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    owner_call(
+        &h.dir,
+        json!({"op": "grant", "agent_id": cfg.agents[0].agent_id,
+               "labels": tabelion_core::vocabulary::CANONICAL,
+               "ops": {"read": false, "write": true, "act": false}, "ttl_secs": 3600}),
+    )
+    .await
+    .expect("save grant");
+    let mut agent = Agent::connect(&h).await;
+    for t in [
+        "I have been seeing a psychologist for anxiety since 2024",
+        "I drink oolong tea every afternoon",
+    ] {
+        let r = agent
+            .tool(
+                "remember",
+                json!({"content": t, "provenance": {"derivation": "verbatim"}}),
+            )
+            .await;
+        assert_eq!(r["status"], "accepted", "{r}");
+    }
+    owner_call(&h.dir, json!({"op": "flush"}))
+        .await
+        .expect("flush");
+    let v = s.reader().await.expect("reader");
+    let now = tabelion_desktop::now_ms();
+    let today = views::saved_locked_today(&v, &cfg, now, 0).expect("today");
+    assert_eq!(today.len(), 1, "{today:?}");
+    assert!(today[0].content.contains("psychologist"));
+    assert_eq!(today[0].saved_by.as_deref(), Some("claude-desktop"));
+    let tomorrow = views::saved_locked_today(&v, &cfg, now + 2 * 86_400_000, 0).expect("t");
+    assert!(tomorrow.is_empty());
+}

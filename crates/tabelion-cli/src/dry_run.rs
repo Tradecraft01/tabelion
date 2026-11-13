@@ -263,14 +263,22 @@ pub fn render(
                 ..
             } = p;
             let asked = asked.get(i).and_then(|a| a.as_deref());
+            let explained = SensitiveLabeler.explain(&c.text);
+            let mut why: Vec<String> = explained
+                .iter()
+                .filter(|(l, _)| c.labels.contains(l))
+                .map(|(l, t)| format!("{}←{}", l.as_str(), clean(t)))
+                .collect();
+            // Labels the rule pass did not give: hints from where the fact came from (a
+            // Markdown export's folder or title).
+            for l in &c.labels {
+                if !explained.iter().any(|(x, _)| x == l) {
+                    why.push(format!("{}←hint", l.as_str()));
+                }
+            }
             Row {
                 c,
-                why: SensitiveLabeler
-                    .explain(&c.text)
-                    .into_iter()
-                    .filter(|(l, _)| c.labels.contains(l))
-                    .map(|(l, t)| format!("{}←{}", l.as_str(), clean(&t)))
-                    .collect(),
+                why,
                 dup,
                 rejected,
                 asked,

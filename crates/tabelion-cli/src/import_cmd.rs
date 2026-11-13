@@ -226,6 +226,7 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
     let subjects = subjects.into_inner();
     let mut cands = cands.into_inner();
     cands.extend(extract_memories(&read.v1_memories, read.source, &labeler));
+    cands.extend(import::markdown::candidates(&read.markdown, &labeler));
     // Repeats across conversations count once.
     let mut seen = std::collections::HashSet::new();
     let found = cands.len();
@@ -574,6 +575,14 @@ pub(crate) async fn save_decisions(owner: &mut Owner, d: &[(String, Tag)]) -> Re
 
 fn describe_read(read: &import::ReadAll, want_conv: bool) {
     match &read.layout {
+        Layout::Markdown(n) => {
+            let files: std::collections::BTreeSet<&str> =
+                read.markdown.iter().map(|f| f.path.as_str()).collect();
+            println!(
+                "Read a Claude memory export (Markdown): {} files, {n} facts.",
+                files.len()
+            );
+        }
         Layout::V1 => {
             let vendor = match read.source {
                 Source::ChatGpt => "ChatGPT",

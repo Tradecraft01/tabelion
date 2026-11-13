@@ -106,6 +106,13 @@ After `owner_away` Claude Desktop showed the call as "Failed", called `request_g
 ### ADR
 - ADR-0025: label words in `search_context` queries, the instruction sentence, and `owner_away` as a pending (non-error) result.
 
+### 15. Owner's review of Phase 1 (2026-11-13)
+1. **Reverted:** a save about another named person is not refused; it goes to the inbox, stored locked, like any Ask fact (`save_refused` keeps two content causes).
+2. **Credential guard:** a save carrying a password or passcode, an API key or token, a card number, an IBAN or account number, or a government ID number is refused `save_refused`, "identifiers and credentials are only added by the owner. Do not retry." Owner paths unchanged; one test per kind (ADR-0023 amendment).
+3. **Claude's Markdown memory export** (a `.zip` of `profile.md`, `preferences.md`, `topics/`, `areas/`, `people/`, `projects/`): each bullet is one candidate, verbatim; the file summary is not a fact; path and title are label hints (people/ → family or contact, a finance topic → finance, areas → work, projects → projects); protected detectors run on every bullet. Synthetic fixture in English and Spanish.
+4. **Acceptance on a throwaway home:** `scripts/acceptance-fresh-home.sh` builds from the worktree, creates a home under /tmp with its own passphrase, launches the app against it with no Keychain use, prints the three numbers to record and checks that `~/.tabelion` and the Keychain items are unchanged.
+5. **Quiet line:** "N sensitive facts saved today, locked" on the Record, opening the list; no prompt, no notification.
+
 ---
 ## Phase 2 (week 2): setup without the terminal, standing permissions
 

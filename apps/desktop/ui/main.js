@@ -168,8 +168,23 @@ function firstShared(list) {
   ];
 }
 
+// One quiet line, no prompt: what agents saved today that Tabelion locked as sensitive.
+function savedLocked(list) {
+  if (!list.length) return null;
+  return h("details", { class: "small", style: "margin:4px 0 10px" },
+    h("summary", { class: "muted" }, `${list.length} sensitive ${list.length === 1 ? "fact" : "facts"} saved today, locked`),
+    h("div", { class: "card list" }, list.map((m) => {
+      const it = h("div", { class: "item click" },
+        h("div", {}, m.content.length > 140 ? `${m.content.slice(0, 140)}…` : m.content),
+        h("div", { class: "row small muted" }, chips(m.labels), m.saved_by ? `saved by ${m.saved_by}` : ""));
+      it.addEventListener("click", () => openMemory(m.id));
+      return it;
+    })));
+}
+
 async function record() {
   const shared = await invoke("first_shared").catch(() => []);
+  const lockedToday = await invoke("saved_locked_today", { offsetMin: tz() }).catch(() => []);
   const r = await invoke("record", { offsetMin: tz() });
   const w = r.week;
   const detail = h("div", {});
@@ -220,6 +235,7 @@ async function record() {
         } }, "Export…"))),
     hero,
     refusals,
+    savedLocked(lockedToday),
     h("p", { class: "muted" }, `Every call through the door, signed and chained. ${r.total_entries} entries in all.`),
     firstShared(shared),
     r.rows.length

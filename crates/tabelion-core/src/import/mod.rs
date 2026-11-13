@@ -17,6 +17,7 @@ pub mod extract;
 pub mod extract2;
 pub mod gate;
 pub mod labeler;
+pub mod markdown;
 pub mod sensitivity;
 mod stream;
 pub mod time;
@@ -287,6 +288,8 @@ pub enum Layout {
     V1,
     /// SPEC-05b: a Claude manifest with part zips.
     V2(v2::PartsRead),
+    /// Claude's Markdown memory export (a zip of `.md` files): how many bullets.
+    Markdown(usize),
 }
 
 /// What [`read_any`] read.
@@ -298,6 +301,8 @@ pub struct ReadAll {
     pub layout: Layout,
     /// v1 only: the ChatGPT memory section.
     pub v1_memories: Vec<String>,
+    /// The Markdown memory export's bullets ([`markdown`]).
+    pub markdown: Vec<markdown::MdFact>,
     /// v1 counts (v2 counts are in [`Layout::V2`]).
     pub stats: Stats,
 }
@@ -318,6 +323,7 @@ pub fn read_any(
         source: Source::Claude,
         layout: Layout::V2(st),
         v1_memories: Vec::new(),
+        markdown: Vec::new(),
         stats: Stats::default(),
     };
     let mut on_conv = |c: Conversation| each_conversation(Source::Claude, c, true);
@@ -344,6 +350,16 @@ pub fn read_any(
         let n = f.read(&mut magic)?;
         f.rewind()?;
         if n == 4 && &magic == b"PK\x03\x04" {
+            if let Some(facts) = markdown::read_zip(&mut f)? {
+                return Ok(ReadAll {
+                    source: Source::Claude,
+                    layout: Layout::Markdown(facts.len()),
+                    v1_memories: Vec::new(),
+                    markdown: facts,
+                    stats: Stats::default(),
+                });
+            }
+            f.rewind()?;
             if let Some(st) = v2::read_zip(f, &mut sink)? {
                 return Ok(v2_done(st));
             }
@@ -363,6 +379,7 @@ pub fn read_any(
         source,
         layout: Layout::V1,
         v1_memories,
+        markdown: Vec::new(),
         stats,
     })
 }

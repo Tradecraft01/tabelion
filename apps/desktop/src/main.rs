@@ -682,6 +682,14 @@ async fn memories(core: State<'_, Core>, ids: Vec<String>) -> Res<Vec<views::Mem
     Ok(out)
 }
 
+/// "N sensitive facts saved today, locked" (owner's review of phase 1).
+#[tauri::command]
+async fn saved_locked_today(core: State<'_, Core>, offset_min: i32) -> Res<Vec<views::MemoryView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::saved_locked_today(&v, &cfg, now_ms(), offset_min).map_err(msg)
+}
+
 /// "Shared for the first time" (SPEC-09 §4).
 #[tauri::command]
 async fn first_shared(core: State<'_, Core>) -> Res<Vec<views::FirstShared>> {
@@ -912,6 +920,7 @@ fn main() {
             replace,
             memories,
             first_shared,
+            saved_locked_today,
             quick_import,
             allow_saving,
             revoke,

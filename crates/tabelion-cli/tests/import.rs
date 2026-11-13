@@ -1022,3 +1022,89 @@ fn quick_setup_places_without_homework() {
     );
     assert!(e.out(&["import", &zip, "--json"]).status.code() == Some(2));
 }
+
+/// The fixture folder `dir_name` zipped as `name` in `dir` (paths kept).
+fn folder_zip(dir: &std::path::Path, dir_name: &str, name: &str) -> String {
+    use std::io::Write as _;
+    let root = std::path::PathBuf::from(fixture(dir_name));
+    let path = dir.join(name);
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&path).expect("create"));
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("dir") {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let rel = p.strip_prefix(&root).expect("rel").display().to_string();
+            z.start_file(
+                format!("memory-export/{rel}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start");
+            z.write_all(&std::fs::read(&p).expect("read"))
+                .expect("write");
+        }
+    }
+    z.finish().expect("finish");
+    path.display().to_string()
+}
+
+/// Owner's review of phase 1: Claude's Markdown memory export. Each bullet is one fact,
+/// verbatim; summaries are not; path and title hint labels; protected detectors still run.
+#[test]
+fn claude_markdown_memory_export() {
+    let e = Env::new();
+    e.init();
+    let zip = folder_zip(&e.dir(), "markdown_export", "memory-export.zip");
+    let out = e.ok(&["import", &zip, "--dry-run"]);
+    assert!(
+        out.contains("Read a Claude memory export (Markdown): 7 files, 14 facts."),
+        "{out}"
+    );
+    assert!(!out.contains("This summary is not a fact"), "{out}");
+    assert!(!out.contains("Aitor's younger sister."), "{out}");
+    let line = |needle: &str| -> String {
+        let lines: Vec<&str> = out.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} missing: {out}"));
+        format!("{}\n{}", lines[i], lines.get(i + 1).copied().unwrap_or(""))
+    };
+    for (bullet, label) in [
+        ("Tiene una hipoteca con Kutxabank", "finance"),
+        ("Ahorra el 20% de su sueldo", "finance"),
+        ("Takes ibuprofen only when", "health"),
+        ("Ane es la hermana pequeña de Aitor", "family"),
+        ("Ane runs a bike workshop", "contact"),
+        ("Owns the nightly ingestion jobs", "work"),
+        ("Txori lets climbers book a slot", "projects"),
+        ("El dominio se pagó con la cuenta", "pii"),
+        ("Prefers short answers with the code first", "preferences"),
+    ] {
+        let l = line(bullet);
+        assert!(l.contains(label), "{bullet} → {label}: {l}");
+    }
+    // Quick setup: nothing protected is ready.
+    let out = e.ok(&["import", &zip, "--quick", "--json"]);
+    let j: serde_json::Value =
+        serde_json::from_str(out.lines().last().expect("line")).expect("json");
+    for f in j["quick"]["ready"].as_array().expect("ready") {
+        assert!(
+            !f["labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .any(|l| { tabelion_core::vocabulary::is_protected(l.as_str().expect("label")) }),
+            "{f}"
+        );
+    }
+    let c = &j["quick"]["counts"];
+    let placed = ["locked", "ready", "ask", "set_aside"]
+        .iter()
+        .map(|k| c[k].as_u64().expect("n"))
+        .sum::<u64>();
+    assert_eq!(placed + c["skipped"].as_u64().expect("n"), 14, "{j}");
+}
