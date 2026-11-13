@@ -659,7 +659,10 @@ fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     assert!(out.contains("[duplicate of proposal "), "{out}");
     // Only the fact held back for attribution (about Jordan) is new: the veto locks it
     // ("hospital"), and a real import still asks about Jordan before proposing it.
-    assert!(out.contains("locked 1, ready 0, ask 0, skipped 19"), "{out}");
+    assert!(
+        out.contains("locked 1, ready 0, ask 0, skipped 19"),
+        "{out}"
+    );
     assert!(out.contains("[asked about first: about Jordan"), "{out}");
     assert_eq!(pending_texts(&e), waiting);
     assert_eq!(ledger_now(&e), ledger, "no ledger entry");
