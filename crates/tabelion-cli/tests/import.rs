@@ -283,7 +283,7 @@ fn pending_texts(e: &Env) -> String {
 fn import_v2_memories_attribution_and_sensitivity() {
     let e = Env::new();
     e.init();
-    // auto with no model answering: the heuristic, and a note.
+    // auto with no model answering: the heuristic, and no note about models (SPEC-09 §7b).
     let o = e
         .cmd()
         .args(["import", &v2("export/manifest.json")])
@@ -299,7 +299,10 @@ fn import_v2_memories_attribution_and_sensitivity() {
     );
     assert!(out.contains("Conversations were not read"), "{out}");
     assert!(out.contains("Extractor: heuristic_v1."), "{out}");
-    assert!(err.contains("no local model answered"), "{err}");
+    assert!(
+        !err.contains("local model") && !out.contains("local model"),
+        "a model is mentioned only when asked for: {out}\n{err}"
+    );
     assert!(
         out.contains("19 candidate memories proposed")
             && out.contains("about Jordan, who has a job of their own"),
@@ -609,8 +612,9 @@ fn verbose_reports_token_counts_per_request() {
     );
 }
 
-/// SPEC-08 §1: `--dry-run` lists every candidate with its labels and why, proposes nothing,
-/// writes no event and no ledger entry, and ignores (but counts) rejection fingerprints.
+/// SPEC-08 §1, SPEC-09 §2: `--dry-run` lists every candidate under its triage group with its
+/// labels and why, proposes nothing, writes no event and no ledger entry, and skips (and
+/// counts) texts rejected before.
 #[test]
 fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     let e = Env::new();
@@ -626,11 +630,23 @@ fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     assert!(out.contains("pii←email"), "the detector behind pii: {out}");
     assert!(out.contains("Dry run: nothing was proposed"), "{out}");
     assert!(out.contains("Rejected before: 0"), "{out}");
+    assert!(
+        out.contains("→ protected label: health"),
+        "why it is locked: {out}"
+    );
+    assert!(out.contains("Veto: rules."), "which veto ran: {out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("locked ")
+            && l.contains(", ready ")
+            && l.contains(", ask ")
+            && l.contains(", skipped ")),
+        "the summary line: {out}"
+    );
     assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
     assert_eq!(ledger_now(&e), ledger, "no ledger entry");
 
-    // After a real import and one rejection: the rejected text is shown, counted and not
-    // dropped; everything else is an exact duplicate of a waiting proposal.
+    // After a real import and one rejection: the rejected text is shown, counted and skipped;
+    // everything else is an exact duplicate of a waiting proposal.
     e.ok(&["import", &zip, "--extractor", "heuristic"]);
     let id = id_of(&pending_texts(&e), "penicillin");
     e.ok(&["review", "reject", &id]);
@@ -638,10 +654,12 @@ fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     let ledger = ledger_now(&e);
     let out = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
     assert!(out.contains("Alex is allergic to penicillin"), "{out}");
-    assert!(out.contains("[rejected before: ignored]"), "{out}");
+    assert!(out.contains("[rejected before: skipped]"), "{out}");
     assert!(out.contains("Rejected before: 1"), "{out}");
     assert!(out.contains("[duplicate of proposal "), "{out}");
-    assert!(out.contains("(0 would be proposed)"), "{out}");
+    // Only the fact held back for attribution (about Jordan) is new: the veto locks it
+    // ("hospital"), and a real import still asks about Jordan before proposing it.
+    assert!(out.contains("locked 1, ready 0, ask 0, skipped 19"), "{out}");
     assert!(out.contains("[asked about first: about Jordan"), "{out}");
     assert_eq!(pending_texts(&e), waiting);
     assert_eq!(ledger_now(&e), ledger, "no ledger entry");

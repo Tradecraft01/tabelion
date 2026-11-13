@@ -2,8 +2,10 @@
 //! and de-duplicates exactly as a real import, then prints every candidate and a summary to the
 //! owner's terminal. It proposes nothing and writes no event, no ledger entry and no KeyStore
 //! record: the vault is opened with `Vault::open_reader`, and the daemon is never called.
-//! Rejection fingerprints are checked but ignored (a real import skips those texts), so the
-//! owner sees the extractor's whole output. Nothing of it goes to `tracing`.
+//! Every candidate is listed under the triage group it lands in (SPEC-09 §1: locked, ready,
+//! ask; skipped for exact and likely duplicates and texts rejected before) with why, then the
+//! summary line `locked N, ready N, ask N, skipped N` and which veto ran. This is how every
+//! later change to labelling and triage is judged. Nothing of it goes to `tracing`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -11,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tabelion_core::import::extract2::Drops;
 use tabelion_core::import::sensitivity::{group_of, group_rank, SensitiveLabeler};
+use tabelion_core::import::triage::{place, Group, Placement, Veto};
 use tabelion_core::import::{normalize, Candidate, Labeler, Likely, LikelyIndex};
 use tabelion_core::MemoryStatus;
 
@@ -105,9 +108,24 @@ struct Row<'a> {
     rejected: bool,
     /// In a group a real import asks about first (possibly another person): why.
     asked: Option<&'a str>,
+    /// Where it lands (SPEC-09 §1); `None`: skipped (duplicate or rejected before).
+    placed: Option<Placement>,
+}
+
+/// Skipped, Locked, Ready or Ask: the section a row is listed under.
+fn section(r: &Row<'_>) -> (usize, &'static str) {
+    match &r.placed {
+        Some(p) => match p.group {
+            Group::Locked => (0, "locked"),
+            Group::Ready => (1, "ready"),
+            Group::Ask => (2, "ask"),
+        },
+        None => (3, "skipped"),
+    }
 }
 
 /// The whole dry-run report (pure, so it is tested without a vault).
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     cands: &[Candidate],
     known: &[Known],
@@ -116,42 +134,58 @@ pub fn render(
     drops: &Drops,
     repeats: usize,
     treated_as_you: &[String],
+    veto: &dyn Veto,
 ) -> String {
     let mut out = String::new();
     let mut dups = Classifier::new(known);
     let mut rows: Vec<Row<'_>> = cands
         .iter()
         .enumerate()
-        .map(|(i, c)| Row {
-            c,
-            why: SensitiveLabeler
-                .explain(&c.text)
-                .into_iter()
-                .filter(|(l, _)| c.labels.contains(l))
-                .map(|(l, t)| format!("{}←{}", l.as_str(), clean(&t)))
-                .collect(),
-            dup: dups.next(&c.text),
-            rejected: rejected.get(i).copied().unwrap_or(false),
-            asked: asked.get(i).and_then(|a| a.as_deref()),
+        .map(|(i, c)| {
+            let dup = dups.next(&c.text);
+            let rejected = rejected.get(i).copied().unwrap_or(false);
+            let asked = asked.get(i).and_then(|a| a.as_deref());
+            let skip = rejected || matches!(dup, Dup::Exact(_) | Dup::Likely(_));
+            let conflict = matches!(dup, Dup::Conflict(_));
+            let placed = place(c, skip, conflict, asked, veto, treated_as_you);
+            Row {
+                c,
+                why: SensitiveLabeler
+                    .explain(&c.text)
+                    .into_iter()
+                    .filter(|(l, _)| c.labels.contains(l))
+                    .map(|(l, t)| format!("{}←{}", l.as_str(), clean(&t)))
+                    .collect(),
+                dup,
+                rejected,
+                asked,
+                placed,
+            }
         })
         .collect();
-    // Review order: most sensitive group first; within a group, narrative lines last, then
-    // flagged ones, then lower confidence later.
+    // Triage group first; within it, most sensitive label group first, narrative lines last,
+    // then flagged ones, then lower confidence later.
     let narrative = |r: &Row<'_>| r.c.note.as_deref() == Some("narrative");
+    let labels_of = |r: &Row<'_>| {
+        r.placed
+            .as_ref()
+            .map_or_else(|| r.c.labels.clone(), |p| p.labels.clone())
+    };
     rows.sort_by(|a, b| {
-        let ga = group_rank(&group_of(&a.c.labels));
-        let gb = group_rank(&group_of(&b.c.labels));
-        ga.cmp(&gb)
+        section(a)
+            .cmp(&section(b))
+            .then(group_rank(&group_of(&labels_of(a))).cmp(&group_rank(&group_of(&labels_of(b)))))
             .then(narrative(a).cmp(&narrative(b)))
             .then((a.dup != Dup::None).cmp(&(b.dup != Dup::None)))
             .then(b.c.confidence.total_cmp(&a.c.confidence))
     });
-    let mut group = String::new();
+    let mut current = None;
     for r in &rows {
-        let g = group_of(&r.c.labels);
-        if g != group {
-            out.push_str(&format!("\n{}\n", yellow(&g)));
-            group = g;
+        let (n, name) = section(r);
+        if current != Some(n) {
+            let count = rows.iter().filter(|x| section(x).0 == n).count();
+            out.push_str(&format!("\n{}\n", yellow(&format!("{name} ({count})"))));
+            current = Some(n);
         }
         let flag = match &r.dup {
             Dup::None => String::new(),
@@ -165,25 +199,45 @@ pub fn render(
                 .map(|n| format!("  [{}]", clean(n)))
                 .unwrap_or_default();
         let mut rej = if r.rejected {
-            "  [rejected before: ignored]".to_owned()
+            "  [rejected before: skipped]".to_owned()
         } else {
             String::new()
         };
         if let Some(a) = r.asked {
             rej.push_str(&format!("  [asked about first: {}]", clean(a)));
         }
+        let mut why = r.why.clone();
+        let mut here = String::new();
+        if let Some(p) = &r.placed {
+            // A label the veto added is shown with its cause.
+            for l in &p.labels {
+                if !r.c.labels.contains(l) {
+                    why.push(format!("{}←veto", l.as_str()));
+                }
+            }
+            here = format!(
+                "  → {}{}",
+                clean(&p.why.join("; ")),
+                if p.default_delete {
+                    " (default: delete)"
+                } else {
+                    ""
+                }
+            );
+        }
         out.push_str(&format!(
-            "  {:.1}  {}\n       {}{}{}{}\n",
+            "  {:.1}  {}\n       {}{}{}{}{}\n",
             r.c.confidence,
             clean(&r.c.text),
-            dim(&if r.why.is_empty() {
+            dim(&if why.is_empty() {
                 "no label (owner only)".to_owned()
             } else {
-                r.why.join("  ")
+                why.join("  ")
             }),
             note,
             flag,
-            rej
+            rej,
+            dim(&here)
         ));
     }
 
@@ -204,15 +258,19 @@ pub fn render(
     let mut labels: Vec<(String, usize)> = labels.into_iter().collect();
     labels.sort_by_key(|(l, _)| group_rank(l));
 
-    let proposed = rows
-        .iter()
-        .filter(|r| !r.rejected && r.asked.is_none() && !matches!(r.dup, Dup::Exact(_)))
-        .count();
+    let in_group = |g: Group| {
+        rows.iter()
+            .filter(|r| r.placed.as_ref().is_some_and(|p| p.group == g))
+            .count()
+    };
+    let (locked, ready, ask) = (
+        in_group(Group::Locked),
+        in_group(Group::Ready),
+        in_group(Group::Ask),
+    );
+    let skipped = rows.iter().filter(|r| r.placed.is_none()).count();
     let asked_n = rows.iter().filter(|r| r.asked.is_some()).count();
-    out.push_str(&format!(
-        "\n{} candidates ({proposed} would be proposed).\n",
-        rows.len()
-    ));
+    out.push_str(&format!("\n{} candidates.\n", rows.len()));
     if drops.read > 0 {
         out.push_str(&format!(
             "{} sentences read, {} accounted for{}.\n",
@@ -271,9 +329,7 @@ pub fn render(
     out.push_str(&format!(
         "Duplicates: {exact} exact (dropped), {likely} likely, {conflicts} conflicts; {repeats} repeated in the export.\n"
     ));
-    out.push_str(&format!(
-        "Rejected before: {rej} (ignored in a dry run; a real import skips them).\n"
-    ));
+    out.push_str(&format!("Rejected before: {rej} (skipped).\n"));
     out.push_str(&format!(
         "Labels: {}.\n",
         labels
@@ -281,6 +337,32 @@ pub fn render(
             .map(|(l, n)| format!("{l} {n}"))
             .collect::<Vec<_>>()
             .join(", ")
+    ));
+    let mut locked_by: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    for p in rows.iter().filter_map(|r| r.placed.as_ref()) {
+        if p.group == Group::Locked {
+            let g = group_of(&p.labels);
+            *locked_by.entry(group_rank(&g)).or_default() += 1;
+        }
+    }
+    if !locked_by.is_empty() {
+        out.push_str(&format!(
+            "Locked as sensitive: {}.\n",
+            locked_by
+                .iter()
+                .map(|((_, g), n)| format!("{g} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let placed = locked + ready + ask;
+    out.push_str(&format!(
+        "Veto: {}. Ask rate: {} % of non-duplicate facts (target ≤ 20 %).\n",
+        clean(&veto.name()),
+        (ask * 100).checked_div(placed).unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "locked {locked}, ready {ready}, ask {ask}, skipped {skipped}\n"
     ));
     if asked_n > 0 {
         out.push_str(&format!(
@@ -302,6 +384,7 @@ pub async fn report(
     repeats: usize,
     asked: &[Option<String>],
     treated_as_you: &[String],
+    veto: &dyn Veto,
 ) -> Result<()> {
     let cfg = crate::unlock::config(dir)?;
     let v = crate::unlock::open_vault(dir).await?;
@@ -332,7 +415,8 @@ pub async fn report(
             asked,
             drops,
             repeats,
-            treated_as_you
+            treated_as_you,
+            veto
         )
     );
     Ok(())

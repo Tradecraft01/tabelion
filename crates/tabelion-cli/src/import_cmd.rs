@@ -311,8 +311,17 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
             })
             .map(|(_, n)| n.clone())
             .collect();
-        return crate::dry_run::report(dir, &cands, &drops.into_inner(), repeats, &asked, &treated)
-            .await;
+        let veto = adapters::veto(choice);
+        return crate::dry_run::report(
+            dir,
+            &cands,
+            &drops.into_inner(),
+            repeats,
+            &asked,
+            &treated,
+            veto.as_ref(),
+        )
+        .await;
     }
     // Decisions made in an earlier import (or review `t`) apply without asking again.
     let mut owner = Owner::open(dir).await?;
