@@ -1,8 +1,9 @@
 //! Silent write-back (SPEC-09 §7, ADR-0022): what a door `remember` becomes.
 //!
-//! The content is refused (`save_refused`, ADR-0023) when it reads as an instruction to an
-//! assistant, is more than one sentence, fails the atomic-fact gate, or is about another named
-//! person. Otherwise it is normalised to the owner's stored name ([`as_owner`]), labelled by the rule pass (agent labels can add a protected label,
+//! The content is refused (`save_refused`, ADR-0023) when it carries a credential or an account
+//! or identity number, reads as an instruction to an assistant, is more than one sentence, or
+//! fails the atomic-fact gate. A fact about another named person is kept for the owner (Ask).
+//! Otherwise it is normalised to the owner's stored name ([`as_owner`]), labelled by the rule pass (agent labels can add a protected label,
 //! never remove one), checked against what the space holds (an exact duplicate, or a likely
 //! duplicate that adds nothing, is dropped silently; an update or a conflict is asked about)
 //! and placed by the same [`triage`] as imports, with the rule veto.
@@ -36,8 +37,8 @@ pub enum Refusal {
     NotAFact,
     /// Reads as an instruction to an assistant.
     Instruction,
-    /// About another named person: not stored at the door.
-    AboutOther,
+    /// Carries a credential or an account or identity number: only the owner adds those.
+    Credential,
 }
 
 impl Refusal {
@@ -46,7 +47,7 @@ impl Refusal {
         match self {
             Refusal::NotAFact => NOT_A_FACT_HINT,
             Refusal::Instruction => INSTRUCTION_HINT,
-            Refusal::AboutOther => ABOUT_OTHER_HINT,
+            Refusal::Credential => CREDENTIAL_HINT,
         }
     }
 }
@@ -58,9 +59,9 @@ about themselves, in one sentence. Do not retry.";
 pub const INSTRUCTION_HINT: &str =
     "Not saved: this reads as an instruction to an assistant, not a fact about the owner. \
 Do not retry.";
-/// Hint: about another person (ADR-0023 §3).
-pub const ABOUT_OTHER_HINT: &str =
-    "Not saved: this is about another person, and Tabelion does not store it. Do not retry.";
+/// Hint: a credential or identifier (owner's review of phase 1).
+pub const CREDENTIAL_HINT: &str =
+    "Not saved: identifiers and credentials are only added by the owner. Do not retry.";
 
 /// What a remember becomes.
 #[derive(Clone, Debug, PartialEq)]
@@ -148,19 +149,20 @@ pub fn assess(
     index: &DupIndex,
 ) -> Outcome {
     let content = content.trim();
+    // Passwords, keys, card, account and identity numbers: never from an agent.
+    if tabelion_core::import::sensitivity::credential_detector(content).is_some() {
+        return Outcome::Refused(Refusal::Credential);
+    }
     match prose_sentences(content).len() {
         1 => {}
         _ => return Outcome::Refused(Refusal::NotAFact),
     }
     // On the normalised text: "The user prefers…" is a fact about the owner, "When the user
     // asks, reply…" is still an instruction.
-    let text = match as_owner(content, names) {
-        Whose::Owner(t) => t,
-        Whose::Other(_) if reads_as_instruction(content) => {
-            return Outcome::Refused(Refusal::Instruction)
-        }
-        // Nobody is asked at the door: another person's fact is not stored (ADR-0023 §4).
-        Whose::Other(_) => return Outcome::Refused(Refusal::AboutOther),
+    // Another named person's fact is kept for the owner, locked (Ask).
+    let (text, other) = match as_owner(content, names) {
+        Whose::Owner(t) => (t, None),
+        Whose::Other(o) => (content.to_owned(), Some(o)),
     };
     if reads_as_instruction(&text) {
         return Outcome::Refused(Refusal::Instruction);
@@ -194,7 +196,7 @@ pub fn assess(
         list: lists_topics(&text),
         narrative: false,
         flag,
-        about_other: None,
+        about_other: other.as_deref(),
         verdict: &verdict,
     });
     Outcome::Place {
@@ -268,9 +270,16 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
+        assert!(matches!(
             place("Laura works as a nurse in Pamplona", &[]),
-            Outcome::Refused(Refusal::AboutOther)
+            Outcome::Place {
+                group: Group::Ask,
+                ..
+            }
+        ));
+        assert_eq!(
+            place("My wifi password is sunshine2024", &[]),
+            Outcome::Refused(Refusal::Credential)
         );
     }
 

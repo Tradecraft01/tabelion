@@ -10,15 +10,19 @@ ADR-0022 left three gaps. The owner's names change with no ledger entry. A save 
 3. **Reason `save_refused`** (stable code, added like `unknown_label` in ADR-0019). `remember` content that Tabelion will not store is refused with `{"error": "invalid_request", "reason": "save_refused", "hint": …}`, the hint one fixed string per cause, never data:
    - not one durable fact (a fragment, several facts in one call, too long): "Not saved: remember takes one durable fact the owner stated about themselves, in one sentence. Do not retry."
    - reads as an instruction to an assistant: "Not saved: this reads as an instruction to an assistant, not a fact about the owner. Do not retry."
-   - about another named person: "Not saved: this is about another person, and Tabelion does not store it. Do not retry."
+   - a credential or an account or identity number (amendment below): "Not saved: identifiers and credentials are only added by the owner. Do not retry."
    The ledger entry is unchanged in form (`AccessDenied`, `SHA-256("tabelion.v1/refused/remember/save_refused")`). Malformed arguments (schema, lengths, labels) keep `invalid_arguments`; rate limiting keeps `rate_limited`.
-4. **A fact about another named person is refused at the door** (cause 3), no longer proposed (ADR-0022 §3 Ask). Imports still send such facts to Ask (SPEC-09 §1, owner's decision 4 of batch 1): the owner is there to answer; at the door nobody is asked, and the conservative reading stores nothing.
+4. ~~A fact about another named person is refused at the door.~~ Reverted (amendment below): it is kept for the owner, locked (Ask), as ADR-0022 §3 said.
 
 ## Consequences
 - Older verifiers decode ops 25–26 as `Other(25|26)` and still verify. Pinned by `serialization_fixture.rs`; the frozen v1 fixtures are untouched.
 - `save_refused` is a new value of an existing field, plus a `hint` already allowed by ADR-0017: clients that treat unknown reasons as a generic refusal keep working. Conformance C11 pins the three hints.
 - An agent learns which of three causes refused its text; all three are properties of the text it sent, never of stored data.
 - The owner-names hash links an entry to the sealed record it produced while that record exists; once replaced, the hash proves nothing about the old names.
+
+## Amendment (2026-11-13, owner's review of phase 1)
+- **Reverted:** a save about another named person is not refused; it goes to the inbox, stored locked, like any Ask-group fact. `save_refused` has no "about another person" cause.
+- **Added:** a save carrying a password or passcode (a value after the word), an API key or token, a payment card number (Luhn), an IBAN or account number, or a government ID number (an ID document with its number, a checked DNI/NIE, a US SSN) is refused `save_refused` with "Not saved: identifiers and credentials are only added by the owner. Do not retry." (`sensitivity::credential_detector`). The word alone ("I use a password manager") is a fact. Owner paths are unchanged.
 
 ## Migration path
 None: add-only codes inside the frozen entry; additive within `tabelion.v1`. Entries written by ADR-0022 for dropped duplicates (`memory_proposed` naming an existing memory) stay as written.

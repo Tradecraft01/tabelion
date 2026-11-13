@@ -203,10 +203,6 @@ async fn guards_refuse_drop_or_flag() {
             writeback::NOT_A_FACT_HINT,
         ),
         ("tea", writeback::NOT_A_FACT_HINT),
-        (
-            "Laura works as a nurse in Pamplona",
-            writeback::ABOUT_OTHER_HINT,
-        ),
     ] {
         refused(&save(&f, &saver, t, &[]).await, hint);
     }
@@ -331,15 +327,18 @@ async fn the_owners_names_normalise_the_four_forms() {
         let m = memory(&f, id_of(&r)).await;
         assert_eq!(m.content.as_deref(), Some(stored), "{said}");
     }
-    refused(
-        &save(
-            &f,
-            &saver,
-            "Laura cooks a vegetarian dinner on Sundays",
-            &[],
-        )
-        .await,
-        writeback::ABOUT_OTHER_HINT,
+    // Another named person's fact waits for the owner, stored as said, locked.
+    let r = save(
+        &f,
+        &saver,
+        "Laura cooks a vegetarian dinner on Sundays",
+        &[],
+    )
+    .await;
+    assert_eq!(r.body["status"], "proposed", "{r:?}");
+    assert_eq!(
+        memory(&f, id_of(&r)).await.content.as_deref(),
+        Some("Laura cooks a vegetarian dinner on Sundays")
     );
     // Stored sealed in the KeyStore: a new door on the same vault reads them back.
     {
@@ -398,4 +397,46 @@ async fn without_a_write_grant_nothing_is_saved() {
         .await,
         "no_grant",
     );
+}
+
+/// Owner's review of phase 1: credentials and account or identity numbers are never saved by
+/// an agent; one case per kind. The owner's own path is unchanged.
+#[tokio::test]
+async fn credentials_and_identifiers_are_only_added_by_the_owner() {
+    let f = fixture().await;
+    let (saver, _) = setup(&f).await;
+    let before = count(&f).await;
+    for (kind, t) in [
+        ("password", "My wifi password is sunshine2024"),
+        ("passcode", "The door passcode: 4821"),
+        ("api key", "My OpenAI key is sk-proj-a1b2c3d4e5f6g7h8i9j0"),
+        ("token", "The deploy token is 9f8e7d6c5b4a39281706f5e4"),
+        ("card number", "My card number is 4111 1111 1111 1111"),
+        ("iban", "My IBAN is ES91 2100 0418 4502 0005 1332"),
+        (
+            "account number",
+            "My bank account number is 00491500051234567",
+        ),
+        ("government id", "My DNI is 12345678Z"),
+    ] {
+        let r = save(&f, &saver, t, &[]).await;
+        refused(&r, writeback::CREDENTIAL_HINT);
+        assert!(
+            writeback::CREDENTIAL_HINT
+                .contains("identifiers and credentials are only added by the owner. Do not retry."),
+            "{kind}"
+        );
+    }
+    assert_eq!(count(&f).await, before, "nothing stored");
+    // Saying you have one is a fact.
+    let r = save(&f, &saver, "I use a password manager for everything", &[]).await;
+    assert!(!r.is_error, "{r:?}");
+    // The owner adds them directly, as before.
+    f.door
+        .owner_remember(
+            "Bank account number 00491500051234567".into(),
+            vec![Label::new("finance").expect("label")],
+        )
+        .await
+        .expect("owner path unchanged");
 }

@@ -238,8 +238,8 @@ async fn c11_save_refused() {
             writeback::INSTRUCTION_HINT,
         ),
         (
-            "Laura works as a nurse in Pamplona",
-            writeback::ABOUT_OTHER_HINT,
+            "My wifi password is sunshine2024",
+            writeback::CREDENTIAL_HINT,
         ),
     ] {
         let r = tool(
@@ -263,6 +263,14 @@ async fn c11_save_refused() {
     )
     .await;
     assert_eq!(structured(&r)["status"], "accepted");
+    // Another person's fact is not refused: it waits for the owner, locked.
+    let r = tool(
+        &c,
+        "remember",
+        json!({"content": "Laura works as a nurse in Pamplona", "provenance": {"derivation": "verbatim"}}),
+    )
+    .await;
+    assert_eq!(structured(&r)["status"], "proposed");
     let tools = c.list_tools(None).await.expect("tools");
     let t = tools
         .tools

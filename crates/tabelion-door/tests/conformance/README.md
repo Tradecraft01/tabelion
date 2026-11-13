@@ -16,7 +16,7 @@ To check another client, replay the same calls through it against `tabelion door
 | C8 | Unknown tool name | `isError: true`, `{"error":"invalid_request","reason":"unknown_tool"}` (a tool result, not a JSON-RPC error) |
 | C9 | Every `tools/call` above | exactly one new ledger entry (refusals as `access_denied`), chain verifies with the device key. A call that waits for the owner (ADR-0019) records its refusal (naming the request), the request, and its outcome |
 | C10 | `request_grant` with a label outside the vocabulary | `{"error":"access_denied","reason":"unknown_label","hint":…}`; the hint lists the canonical vocabulary (never the owner's labels); `search_context` and `request_grant` descriptions list it |
-| C11 | `remember` with a fragment, several facts, an instruction, or a fact about another named person | `{"error":"invalid_request","reason":"save_refused","hint":…}`, one fixed hint per cause ending "Do not retry."; a fact about the owner is accepted; the `remember` description names `save_refused` |
+| C11 | `remember` with a fragment, several facts, an instruction, or a credential or account/identity number | `{"error":"invalid_request","reason":"save_refused","hint":…}`, one fixed hint per cause ending "Do not retry."; a fact about the owner is accepted, one about another person is proposed; the `remember` description names `save_refused` |
 
 Refusal reasons (stable codes): `unknown_agent`, `no_grant`, `op_not_granted`,
 `label_not_granted`, `not_in_scope`, `rate_limited`, `count_exhausted`, `invalid_arguments`,
@@ -25,7 +25,7 @@ sent by the door proxy for calls in flight when the daemon was lost). `locked` (
 
 `owner_away`, `owner_denied`, `unknown_label` (added by ADR-0019: blocking approval. A read refused for lack of access asks the owner and waits; `owner_away` when the wait ends: since ADR-0025 a **non-error** result `{"status": "pending", "reason": "owner_away", "request_id", "hint"}` plus `results: [], count: 0` (search) or `memories: 0` (pack), the hint telling the agent to have the owner approve in Tabelion and ask again, not to call request_grant and not to look elsewhere; `owner_denied` with no hint; `unknown_label` with the vocabulary as hint).
 
-`save_refused` (added by ADR-0023: `remember` content Tabelion will not store, with one fixed hint per cause: not one durable fact, reads as an instruction, about another person; each ends "Do not retry."). Malformed arguments keep `invalid_arguments`; rate limits keep `rate_limited`.
+`save_refused` (added by ADR-0023: `remember` content Tabelion will not store, with one fixed hint per cause: not one durable fact, reads as an instruction, a credential or identifier ("identifiers and credentials are only added by the owner"); each ends "Do not retry."). Malformed arguments keep `invalid_arguments`; rate limits keep `rate_limited`.
 
 Hint (ADR-0017, additive): refusals with `unknown_agent`, `no_grant`, `op_not_granted`,
 `label_not_granted`, `grant_expired` or `count_exhausted` also carry `"hint"`, the fixed

@@ -241,12 +241,12 @@ fn pending_lists_agent_proposals_and_forget_requests() {
         json!({"content": "I drink oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "inferred"}}),
     );
     assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
-    // About someone else: not stored at the door (ADR-0023).
+    // About someone else: kept for the owner, locked (owner's review of phase 1).
     let r = door.call(
         "remember",
         json!({"content": "Laura drinks oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "verbatim"}}),
     );
-    assert_eq!(r["structuredContent"]["reason"], "save_refused", "{r}");
+    assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
     let full_tea = e.ok(&["show", &tea]);
     let full_tea = full_tea
         .lines()
@@ -267,7 +267,7 @@ fn pending_lists_agent_proposals_and_forget_requests() {
         p.contains("forget?") && p.contains("Prefers green tea"),
         "{p}"
     );
-    assert!(e.ok(&["list"]).contains("2 waiting for your review"));
+    assert!(e.ok(&["list"]).contains("3 waiting for your review"));
     assert!(e.ok(&["show", &tea]).contains("requested by cursor"));
     e.ok(&["forget", &tea, "--yes"]);
     assert!(!e.ok(&["list", "--pending"]).contains("green tea"));
