@@ -303,6 +303,7 @@ async fn app_state(core: State<'_, Core>) -> Res<Value> {
     Ok(json!({
         "setup": g.is_some(),
         "setup_error": *m(&core.setup_error),
+        "keychain_available": tabelion_desktop::session::keychain_enabled(),
         "unlocked": g.as_ref().is_some_and(Session::is_open),
         "via": g.as_ref().and_then(Session::via),
         "has_passphrase": g.as_ref().is_some_and(Session::has_passphrase),
@@ -567,17 +568,35 @@ async fn cli(core: &Core, args: &[&str]) -> Res<String> {
         return Err(Error::Locked.to_string());
     }
     core.touch();
+    run_cli(core, args, None).await
+}
+
+/// Run the CLI on this home (no unlock needed: first run, uninstall). `stdin`: a line to hand
+/// it (the new passphrase), never argv or disk.
+async fn run_cli(core: &Core, args: &[&str], stdin: Option<&str>) -> Res<String> {
+    use tokio::io::AsyncWriteExt as _;
     let bin = home::find_cli().ok_or("The `tabelion` command isn't installed.")?;
-    let out = tokio::process::Command::new(bin)
+    let mut child = tokio::process::Command::new(bin)
         .args(args)
         .arg("--dir")
         .arg(&core.home)
         // The record marks owner decisions made through the CLI it runs as the app's.
         .env("TABELION_OWNER_CLIENT", "app")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| e.to_string())?;
+    if let (Some(line), Some(mut w)) = (stdin, child.stdin.take()) {
+        let mut buf = zeroize::Zeroizing::new(line.as_bytes().to_vec());
+        buf.push(b'\n');
+        w.write_all(&buf).await.map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -592,8 +611,101 @@ fn client_arg(client: &str) -> Res<&'static str> {
     match client {
         "claude-desktop" => Ok("claude-desktop"),
         "cursor" => Ok("cursor"),
+        "claude-code" => Ok("claude-code"),
         _ => Err("unknown client".into()),
     }
+}
+
+// ---- first run and uninstall (SPEC-09 §8, §8b) ----
+
+/// First run: create the home (a passphrase, or the Keychain only), then unlock it and start
+/// the daemon. Returns the recovery code to show once.
+#[tauri::command]
+async fn setup_home(app: AppHandle, passphrase: Option<String>) -> Res<Value> {
+    let core = app.state::<Core>();
+    if core.session.lock().await.is_some() {
+        return Err("Tabelion is already set up.".into());
+    }
+    let pass = passphrase.filter(|p| !p.is_empty());
+    if pass.as_ref().is_some_and(|p| p.chars().count() < 8) {
+        return Err("The passphrase needs at least 8 characters.".into());
+    }
+    let out = match &pass {
+        Some(p) => run_cli(&core, &["init", "--json"], Some(p)).await?,
+        None => run_cli(&core, &["init", "--json", "--keychain-only"], None).await?,
+    };
+    let j: Value = serde_json::from_str(out.lines().last().unwrap_or_default())
+        .map_err(|_| "Setup did not finish.".to_owned())?;
+    let s = Session::new(&core.home).map_err(msg)?;
+    *core.session.lock().await = Some(s);
+    *m(&core.setup_error) = None;
+    unlock_all(&app, pass).await.map_err(msg)?;
+    Ok(json!({"recovery_code": j["recovery_code"], "keychain": j["keychain"]}))
+}
+
+/// "What should agents call you?" (SPEC-09 §8b.1): the owner's stored names.
+#[tauri::command]
+async fn set_owner_names(core: State<'_, Core>, names: Vec<String>) -> Res<Value> {
+    owner(&core, json!({"op": "owner_names_set", "names": names})).await
+}
+
+/// The clients on this Mac and whether each is connected.
+#[tauri::command]
+async fn clients() -> Res<Vec<tabelion_desktop::onboarding::ClientView>> {
+    Ok(tabelion_desktop::onboarding::clients(
+        &tabelion_desktop::onboarding::user_home(),
+    ))
+}
+
+/// Write the "ask Tabelion first" rule into Claude Code's rules file (with the owner's click).
+#[tauri::command]
+async fn write_rule(core: State<'_, Core>, client: String) -> Res<String> {
+    let c = client_arg(&client)?;
+    cli(&core, &["rule", "add", c]).await
+}
+
+/// Clean uninstall (SPEC-09 §8b.3): the login item, every client's config entry and any rule
+/// Tabelion wrote, the CLI link; with `destroy` and the typed word "destroy", the data folder
+/// and its Keychain key too. Returns what was done, one line each.
+#[tauri::command]
+async fn uninstall_everything(app: AppHandle, destroy: bool, confirm: String) -> Res<Vec<String>> {
+    use tabelion_desktop::onboarding;
+    let core = app.state::<Core>();
+    if destroy && confirm.trim() != "destroy" {
+        return Err("Type destroy to erase your data, or keep it.".into());
+    }
+    let mut done = Vec::new();
+    let user_home = onboarding::user_home();
+    if login::is_set(&user_home) {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        login::set(&user_home, &exe, false).map_err(msg)?;
+        done.push("Removed the login item.".to_owned());
+    }
+    for c in onboarding::clients(&user_home) {
+        let had_rule = c.client == "claude-code";
+        if c.connected || had_rule && c.detected {
+            match run_cli(&core, &["uninstall", c.client], None).await {
+                Ok(out) => done.extend(out.lines().map(str::to_owned)),
+                Err(e) => done.push(format!("{}: {e}", c.name)),
+            }
+        }
+    }
+    if onboarding::unlink_cli(&user_home.join(".local/bin")).unwrap_or(false) {
+        done.push("Removed ~/.local/bin/tabelion.".to_owned());
+    }
+    if destroy {
+        let _ = lock_all(&app).await;
+        *core.session.lock().await = None;
+        let out = run_cli(&core, &["destroy", "--confirm", "destroy"], None).await?;
+        done.push(out);
+    } else {
+        done.push(format!(
+            "Kept your data in {} (delete that folder to erase it).",
+            core.home.display()
+        ));
+    }
+    done.push("Now quit Tabelion and move it to the Trash.".to_owned());
+    Ok(done)
 }
 
 /// Connect a client. A new agent is asked once whether it may save what it learns
@@ -923,6 +1035,11 @@ fn main() {
             saved_locked_today,
             quick_import,
             allow_saving,
+            setup_home,
+            set_owner_names,
+            clients,
+            write_rule,
+            uninstall_everything,
             revoke,
             set_redaction,
             agents,

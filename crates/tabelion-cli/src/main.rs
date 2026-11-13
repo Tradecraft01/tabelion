@@ -45,7 +45,8 @@ const USAGE: &str = "\
 Tabelion — the door between your AI clients and what they may know, and the record of what they did.
 
 Set up
-  tabelion init                          create ~/.tabelion; prints your 12-word recovery code once
+  tabelion init [--keychain-only]        create ~/.tabelion; prints your 12-word recovery code once
+                                         (--keychain-only: no passphrase, macOS Keychain only)
   tabelion doctor                        check PATH, Keychain, vault, ledger and client configs
 
 Your memories
@@ -96,6 +97,8 @@ AI clients (agents)
   tabelion agent save <name>             let an agent save what it learns about you
   tabelion agent rekey <name> [--install claude-desktop|cursor|claude-code | --print] [--rule | --no-rule]
   tabelion uninstall claude-desktop|cursor|claude-code   (also removes the Claude Code instruction)
+  tabelion rule add|remove claude-code   the \"ask Tabelion first\" instruction in ~/.claude/CLAUDE.md
+  tabelion destroy --confirm destroy     erase this Tabelion home and its Keychain unlock key
   tabelion agents                        agents, their clients and live grants
 
 What agents may see
@@ -125,8 +128,16 @@ Plumbing
 Ids: the first 4+ characters shown by list/grants/requests are enough.
 Options: --dir PATH (default $TABELION_HOME or ~/.tabelion) · -h, --help";
 
+/// `tabelion init [--keychain-only] [--json]`. `--keychain-only` (SPEC-09 §8): no passphrase;
+/// the unlock key lives only in the Keychain (the recovery code is still the way back).
+/// `--json` (the app's first run): no text, one JSON line with the recovery code.
 async fn init(dir: &Path, a: &Args) -> Result<()> {
-    a.only(&[], 1)?;
+    a.only(&["keychain-only", "json"], 1)?;
+    let keychain_only = a.has("keychain-only");
+    let json_out = a.has("json");
+    if keychain_only && !keychain_enabled() {
+        bail!("--keychain-only needs the macOS Keychain; choose a passphrase instead");
+    }
     if dir.join("keyfile.json").exists() {
         bail!("{} is already set up", tilde(dir));
     }
@@ -135,7 +146,11 @@ async fn init(dir: &Path, a: &Args) -> Result<()> {
             bail!("{}", home::refusal(&path, owner, me));
         }
     }
-    let pass = new_passphrase()?;
+    let pass = if keychain_only {
+        None
+    } else {
+        Some(new_passphrase()?)
+    };
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         // Created 0700 (no umask window); an existing empty home is tightened too.
@@ -145,7 +160,10 @@ async fn init(dir: &Path, a: &Args) -> Result<()> {
             .create(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let setup = Setup::with_passphrase(pass.as_bytes())?;
+    let setup = match &pass {
+        Some(p) => Setup::with_passphrase(p.as_bytes())?,
+        None => Setup::with_master_key(tabelion_core::keys::MasterKey::generate()?)?,
+    };
     let store = SqliteStore::open_with_master(dir.join("vault.db"), &setup.master_key)?;
     Vault::init(store, &setup).await?;
     {
@@ -159,16 +177,37 @@ async fn init(dir: &Path, a: &Args) -> Result<()> {
             .write_all(setup.key_file.to_json()?.as_bytes())?;
     }
     DoorConfig::default().save(&dir.join("door.json"))?;
-    println!("Tabelion is set up in {}.", tilde(dir));
+    let mut in_keychain = false;
     if keychain_enabled() {
         match MacKeychainProvider::new(setup.key_file.vault_id()).store(&setup.master_key) {
-            Ok(()) => println!(
-                "Unlock key stored in the macOS Keychain (service \"tabelion\"); commands won't ask for your passphrase."
-            ),
+            Ok(()) => in_keychain = true,
+            // Without a passphrase the Keychain is the only unlock: undo the setup.
+            Err(e) if keychain_only => {
+                let _ = std::fs::remove_dir_all(dir);
+                bail!("could not store the key in the Keychain ({e}); nothing was set up");
+            }
             Err(e) => eprintln!(
                 "warning: could not store the key in the Keychain ({e}); run `tabelion keychain add`"
             ),
         }
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "home": dir.display().to_string(),
+                "keychain": in_keychain,
+                "passphrase": pass.is_some(),
+                "recovery_code": setup.recovery_code.words().as_str(),
+            })
+        );
+        return Ok(());
+    }
+    println!("Tabelion is set up in {}.", tilde(dir));
+    if in_keychain {
+        println!(
+            "Unlock key stored in the macOS Keychain (service \"tabelion\"); commands won't ask for your passphrase."
+        );
     }
     println!();
     println!("RECOVERY CODE (12 words, shown only this once):");
@@ -385,6 +424,59 @@ async fn stop(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// `tabelion destroy --confirm destroy` (SPEC-09 §8b.3): stop the daemon, remove this home's
+/// Keychain unlock key and erase the home. The exact word is required, never a default.
+async fn destroy(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["confirm"], 1)?;
+    if a.flag("confirm") != Some("destroy") {
+        return Err(args::usage(
+            "this erases every memory, grant and the record: run it with --confirm destroy",
+        ));
+    }
+    let kf = key_file(dir)?;
+    if let Some(mut o) = client::Owner::if_running(dir).await? {
+        o.call(serde_json::json!({"op": "shutdown"})).await?;
+        client::wait_stopped(dir).await?;
+    }
+    if keychain_enabled() {
+        MacKeychainProvider::new(kf.vault_id()).remove()?;
+    }
+    anyhow::Context::with_context(std::fs::remove_dir_all(dir), || {
+        format!("cannot erase {}", tilde(dir))
+    })?;
+    println!("Erased {} and its Keychain unlock key.", tilde(dir));
+    Ok(())
+}
+
+/// `tabelion rule add|remove claude-code` (SPEC-09 §11, §8b.2): the instruction in the client's
+/// rules file, between Tabelion's markers.
+fn rule(a: &Args) -> Result<()> {
+    a.only(&[], 3)?;
+    let c = clients::Client::parse(a.need(2, "client: claude-code")?)?;
+    let Some(path) = rules::rules_path(c)? else {
+        bail!(
+            "{} keeps its rules in its settings: paste the instruction into {}",
+            c.name(),
+            rules::where_to_paste(c)
+        );
+    };
+    match a.arg(1) {
+        Some("add") => {
+            rules::write_rule(&path)?;
+            println!("Instruction added to {}.", tilde(&path));
+        }
+        Some("remove") => {
+            if rules::remove_rule(&path)? {
+                println!("Instruction removed from {}.", tilde(&path));
+            } else {
+                println!("No Tabelion instruction in {}.", tilde(&path));
+            }
+        }
+        _ => return Err(args::usage("use `tabelion rule add|remove claude-code`")),
+    }
+    Ok(())
+}
+
 async fn run(a: Args) -> Result<()> {
     let cmd = a.arg(0);
     if cmd.is_none() || cmd == Some("help") || a.has("help") {
@@ -408,6 +500,8 @@ async fn run(a: Args) -> Result<()> {
         (Some("agents"), _) => agents::agents(&dir, &a).await,
         (Some("me"), _) => me::me(&dir, &a).await,
         (Some("uninstall"), _) => agents::uninstall(&a),
+        (Some("rule"), _) => rule(&a),
+        (Some("destroy"), _) => destroy(&dir, &a).await,
         (Some("grant"), _) => agents::grant(&dir, &a).await,
         (Some("grants"), _) => agents::grants(&dir, &a).await,
         (Some("revoke"), _) => agents::revoke(&dir, &a).await,

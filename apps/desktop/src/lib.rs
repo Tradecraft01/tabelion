@@ -13,6 +13,7 @@ pub mod home;
 pub use tabelion_door::presence as idle;
 pub mod link;
 pub mod login;
+pub mod onboarding;
 pub mod session;
 pub mod views;
 

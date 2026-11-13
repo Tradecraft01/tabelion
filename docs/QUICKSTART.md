@@ -1,8 +1,21 @@
 # Quickstart (macOS, v0.1)
 
-Set up Tabelion, connect Claude Desktop, watch the door decide, and read the record. About 15 minutes.
+Set up Tabelion, connect Claude Desktop, watch the door decide, and read the record. With the app, about 5 minutes and no terminal; the terminal path below takes about 15.
 
 **Reading this file.** It is plain text with light formatting (Markdown). On GitHub it renders nicely. On your Mac, open it in any text editor: `open -a TextEdit docs/QUICKSTART.md`. If it opened in Xcode, that works too; it just looks plainer. Every grey box below is one or more commands: copy them into Terminal and press Return. Lines starting with `#` are comments; Terminal ignores them.
+
+## The app, no terminal (recommended)
+
+1. **Install** `Tabelion.app` (the `.dmg`: drag it onto Applications) and open it.
+2. **Set up**: choose a passphrase, or "use the Mac's Keychain only". Write down the 12-word recovery code it shows once; it asks for two of the words back.
+3. **"What should agents call you?"**: your name, so a fact an agent saves about you is known to be yours.
+4. **Connect your AI apps**: Claude Desktop, Cursor and Claude Code are found automatically; one click each. For each, Tabelion asks once whether it may save what it learns (saved facts stay locked until you allow reading), then shows the one sentence that makes the app check Tabelion first, with a Copy button and where to paste it (for Claude Code it can write it for you). Optionally, turn off the app's own memory, as shown.
+5. **Import** what ChatGPT or Claude learned: drop the export file; Tabelion locks what looks sensitive, makes the rest ready, and asks only about real doubts.
+6. Quit and reopen each connected app. Ask it something about you: the first time it wants to read, Tabelion asks you on screen.
+
+Uninstall from Settings → Uninstall: it removes Tabelion from your apps' settings, any rule it wrote and the login item, and erases your data only if you type `destroy`.
+
+Everything below is the same with the terminal, and more.
 
 ## 1. Install
 

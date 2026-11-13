@@ -694,3 +694,42 @@ fn the_setup_instruction_is_shown_and_written_for_claude_code_with_consent() {
         "# Mine\n\nBe brief.\n"
     );
 }
+
+/// SPEC-09 §8: the app's first run sets up through `init --json` (one JSON line with the
+/// recovery code); `rule` and `destroy` (§8b) for the app's connect step and uninstall.
+#[test]
+fn init_json_rule_and_destroy() {
+    let e = Env::new();
+    let out = e.ok(&["init", "--json"]);
+    let j: serde_json::Value = serde_json::from_str(out.trim()).expect("one json line");
+    assert_eq!(j["passphrase"], true);
+    assert_eq!(
+        j["recovery_code"]
+            .as_str()
+            .expect("words")
+            .split_whitespace()
+            .count(),
+        12
+    );
+    assert!(e.dir().join("keyfile.json").is_file());
+    // --keychain-only needs the Keychain, which tests turn off.
+    let other = Env::new();
+    other.fails(&["init", "--keychain-only"], 1);
+    assert!(!other.dir().join("keyfile.json").exists());
+
+    let rules = e.home().join(".claude/CLAUDE.md");
+    assert!(e.ok(&["rule", "add", "claude-code"]).contains("added"));
+    assert!(std::fs::read_to_string(&rules)
+        .expect("r")
+        .contains("search_context"));
+    assert!(e.ok(&["rule", "remove", "claude-code"]).contains("removed"));
+    e.fails(&["rule", "add", "cursor"], 1);
+
+    e.fails(&["destroy"], 2);
+    e.fails(&["destroy", "--confirm", "yes"], 2);
+    assert!(e.dir().exists(), "nothing erased without the word");
+    assert!(e
+        .ok(&["destroy", "--confirm", "destroy"])
+        .contains("Erased"));
+    assert!(!e.dir().exists());
+}

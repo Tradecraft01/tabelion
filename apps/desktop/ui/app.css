@@ -149,3 +149,6 @@ tr.click:hover td { background: var(--chip-off); }
 .steps { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
 details summary { cursor: default; }
 .card table td:first-child { white-space: nowrap; }
+.lock-screen .card.first-run { width: 520px; }
+.first-run input { width: 100%; margin: 6px 0; }
+.first-run .card { width: auto; padding: 8px 16px; }

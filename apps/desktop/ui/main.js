@@ -31,10 +31,143 @@ $("lock-now").addEventListener("click", async () => {
   await refreshState();
 });
 
+// ---- first run (SPEC-09 §8, §8b) ----
+
+let fr = { active: false, step: "welcome" };
+
+function frNext(step, extra) {
+  Object.assign(fr, { step }, extra || {});
+  refreshState();
+}
+
+// One client: connect (with the save question), then "check Tabelion first", then the
+// optional "turn off its own memory".
+function connectSteps(c, done) {
+  const box = h("div", {});
+  const stepSave = () => clear(box,
+    h("p", {}, `Let ${c.name} save what it learns about you. Saved facts stay locked until you allow reading.`),
+    h("div", { class: "row" },
+      h("button", { onclick: () => install(false) }, "Don't allow"),
+      h("button", { class: "primary", onclick: () => install(true) }, "Allow")));
+  const install = async (save) => {
+    try {
+      await invoke("install", { agent: c.client, client: c.client, new: true, save });
+      stepFirst();
+    } catch (e) { toast(String(e)); }
+  };
+  const stepFirst = () => clear(box,
+    h("h2", {}, `Make ${c.name} check Tabelion first`),
+    h("p", { class: "selectable small" }, SETUP_TEXT),
+    c.paste_into
+      ? h("div", { class: "row" },
+          h("button", { class: "primary", onclick: async () => toast(await copyText(SETUP_TEXT) ? "Copied." : "Select the text and copy it.") }, "Copy"),
+          h("span", { class: "muted small" }, `Paste it into ${c.paste_into}.`))
+      : h("div", { class: "row" },
+          h("button", { class: "primary", onclick: async () => {
+            try { await invoke("write_rule", { client: c.client }); toast("Added to ~/.claude/CLAUDE.md."); } catch (e) { toast(String(e)); }
+          } }, "Add it to ~/.claude/CLAUDE.md"),
+          h("span", { class: "muted small" }, "Between Tabelion's markers; uninstalling removes it.")),
+    h("p", { class: "muted small" }, "Measured: with this, 3 of 3 questions went to Tabelion first; without it, 0 of 3."),
+    h("div", { class: "row" }, h("button", { onclick: stepMemory }, "Next")));
+  const stepMemory = () => clear(box,
+    h("h2", {}, `Recommended: turn off ${c.name}'s built-in memory`),
+    h("p", { class: "small" }, MEMORY_WHY),
+    h("p", { class: "small muted" }, c.memory_off),
+    h("div", { class: "row" }, h("button", { class: "primary", onclick: done }, "Done")));
+  stepSave();
+  return box;
+}
+
+const MEMORY_WHY = "Then facts about you come from Tabelion, where you decide which app reads what and every read is recorded, not from a second copy that no one scopes.";
+
+async function firstRun() {
+  const card = (title, ...kids) => [h("img", { src: "icon.png", alt: "" }), h("h1", {}, title), ...kids];
+  if (fr.step === "welcome") {
+    const p1 = h("input", { type: "password", placeholder: "Passphrase (8 or more characters)", autocomplete: "new-password" });
+    const p2 = h("input", { type: "password", placeholder: "Type it again", autocomplete: "new-password" });
+    const err = h("div", { class: "error small" });
+    const create = async (pass) => {
+      err.textContent = "";
+      if (pass !== null && pass !== p2.value) { err.textContent = "The two passphrases differ."; return; }
+      try {
+        const r = await invoke("setup_home", { passphrase: pass });
+        const words = r.recovery_code.split(" ");
+        const a = Math.floor(Math.random() * 6), b = 6 + Math.floor(Math.random() * 6);
+        frNext("recovery", { words, ask: [a, b] });
+      } catch (e) { err.textContent = String(e); }
+    };
+    return card("Set up Tabelion",
+      h("p", { class: "muted" }, "The door between your AI apps and what they may know about you. It stays on this Mac."),
+      p1, p2, err,
+      h("div", { class: "row", style: "justify-content:center" },
+        h("button", { class: "primary", onclick: () => create(p1.value) }, "Use this passphrase")),
+      state.keychain_available === false ? null : h("p", { class: "small" },
+        h("button", { class: "link", onclick: () => create(null) }, "Or use the Mac's Keychain only (no passphrase)")));
+  }
+  if (fr.step === "recovery") {
+    const shown = h("div", { class: "selectable mono", style: "margin:10px 0; line-height:1.8" },
+      fr.words.map((w, i) => h("span", { style: "display:inline-block; width:33%" }, `${i + 1}. ${w}`)));
+    const i1 = h("input", { type: "text", placeholder: `Word ${fr.ask[0] + 1}`, autocomplete: "off", spellcheck: "false" });
+    const i2 = h("input", { type: "text", placeholder: `Word ${fr.ask[1] + 1}`, autocomplete: "off", spellcheck: "false" });
+    const err = h("div", { class: "error small" });
+    let hidden = false;
+    const check = h("button", { class: "primary", onclick: () => {
+      if (!hidden) { hidden = true; shown.classList.add("hidden"); check.textContent = "Check"; i1.classList.remove("hidden"); i2.classList.remove("hidden"); i1.focus(); return; }
+      const ok = i1.value.trim().toLowerCase() === fr.words[fr.ask[0]] && i2.value.trim().toLowerCase() === fr.words[fr.ask[1]];
+      if (ok) { fr.words = null; frNext("name"); } else { err.textContent = "Those words don't match. Look at your paper again."; }
+    } }, "I wrote them down");
+    i1.classList.add("hidden"); i2.classList.add("hidden");
+    return card("Your recovery code",
+      h("p", { class: "muted small" }, "Write these 12 words on paper and keep them offline. They reset a forgotten passphrase. They are shown only now; no app or AI ever needs them."),
+      shown, i1, i2, err, h("div", { class: "row", style: "justify-content:center" }, check));
+  }
+  if (fr.step === "name") {
+    const n = h("input", { type: "text", placeholder: "e.g. Iker, Iker Pascual", spellcheck: "false" });
+    const save = async () => {
+      const names = n.value.split(",").map((x) => x.trim()).filter(Boolean);
+      try { if (names.length) await invoke("set_owner_names", { names }); frNext("connect"); }
+      catch (e) { toast(String(e)); }
+    };
+    return card("What should agents call you?",
+      h("p", { class: "muted small" }, "So a fact an agent saves about you (\"Iker lives in Getxo\") is known to be yours. Separate several names with commas."),
+      n, h("div", { class: "row", style: "justify-content:center" },
+        h("button", { onclick: () => frNext("connect") }, "Skip"),
+        h("button", { class: "primary", onclick: save }, "Continue")));
+  }
+  if (fr.step === "connect") {
+    const list = await invoke("clients");
+    const area = h("div", {});
+    const rows = list.map((c) => h("div", { class: "item spread" },
+      h("div", {}, h("b", {}, c.name), h("div", { class: "muted small" }, c.connected ? "Connected" : c.detected ? "Found on this Mac" : "Not found")),
+      c.connected || !c.detected ? null : h("button", { class: "primary", onclick: () => clear(area, connectSteps(c, () => frNext("connect"))) }, "Connect")));
+    return card("Connect your AI apps",
+      h("p", { class: "muted small" }, "Each gets its own key and reads nothing until you allow it."),
+      h("div", { class: "card list", style: "text-align:left" }, rows),
+      h("div", { style: "text-align:left" }, area),
+      h("div", { class: "row", style: "justify-content:center; margin-top:10px" },
+        h("button", { class: "primary", onclick: () => frNext("done") }, "Continue")));
+  }
+  return card("Ready",
+    h("p", { class: "muted" }, "Bring in what other assistants learned about you, or start empty. Quit and reopen each connected app to use Tabelion."),
+    h("div", { class: "row", style: "justify-content:center" },
+      h("button", { onclick: () => { fr.active = false; section = "record"; refreshState(); } }, "Later"),
+      h("button", { class: "primary", onclick: () => { fr.active = false; wiz = { step: "drop" }; section = "import"; refreshState(); } }, "Import…")));
+}
+
 // ---- shell ----
 
 async function refreshState() {
   state = await invoke("app_state");
+  // First run (SPEC-09 §8): no home yet, or the steps after it are not finished.
+  if (!state.setup || fr.active) {
+    $("app").classList.add("hidden");
+    $("lock-screen").classList.add("hidden");
+    $("first-run").classList.remove("hidden");
+    fr.active = true;
+    clear(document.querySelector("#first-run .card"), await firstRun());
+    return;
+  }
+  $("first-run").classList.add("hidden");
   const locked = !state.setup || !state.unlocked;
   $("lock-screen").classList.toggle("hidden", !locked);
   $("app").classList.toggle("hidden", locked);
@@ -571,25 +704,8 @@ async function agents() {
       await draw();
     } catch (e) { toast(String(e)); }
   };
-  const name = h("input", { type: "text", placeholder: "name, e.g. claude-desktop", spellcheck: "false" });
-  const client = h("select", {}, h("option", { value: "claude-desktop" }, "Claude Desktop"), h("option", { value: "cursor" }, "Cursor"));
-  const ask = h("div", {});
-  // Asked once, when connecting (SPEC-09 §7): saving needs no prompt afterwards.
-  const connect = () => {
-    const n = name.value.trim();
-    if (!n) return;
-    const go = (save) => async () => {
-      try {
-        await invoke("install", { agent: n, client: client.value, new: true, save });
-        toast(`Installed. Restart ${client.value === "cursor" ? "Cursor" : "Claude Desktop"} to use it.`);
-        setupShown = client.value;
-        await draw();
-      } catch (e) { toast(String(e)); }
-    };
-    clear(ask, h("div", { class: "card" },
-      h("p", {}, `Let ${n} save what it learns about you. Saved facts stay locked until you allow reading.`),
-      h("div", { class: "row" }, h("button", { onclick: go(false) }, "Don't allow"), h("button", { class: "primary", onclick: go(true) }, "Allow"))));
-  };
+  const clientList = await invoke("clients");
+  const connectArea = h("div", {});
   return h("section", {},
     h("h1", {}, "Agents"),
     h("p", { class: "muted" }, "Each AI client that connects has its own key and its own grants. Works with every model, owned by none."),
@@ -630,11 +746,12 @@ async function agents() {
                 h("td", { class: "n" }, g.used)))))
         : null))
       : h("p", { class: "muted" }, "No agents yet."),
-    h("h2", {}, "Connect a client"),
-    h("div", { class: "card row" }, name, client,
-      h("button", { class: "primary", onclick: connect }, "Add and install")),
-    ask,
-    setupCard(setupShown || "claude-desktop"));
+    h("h2", {}, "Connect an app"),
+    h("div", { class: "card list" }, clientList.map((c) => h("div", { class: "item spread" },
+      h("div", {}, h("b", {}, c.name), h("span", { class: "muted small" }, c.connected ? " · connected" : c.detected ? " · found on this Mac" : " · not found")),
+      c.detected && !c.connected ? h("button", { class: "primary", onclick: () => clear(connectArea, h("div", { class: "card" }, connectSteps(c, () => draw()))) }, "Connect") : null))),
+    connectArea,
+    setupCard(clientList.find((c) => c.connected && c.paste_into)?.client || "claude-desktop"));
 }
 
 // ---- Settings ----
@@ -702,7 +819,33 @@ async function settings() {
         result.className = ok ? "small ok" : "small error";
         result.textContent = ok ? "That code matches." : "That code doesn't match this Tabelion.";
       } }, "Check"), result)),
+    h("h2", {}, "Uninstall"),
+    uninstallCard(s.home),
     h("p", { class: "muted small", style: "margin-top:24px" }, `Home: ${s.home}`));
+}
+
+// Clean uninstall (SPEC-09 §8b.3): the login item, client entries and rules always; the data
+// only with "destroy" typed in.
+function uninstallCard(homeDir) {
+  const area = h("div", {});
+  const keep = h("input", { type: "radio", name: "data", checked: true });
+  const erase = h("input", { type: "radio", name: "data" });
+  const word = h("input", { type: "text", placeholder: "type destroy", autocomplete: "off", spellcheck: "false", size: 14 });
+  const out = h("div", { class: "small" });
+  const go = h("button", { class: "danger", onclick: async () => {
+    try {
+      const lines = await invoke("uninstall_everything", { destroy: erase.checked, confirm: word.value });
+      clear(out, lines.map((l) => h("div", {}, l)));
+      go.disabled = true;
+    } catch (e) { toast(String(e)); }
+  } }, "Uninstall");
+  clear(area,
+    h("p", { class: "muted small" }, "Removes Tabelion from your AI apps' settings, any rule it wrote, and the login item."),
+    h("label", { class: "row small" }, keep, `Keep my data (${homeDir})`),
+    h("label", { class: "row small" }, erase, "Erase my data and its Keychain key: ", word),
+    h("p", { class: "muted small" }, "Erasing can't be undone. Your recovery code won't bring it back."),
+    h("div", { class: "row" }, go), out);
+  return h("div", { class: "card" }, area);
 }
 
 listen("state", refreshState);
