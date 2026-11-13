@@ -6,7 +6,7 @@ Feeds SPEC-08 (classification) and NEVER-BREAK. Motivated by: the day-3 import (
 `health` · `mental` · `legal` · `finance` · `family` · `minor` · `pii` · `credentials`
 
 ## Rules (defaults; owner can loosen per label, never silently)
-1. **Never in a standing read grant by default.** Read access only through a per-request, time-limited approval (a write-only save grant, ADR-0022, serves nothing); the prompt shows the label in a distinct style.
+1. **Never in a standing grant by default; the owner may add one per agent and label from settings, renewed every 90 days** (SPEC-09 §9, ADR-0026). Otherwise read access only through a per-request, time-limited approval (a write-only save grant, ADR-0022, serves nothing); the prompt shows the label in a distinct style and never offers "Always".
 2. **Never in context packs.** Protected memories are excluded from `get_context_pack` even when a grant exists; only `search_context` with the label explicitly granted returns them.
 3. **Redaction stays on.** Identifiers inside protected memories are masked unless `pii` is also granted for that request.
 4. **Not synced unless the owner turns it on per label** (v0.2 relay); never anchored or exported in receipts beyond ids.

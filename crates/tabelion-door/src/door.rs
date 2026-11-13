@@ -163,6 +163,15 @@ enum Waited {
     Away,
 }
 
+/// What [`Door::owner_rerequest`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rerequest {
+    /// The agent holds the labels already: the waiting call completes.
+    Completed,
+    /// Replaced by a new request for the labels it lacks.
+    Replaced(uuid::Uuid),
+}
+
 /// Why a handler did not serve.
 enum Fail {
     Refused(DenyReason, Vec<Id>),
@@ -1400,6 +1409,98 @@ where
             });
         }
         Ok(None)
+    }
+
+    /// "Not sensitive" on a prompt left nothing protected to approve (SPEC-09 §8b.5, ADR-0026):
+    /// the owner never has to press Deny after saying a fact is fine. `labels`: the labels the
+    /// relabelled facts now carry. If the agent already holds them all, the request is
+    /// resolved and the waiting call runs again within its grants; otherwise the request is
+    /// replaced (superseded) by one for the labels it lacks.
+    pub async fn owner_rerequest(
+        &self,
+        request_id: uuid::Uuid,
+        labels: Vec<Label>,
+        channel: crate::requests::Channel,
+    ) -> Result<Rerequest, DoorError> {
+        let labels = tabelion_core::model::normalize_labels(labels);
+        if labels.is_empty() {
+            return Err(DoorError::Config("at least one label".into()));
+        }
+        let now = self.clock.now_millis();
+        let v = self.vault.read().await;
+        let owner = v.owner();
+        let req = crate::requests::pending(&v, &self.space)
+            .await?
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+            .ok_or_else(|| DoorError::Config(format!("no pending request {request_id}")))?;
+        let agent = req
+            .agent_id
+            .ok_or_else(|| DoorError::Config("request has no agent".into()))?;
+        let state = v
+            .state(&self.space)
+            .ok_or_else(|| DoorError::Config("space not found".into()))?;
+        let held = |l: &Label| {
+            state.grants.values().any(|g| {
+                g.agent_id == agent && g.is_live(now) && g.ops.read && g.labels.contains(l)
+            })
+        };
+        let need: Vec<Label> = labels.into_iter().filter(|l| !held(l)).collect();
+        let mut ids = vec![*request_id.as_bytes()];
+        let outcome = if need.is_empty() {
+            crate::requests::resolve(&v, &self.space, req, now, channel).await?;
+            drop(v);
+            self.pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|r| r.request_id != request_id);
+            self.notify_outcome(RequestOutcome::Decided {
+                request_id,
+                approved: true,
+            });
+            Rerequest::Completed
+        } else {
+            let new = GrantRequest {
+                request_id: uuid::Uuid::new_v4(),
+                labels: need,
+                at: now,
+                matching: Vec::new(),
+                ..req
+            };
+            crate::requests::withdraw(&v, &[request_id]).await?;
+            crate::requests::store_pending(&v, &self.space, &new).await?;
+            drop(v);
+            ids.push(*new.request_id.as_bytes());
+            {
+                let mut p = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                p.retain(|r| r.request_id != request_id);
+                p.push(new.clone());
+            }
+            self.approver.pending(&new);
+            self.notify_outcome(RequestOutcome::Superseded {
+                old: request_id,
+                new: new.request_id,
+            });
+            Rerequest::Replaced(new.request_id)
+        };
+        // The owner's decision, in the record: the old request and its replacement, if any.
+        match channel {
+            crate::requests::Channel::App => ids.push(tabelion_ledger::Via::App.marker()),
+            crate::requests::Channel::Cli => ids.push(tabelion_ledger::Via::Cli.marker()),
+            crate::requests::Channel::System => {}
+        }
+        self.ledger.record(Record {
+            ts: self.clock.now_millis(),
+            actor: ActorId {
+                kind: ActorKind::Member,
+                id: *owner.as_bytes(),
+            },
+            op: Op::RequestSuperseded,
+            object_ids: ids,
+            content_hash: hash(format!("tabelion.v1/request-rerequested/{request_id}").as_bytes()),
+            charged: Vec::new(),
+        })?;
+        Ok(outcome)
     }
 
     /// Persist an identified agent's request, record it (`GrantRequested` by the agent) and

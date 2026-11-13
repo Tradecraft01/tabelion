@@ -761,9 +761,23 @@ async fn quick_import(
     }
     let out = cli(&core, &args).await?;
     let last = out.lines().last().unwrap_or_default();
-    serde_json::from_str(last)
-        .map(Some)
-        .map_err(|_| "The import did not finish; nothing it found is shared.".to_owned())
+    let mut v: Value = serde_json::from_str(last)
+        .map_err(|_| "The import did not finish; nothing it found is shared.".to_owned())?;
+    // The wizard imports the same file again after "Whose is this?" (SPEC-09 §8b.4).
+    v["path"] = json!(p);
+    Ok(Some(v))
+}
+
+/// "Whose is this?" (SPEC-09 §8b.4): the owner's decisions for sources the import held back
+/// (`tag`: me, other, roleplay; `name` only with other). Saved like the CLI's attribution
+/// decisions; the next import applies them.
+#[tauri::command]
+async fn decide_whose(core: State<'_, Core>, decisions: Vec<Value>) -> Res<Value> {
+    owner(
+        &core,
+        json!({"op": "attribution_set", "decisions": decisions}),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -778,6 +792,70 @@ async fn replace(
         json!({"op": "replace", "memory_id": id, "old_id": old_id, "labels": labels}),
     )
     .await
+}
+
+/// TTL of a standing grant for a protected label, set in settings (SPEC-09 §9, ADR-0026).
+const PROTECTED_STANDING_SECS: u64 = 90 * 86_400;
+
+/// "Always allow <label>" for one agent, from settings only (SPEC-09 §9): a read grant on one
+/// protected label for 90 days. Never offered in the prompt.
+#[tauri::command]
+async fn allow_protected(core: State<'_, Core>, agent_id: String, label: String) -> Res<Value> {
+    if !tabelion_core::vocabulary::is_protected(&label) {
+        return Err(
+            "Everyday labels are allowed from the prompt (\"Always for this app\").".into(),
+        );
+    }
+    owner(
+        &core,
+        json!({"op": "grant", "agent_id": agent_id, "labels": [label],
+               "ops": {"read": true, "write": false, "act": false},
+               "ttl_secs": PROTECTED_STANDING_SECS}),
+    )
+    .await
+}
+
+/// The "Keep it?" answer for a protected standing grant ending within 7 days (asked once).
+#[tauri::command]
+async fn renewal_answer(
+    core: State<'_, Core>,
+    grant_id: String,
+    agent_id: String,
+    label: String,
+    keep: bool,
+) -> Res<Value> {
+    let r = if keep {
+        allow_protected(core.clone(), agent_id, label).await?
+    } else {
+        json!({})
+    };
+    let mut s = m(&core.settings).clone();
+    if !s.renewals_asked.contains(&grant_id) {
+        s.renewals_asked.push(grant_id);
+    }
+    s.save(&core.home).map_err(msg)?;
+    *m(&core.settings) = s;
+    Ok(r)
+}
+
+/// After "Not sensitive" left nothing protected (SPEC-09 §8b.5): complete the call or replace
+/// the request with one for the facts' new labels. Never a Deny.
+#[tauri::command]
+async fn rerequest(app: AppHandle, request_id: String, labels: Vec<String>) -> Res<Value> {
+    let core = app.state::<Core>();
+    let r = owner(
+        &core,
+        json!({"op": "rerequest", "request_id": request_id, "labels": labels}),
+    )
+    .await?;
+    if r["completed"] == true {
+        if let Ok(id) = request_id.parse::<uuid::Uuid>() {
+            m(&core.pending).retain(|x| x.request_id != id);
+        }
+        emit_state(&app);
+        hide_prompt_if_done(&app);
+    }
+    Ok(r)
 }
 
 /// Memories by id (the facts behind a prompt, SPEC-09 §5): read here, never over the socket.
@@ -1034,6 +1112,10 @@ fn main() {
             first_shared,
             saved_locked_today,
             quick_import,
+            decide_whose,
+            rerequest,
+            allow_protected,
+            renewal_answer,
             allow_saving,
             setup_home,
             set_owner_names,

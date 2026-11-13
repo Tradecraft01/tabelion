@@ -402,10 +402,22 @@ async fn run(dir: &Path, a: &Args, so_far: &mut Progress) -> Result<()> {
         summary(&flags, &held, &others, roleplay, &by, &path, want_conv);
         if json_out {
             let held_n: usize = held.iter().map(|o| by[o].len()).sum();
+            // SPEC-09 §8b.4: the app asks "Whose is this?" for each, then imports again.
+            let whose: Vec<serde_json::Value> = held
+                .iter()
+                .map(|o| {
+                    json!({
+                        "origin": o,
+                        "reasons": flags.iter().find(|f| &f.origin == o).map(|f| f.reasons.clone()).unwrap_or_default(),
+                        "facts": by[o].iter().take(5).map(|&i| cands[i].text.clone()).collect::<Vec<_>>(),
+                        "count": by[o].len(),
+                    })
+                })
+                .collect();
             println!(
                 "{}",
                 json!({"quick": out, "summary": crate::quick::summary(&out),
-                    "held": held_n, "treated_as_you": yours})
+                    "held": held_n, "whose": whose, "treated_as_you": yours})
             );
             return Ok(());
         }

@@ -34,6 +34,7 @@ Unix socket `<home>/door.sock` (mode 0600, home 0700). If that path is longer th
 | `accept` | `memory_id, labels?` | `{memory_id}` | SPEC-05 |
 | `quick_setup` | `accept[]` (≤ 5000): `{memory_id, supersedes?}`, `counts{locked, ready, ask, set_aside, skipped}` | `{accepted}` | SPEC-09 §3 (ADR-0024): ledger op 27 with the channel marker, then each fact accepted with `tabelion:via-qck` (replacing `supersedes`); facts no longer proposed are skipped |
 | `replace` | `memory_id` (a proposal), `old_id`, `labels?` | `{memory_id}` (the accepted copy) | SPEC-09 §7b.1: accepted with `provenance.supersedes = old_id`; the old one forgotten (`reason: relabel`) |
+| `rerequest` | `request_id, labels[]` | `{completed}` or `{completed: false, request_id}` | SPEC-09 §8b.5 (ADR-0026): after "not sensitive", complete the waiting call if the agent holds `labels` (decided `resolved: true`, no grant), else replace the request with one for the labels it lacks |
 | `corrections` | — | `{ready_to_sensitive, ask_to_sensitive, not_sensitive}` | SPEC-09 §6: counts only (ADR-0024 §6) |
 | `reject` | `memory_id` | `{}` | SPEC-05 |
 | `clear_rejected` | — | `{cleared}` | SPEC-05 |

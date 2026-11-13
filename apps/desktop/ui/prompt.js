@@ -13,6 +13,7 @@ const SETTLE_MS = 700;
 let settledAt = 0;
 let shownId = null;
 let facts = [];          // locked facts behind the prompt (owner only), as memory views
+let relabelled = new Set(); // labels the facts the owner called "not sensitive" now carry
 // Everyday labels: the only ones "Always for this app" is offered for (SPEC-09 §5).
 const GENERAL = ["work", "projects", "preferences", "food", "travel", "contact"];
 const isGeneral = (l) => GENERAL.includes(l);
@@ -59,8 +60,6 @@ function renderButtons() {
   $("always").disabled = locked;
   if (locked) {
     clear($("hint"), "Unlock Tabelion to allow. ", h("button", { class: "link", onclick: () => invoke("show_main", { section: "unlock" }) }, "Unlock…"));
-  } else if (kept.size === 0 && facts.length === 0 && current.matching && current.matching.length) {
-    $("hint").textContent = "Nothing sensitive is left in this request. Deny it: the agent's next search finds those facts within its own grants.";
   } else if (kept.size === 0) {
     $("hint").textContent = "Keep at least one label, or deny.";
   } else if (narrowed()) {
@@ -81,6 +80,7 @@ function render(list) {
     kept = new Set(current.labels);
     ttl = ttlChoices(current)[0];
     facts = [];
+    relabelled = new Set();
     settle();
     loadFacts(current);
   }
@@ -144,8 +144,22 @@ async function notSensitive(m, labels) {
     return;
   }
   facts = facts.filter((f) => f.id !== m.id);
+  labels.forEach((l) => relabelled.add(l));
   for (const l of [...kept]) {
     if (!isGeneral(l) && !facts.some((f) => f.labels.includes(l))) kept.delete(l);
+  }
+  // Nothing protected left behind this request: never ask for Deny (SPEC-09 §8b.5). The
+  // call completes if the agent may already read the new labels; otherwise the request is
+  // replaced by one for them.
+  if (!facts.length && ![...kept].some((l) => !isGeneral(l))) {
+    try {
+      const r = await invoke("rerequest", { requestId: current.request_id, labels: [...relabelled] });
+      $("hint").textContent = r.completed
+        ? "Done: it may already read that, so it gets its answer."
+        : "Now it only asks for everyday labels.";
+    } catch (e) {
+      $("hint").textContent = String(e);
+    }
   }
   render(await invoke("pending"));
   renderFacts();

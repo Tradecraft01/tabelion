@@ -1108,3 +1108,35 @@ fn claude_markdown_memory_export() {
         .sum::<u64>();
     assert_eq!(placed + c["skipped"].as_u64().expect("n"), 14, "{j}");
 }
+
+/// SPEC-09 §8b.4: `--quick --json` lists the sources it held back ("Whose is this?" in the
+/// app); once decided, the next import places or drops them and lists none.
+#[test]
+fn quick_json_lists_sources_to_decide() {
+    let e = Env::new();
+    e.init();
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let run = |extra: &[&str]| -> serde_json::Value {
+        let mut a = vec![
+            "import",
+            zip.as_str(),
+            "--extractor",
+            "heuristic",
+            "--quick",
+            "--json",
+        ];
+        a.extend_from_slice(extra);
+        let out = e.ok(&a);
+        serde_json::from_str(out.lines().last().expect("line")).expect("json")
+    };
+    let j = run(&[]);
+    let w = j["whose"].as_array().expect("whose");
+    assert_eq!(w.len(), 1, "{j}");
+    assert_eq!(w[0]["origin"], "memories/shape#about:mikel");
+    assert_eq!(w[0]["count"], 1);
+    assert!(w[0]["facts"][0].as_str().expect("fact").contains("Mikel"));
+    assert!(w[0]["reasons"][0].as_str().expect("why").contains("Mikel"));
+    let j = run(&["--tag", "memories/shape#about:mikel=other:Mikel"]);
+    assert_eq!(j["whose"].as_array().expect("whose").len(), 0, "{j}");
+    assert_eq!(j["held"], 0);
+}

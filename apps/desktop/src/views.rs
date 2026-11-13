@@ -70,6 +70,8 @@ pub struct DecidedView {
     pub once: bool,
     /// "Always for this app" (ADR-0024).
     pub always: bool,
+    /// Nothing was left to approve after "not sensitive" (ADR-0026).
+    pub resolved: bool,
     /// When decided (unix ms).
     pub decided_at: i64,
     /// Who or where: `app`, `cli`, `system`; `None` for decisions recorded before SPEC-07.1.
@@ -95,6 +97,7 @@ impl From<&DecidedRequest> for DecidedView {
             granted_ttl_secs: d.ttl_secs,
             once: d.scope == GrantScope::Session,
             always: d.always,
+            resolved: d.resolved,
             decided_at: d.decided_at,
             by: d.channel.map(|c| match c {
                 Channel::App => "app",
@@ -127,6 +130,7 @@ fn record_decisions(
         granted_ttl_secs: None,
         once: false,
         always: false,
+        resolved: false,
         decided_at: e.ts,
         by: match e.actor.kind {
             ActorKind::System => Some("system"),

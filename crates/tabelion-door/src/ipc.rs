@@ -228,6 +228,15 @@ pub enum OpCall {
     },
     /// The owner's corrections, counted by direction (SPEC-09 §6).
     Corrections,
+    /// "Not sensitive" left nothing protected to approve (SPEC-09 §8b.5, ADR-0026): complete
+    /// the waiting call if the agent holds `labels`, else replace the request with one for
+    /// the labels it lacks.
+    Rerequest {
+        /// The pending request.
+        request_id: uuid::Uuid,
+        /// The labels the relabelled facts now carry.
+        labels: Vec<Label>,
+    },
     /// Accept a proposed memory, optionally with other labels.
     Accept {
         /// Memory.

@@ -51,6 +51,8 @@ pub struct Settings {
     /// Ask for the Mac password or Touch ID before unlocking from the Keychain (SPEC-09 §14).
     /// Off by default.
     pub require_device_auth: bool,
+    /// Protected standing grants already asked "Keep it?" about (SPEC-09 §9): grant ids.
+    pub renewals_asked: Vec<String>,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             lock_on_screen_lock: a.lock_on_screen_lock,
             launch_at_login: false,
             require_device_auth: false,
+            renewals_asked: Vec::new(),
         }
     }
 }
@@ -241,6 +244,7 @@ mod tests {
             lock_on_screen_lock: false,
             launch_at_login: true,
             require_device_auth: true,
+            renewals_asked: vec!["g1".into()],
         };
         assert!(!Settings::default().require_device_auth, "off by default");
         s.save(d.path()).expect("save");

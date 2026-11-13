@@ -781,6 +781,15 @@ where
             .owner_replace(memory_id, old_id, labels)
             .await
             .map(|m| json!({"memory_id": m})),
+        OpCall::Rerequest { request_id, labels } => door
+            .owner_rerequest(request_id, labels, channel)
+            .await
+            .map(|r| match r {
+                crate::door::Rerequest::Completed => json!({"completed": true}),
+                crate::door::Rerequest::Replaced(id) => {
+                    json!({"completed": false, "request_id": id})
+                }
+            }),
         OpCall::Corrections => door
             .owner_corrections()
             .await

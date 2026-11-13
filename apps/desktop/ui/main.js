@@ -256,6 +256,7 @@ function decisionText(d) {
   if (d.kind === "unlock") return "Unlocked";
   if (d.kind === "revoke") return "Grant revoked";
   if (!d.approved) return "Denied";
+  if (d.resolved) return "Nothing left to approve (not sensitive)";
   if (d.always) return "Always for this app";
   return d.once ? "Allowed once" : `Allowed for ${shortSpan(d.granted_ttl_secs || d.ttl_secs)}`;
 }
@@ -316,6 +317,7 @@ function savedLocked(list) {
 }
 
 async function record() {
+  const renew = await renewals(await invoke("agents").catch(() => []));
   const shared = await invoke("first_shared").catch(() => []);
   const lockedToday = await invoke("saved_locked_today", { offsetMin: tz() }).catch(() => []);
   const r = await invoke("record", { offsetMin: tz() });
@@ -367,6 +369,7 @@ async function record() {
           if (p) toast(`Exported to ${p} (with its public key beside it)`);
         } }, "Export…"))),
     hero,
+    renew,
     refusals,
     savedLocked(lockedToday),
     h("p", { class: "muted" }, `Every call through the door, signed and chained. ${r.total_entries} entries in all.`),
@@ -535,7 +538,8 @@ async function runImport(path, folder) {
   try {
     const r = await invoke("quick_import", { path: path || null, folder: !!folder, conversations: !!wiz.conversations });
     if (!r) { wiz = { step: "drop" }; return draw(); }
-    wiz = { step: "summary", r, i: 0, tally: { sensitive: 0, fine: 0, deleted: 0, replaced: 0, both: 0, kept_old: 0 } };
+    wiz = { step: r.whose && r.whose.length ? "whose" : "summary", r, i: 0, w: 0, decided: [],
+            tally: { sensitive: 0, fine: 0, deleted: 0, replaced: 0, both: 0, kept_old: 0 } };
   } catch (e) {
     wiz = { step: "drop", error: String(e) };
   }
@@ -548,6 +552,43 @@ listen("tauri://drag-drop", (e) => {
   const paths = (e.payload && e.payload.paths) || [];
   if (section === "import" && wiz.step === "drop" && paths.length) runImport(paths[0], false);
 });
+
+// "Whose is this?" (SPEC-09 §8b.4): one source at a time; then the file is imported again so
+// the decided sources are placed, and the results are added to this import's.
+function whoseCard() {
+  const list = wiz.r.whose;
+  const g = list[wiz.w];
+  const name = h("input", { type: "text", placeholder: "Their name (optional)", spellcheck: "false", size: 22 });
+  const answer = async (tag) => {
+    if (tag) wiz.decided.push(tag === "other" ? { origin: g.origin, tag, name: name.value.trim() } : { origin: g.origin, tag });
+    wiz.w += 1;
+    if (wiz.w < list.length) return draw();
+    if (!wiz.decided.length) { wiz.step = "summary"; return draw(); }
+    wiz.step = "working"; draw();
+    try {
+      await invoke("decide_whose", { decisions: wiz.decided });
+      const again = await invoke("quick_import", { path: wiz.r.path, folder: false, conversations: !!wiz.conversations });
+      const q = wiz.r.quick, n = again.quick;
+      for (const k of ["locked", "ready", "ask", "set_aside"]) q.counts[k] += n.counts[k];
+      for (const k of ["locked", "ready", "ask", "set_aside"]) q[k] = q[k].concat(n[k]);
+      wiz.r.held = again.held;
+      wiz.r.summary = `Found ${q.counts.locked + q.counts.ready + q.counts.ask + q.counts.set_aside} facts. ${q.counts.locked} locked as sensitive. ${q.counts.ready} ready to use. ${q.counts.ask} need you.`;
+    } catch (e) { toast(String(e)); }
+    wiz.step = "summary"; draw();
+  };
+  return h("section", {},
+    h("div", { class: "steps" }, `Import · Whose is this? ${wiz.w + 1} of ${list.length}`),
+    h("h1", {}, "Is this about you?"),
+    h("p", { class: "muted" }, `${g.count} ${g.count === 1 ? "fact" : "facts"} from one source may be about someone else: ${g.reasons.join("; ")}.`),
+    h("div", { class: "card list" }, g.facts.map((t) => h("div", { class: "item content-text" }, t)),
+      g.count > g.facts.length ? h("div", { class: "item muted small" }, `… and ${g.count - g.facts.length} more`) : null),
+    h("div", { class: "row", style: "margin-top:10px" },
+      h("button", { class: "primary", onclick: () => answer("me") }, "This is me"),
+      h("button", { onclick: () => answer("other") }, "Someone else"), name,
+      h("button", { onclick: () => answer("roleplay") }, "Role-play / not real")),
+    h("p", { class: "muted small" }, "Someone else's facts and role-play are not imported. Your answer is remembered for the next import."),
+    h("button", { class: "link", onclick: () => answer(null) }, "Skip for now"));
+}
 
 function factList(facts) {
   return h("div", { class: "card list" }, facts.map((f) =>
@@ -623,6 +664,7 @@ async function importWizard() {
       h("p", { class: "muted" }, "Labelling and placing each fact on this Mac. Nothing is shared while this runs."));
   }
   const q = wiz.r.quick;
+  if (wiz.step === "whose") return whoseCard();
   if (wiz.step === "summary") {
     const asks = q.ask.length;
     return h("section", {},
@@ -630,7 +672,7 @@ async function importWizard() {
       h("h1", {}, "Found what it could"),
       h("p", { class: "hero" }, wiz.r.summary.split(". ")[0] + "."),
       h("p", {}, wiz.r.summary.split(". ").slice(1).join(". ")),
-      wiz.r.held ? h("p", { class: "muted small" }, `${wiz.r.held} fact(s) that may be about someone else were left out. Import again from a terminal to decide them.`) : null,
+      wiz.r.held ? h("p", { class: "muted small" }, `${wiz.r.held} fact(s) from sources you skipped were left out; importing the file again asks about them.`) : null,
       q.locked.length ? h("details", {}, h("summary", {}, `Locked as sensitive (${q.locked.length}): readable only with your approval each time`), factList(q.locked)) : null,
       q.ready.length ? h("details", {}, h("summary", {}, `Ready to use (${q.ready.length}): agents you grant these labels can read them`), factList(q.ready)) : null,
       q.set_aside.length ? h("details", {}, h("summary", {}, `${q.set_aside.length} summaries of past chats set aside`), h("p", { class: "muted small" }, "Kept locked in the inbox, never shared until you accept one."), factList(q.set_aside)) : null,
@@ -696,6 +738,7 @@ function setupCard(client) {
 
 async function agents() {
   const list = await invoke("agents");
+  const renew = await renewals(list);
   const now = Date.now();
   const install = (name, client, isNew) => async () => {
     try {
@@ -708,6 +751,7 @@ async function agents() {
   const connectArea = h("div", {});
   return h("section", {},
     h("h1", {}, "Agents"),
+    renew,
     h("p", { class: "muted" }, "Each AI client that connects has its own key and its own grants. Works with every model, owned by none."),
     list.length ? list.map((a) => h("div", { class: "card" },
       h("div", { class: "spread" },
@@ -728,6 +772,7 @@ async function agents() {
                 catch (e) { toast(String(e)); }
               })))))
         : h("p", { class: "muted small", style: "margin:8px 0 0" }, "No live grants. It may ask; you'll see the prompt."),
+      protectedAllow(a),
       a.grants.some((g) => g.ops.write) ? null : h("div", { class: "row", style: "margin-top:8px" },
         h("span", { class: "muted small" }, "It can't save what it learns about you."),
         twoTap(h("button", { title: "A write-only grant: what it saves stays locked until you allow reading" }), "Let it save", "Allow saving", async () => {
@@ -752,6 +797,46 @@ async function agents() {
       c.detected && !c.connected ? h("button", { class: "primary", onclick: () => clear(connectArea, h("div", { class: "card" }, connectSteps(c, () => draw()))) }, "Connect") : null))),
     connectArea,
     setupCard(clientList.find((c) => c.connected && c.paste_into)?.client || "claude-desktop"));
+}
+
+// ---- Standing permission for protected labels (SPEC-09 §9): settings only, 90 days ----
+
+const NINETY_DAYS_MS = 90 * 86400e3;
+const isProtectedStanding = (g) => !g.once && g.labels.length === 1 && PROTECTED.includes(g.labels[0])
+  && Math.abs(g.expires_at - g.issued_at - NINETY_DAYS_MS) < 60e3;
+
+function protectedAllow(a) {
+  const sel = h("select", {}, PROTECTED.map((l) => h("option", { value: l }, l)));
+  const btn = h("button", { onclick: () => {
+    const l = sel.value;
+    btn.replaceWith(twoTap(h("button", { class: "danger" }), `Let ${a.name} read ${l} for 90 days without asking?`, `Yes, allow ${a.name} to read ${l}`, async () => {
+      try { await invoke("allow_protected", { agentId: a.agent_id, label: l }); toast(`${a.name} may read ${l} for 90 days. You'll be asked a week before it ends.`); await draw(); }
+      catch (e) { toast(String(e)); }
+    }));
+  } }, "Always allow…");
+  return h("details", { style: "margin-top:8px" },
+    h("summary", { class: "muted small" }, "Always allow a protected label (never offered in the prompt)"),
+    h("div", { class: "row", style: "margin-top:6px" }, sel, btn,
+      h("span", { class: "muted small" }, "Ends after 90 days; Tabelion asks once whether to keep it.")));
+}
+
+// "Keep it?" once, 7 days before a protected standing grant ends.
+async function renewals(list) {
+  const s = await invoke("settings").catch(() => null);
+  const asked = (s && s.settings.renewals_asked) || [];
+  const now = Date.now();
+  const due = [];
+  for (const a of list) {
+    for (const g of a.grants) {
+      if (isProtectedStanding(g) && g.expires_at - now < 7 * 86400e3 && !asked.includes(g.id)) due.push({ a, g });
+    }
+  }
+  if (!due.length) return null;
+  return h("div", {}, due.map(({ a, g }) => h("div", { class: "card spread" },
+    h("div", {}, `${a.name} may read ${g.labels[0]} without asking until ${when(g.expires_at)}. Keep it for another 90 days?`),
+    h("div", { class: "row" },
+      h("button", { onclick: async () => { await invoke("renewal_answer", { grantId: g.id, agentId: a.agent_id, label: g.labels[0], keep: false }); toast("It will end."); draw(); } }, "Let it end"),
+      h("button", { class: "primary", onclick: async () => { await invoke("renewal_answer", { grantId: g.id, agentId: a.agent_id, label: g.labels[0], keep: true }); toast("Kept for 90 more days."); draw(); } }, "Keep it")))));
 }
 
 // ---- Settings ----

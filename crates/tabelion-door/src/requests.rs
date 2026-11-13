@@ -101,6 +101,11 @@ pub struct DecidedRequest {
     /// "Always for this app" (ADR-0024 §3; absent before).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always: bool,
+    /// Nothing was left to approve: the owner said the facts behind it are not sensitive and
+    /// the agent already holds their labels (SPEC-09 §8b.5, ADR-0026). No grant was issued;
+    /// the waiting call completes within the agent's own grants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved: bool,
 }
 
 /// Where a decision was made.
@@ -231,6 +236,51 @@ where
     Ok(())
 }
 
+/// Close a pending request with nothing left to approve (ADR-0026): decided, `resolved`, no
+/// grant. The waiting call then runs again within the agent's own grants.
+pub async fn resolve<S>(
+    vault: &Vault<S>,
+    space: &SpaceId,
+    request: GrantRequest,
+    now: i64,
+    channel: Channel,
+) -> Result<DecidedRequest, DoorError>
+where
+    S: Store + KeyStore + Clone,
+{
+    let id = request.request_id;
+    let dkey = decided_key(&id);
+    let out = DecidedRequest {
+        approved: true,
+        grant_id: None,
+        ttl_secs: None,
+        labels: Some(Vec::new()),
+        scope: GrantScope::Standing,
+        decided_at: now,
+        channel: Some(channel),
+        always: false,
+        resolved: true,
+        request,
+    };
+    let value = seal(vault, space, &dkey, &out)?;
+    vault
+        .store()
+        .clone()
+        .kv_batch(vec![
+            KvOp::Delete {
+                ns: NS_REQUESTS.into(),
+                key: pending_key(&id),
+            },
+            KvOp::Put {
+                ns: NS_REQUESTS.into(),
+                key: dkey,
+                value,
+            },
+        ])
+        .await?;
+    Ok(out)
+}
+
 /// Decided requests, most recent first.
 pub async fn decided<S: Store + KeyStore>(
     vault: &Vault<S>,
@@ -297,6 +347,7 @@ where
                 decided_at: now,
                 channel: Some(channel),
                 always: false,
+                resolved: false,
             };
             let value = seal(vault, space, &dkey, &out)?;
             vault.store().clone().kv_batch(move_ops(value)).await?;
@@ -362,6 +413,7 @@ where
                 decided_at: now,
                 channel: Some(channel),
                 always,
+                resolved: false,
                 request,
             };
             let value = seal(vault, space, &dkey, &out)?;
