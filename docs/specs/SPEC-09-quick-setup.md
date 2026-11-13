@@ -61,6 +61,13 @@ Added 2026-11-13 from Iker's product call: what the owner tells an agent about t
 - **ADR before code**: write permission at connect time and auto-accept by policy. Anything else under NEVER-BREAK §5 → stop and ask.
 - **Acceptance**: of 10 durable facts Iker states across real chats in Claude Desktop, at least 8 are in Tabelion afterwards, correctly locked or ready, with zero prompts at write time.
 
+### 7b. From the owner's real import (2026-11-13)
+Iker's real import and review this morning: 19 facts, 13 accepted, 6 rejected, 5 minutes.
+1. **Replace, don't duplicate.** When a new fact is the same sentence as an accepted one apart from a repaired subject (He/His → the name), accepting it supersedes the old one automatically (`provenance.supersedes`, the old one forgotten with `reason: relabel` as today). For other likely duplicates the wizard and `tabelion review` offer three choices: **keep the old one** (default), **replace it**, **keep both**.
+2. **Long lists of topics are asked about.** A `[long]` sentence that lists several topics goes to Ask even when it carries a protected label (it stays proposed and owner-only, so nothing is served), with **Delete** as the default choice. Never auto-accepted into Locked.
+3. **No local-model note.** The import no longer says "with a local model the split is better" (no longer true). A local model is mentioned only when the owner asked for one (`--extractor ollama`).
+4. **Source date.** `tabelion show` prints no source date for facts from a memories file (it printed `1970-01-01 00:00`): the export date when the export carries one, else nothing.
+
 ---
 ## Phase 2 (week 2): setup without the terminal, standing permissions
 
