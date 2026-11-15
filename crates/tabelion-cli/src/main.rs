@@ -97,6 +97,7 @@ AI clients (agents)
   tabelion agent save <name>             let an agent save what it learns about you
   tabelion agent rekey <name> [--install claude-desktop|cursor|claude-code | --print] [--rule | --no-rule]
   tabelion uninstall claude-desktop|cursor|claude-code   (also removes the Claude Code instruction)
+  tabelion repoint [--json]                               (connected apps launch the installed app's tabelion)
   tabelion rule add|remove claude-code   the \"ask Tabelion first\" instruction in ~/.claude/CLAUDE.md
   tabelion destroy --confirm destroy     erase this Tabelion home and its Keychain unlock key
   tabelion agents                        agents, their clients and live grants
@@ -500,6 +501,7 @@ async fn run(a: Args) -> Result<()> {
         (Some("agents"), _) => agents::agents(&dir, &a).await,
         (Some("me"), _) => me::me(&dir, &a).await,
         (Some("uninstall"), _) => agents::uninstall(&a),
+        (Some("repoint"), _) => agents::repoint(&dir, &a),
         (Some("rule"), _) => rule(&a),
         (Some("destroy"), _) => destroy(&dir, &a).await,
         (Some("grant"), _) => agents::grant(&dir, &a).await,

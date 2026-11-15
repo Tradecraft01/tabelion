@@ -15,7 +15,7 @@ use crate::args::{tilde, usage, Args};
 use crate::client::Owner;
 use std::io::IsTerminal as _;
 
-use crate::clients::{self, Client, Uninstalled};
+use crate::clients::{self, Client, Repointed, Uninstalled};
 use crate::memories::agent_name;
 use crate::ui::{by_prefix, clean, dim, excerpt, green, now_ms, short, span, table, utc, yellow};
 use crate::unlock::{config, open_vault, save_config, space};
@@ -296,7 +296,7 @@ fn door_binary_note(bin: &crate::signature::DoorBinary) {
         DoorBinary::Signed { path, instead_of } => println!(
             "{}",
             dim(&format!(
-                "It launches the signed {} (this {} is not signed), so macOS keeps Keychain trust across updates.",
+                "It launches the app's {} instead of this {}, so the door always matches the app and keeps Keychain trust across updates.",
                 tilde(path),
                 tilde(instead_of)
             ))
@@ -310,6 +310,55 @@ fn door_binary_note(bin: &crate::signature::DoorBinary) {
         ),
         DoorBinary::ThisUnsigned(..) => {}
     }
+}
+
+/// `tabelion repoint [--json]`: every client entry for this home launches the door binary
+/// `--install` would write (the installed app's CLI). Only `command` changes; the agent key and
+/// args stay. The app runs this at every start, so a moved app or a config written by a
+/// `cargo install`ed CLI heals itself.
+pub fn repoint(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["json"], 1)?;
+    let bin = crate::signature::door_binary(&exe()?);
+    let mut changed = Vec::new();
+    let mut failed = Vec::new();
+    for c in Client::ALL {
+        match clients::repoint(c, bin.path(), dir) {
+            Ok(Repointed::Changed { from }) => changed.push((c, from)),
+            Ok(Repointed::Already | Repointed::NotOurs) => {}
+            Err(e) => failed.push((c, format!("{e:#}"))),
+        }
+    }
+    if a.has("json") {
+        println!(
+            "{}",
+            json!({
+                "door": bin.path().display().to_string(),
+                "changed": changed.iter().map(|(c, from)| json!({"client": c.flag(), "from": from})).collect::<Vec<_>>(),
+                "failed": failed.iter().map(|(c, e)| json!({"client": c.flag(), "error": e})).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        for (c, from) in &changed {
+            println!(
+                "{}: now launches {} (was {}). Quit and reopen it to use it.",
+                c.name(),
+                tilde(bin.path()),
+                from.as_deref()
+                    .map(|f| tilde(Path::new(f)))
+                    .unwrap_or_else(|| "none".into())
+            );
+        }
+        for (c, e) in &failed {
+            println!("{}: {e}", c.name());
+        }
+        if changed.is_empty() && failed.is_empty() {
+            println!(
+                "Every connected app already launches {}.",
+                tilde(bin.path())
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `tabelion uninstall <client>`

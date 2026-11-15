@@ -53,6 +53,9 @@ pub struct Settings {
     pub require_device_auth: bool,
     /// Protected standing grants already asked "Keep it?" about (SPEC-09 §9): grant ids.
     pub renewals_asked: Vec<String>,
+    /// macOS "Open at Login" items for Tabelion were looked for (and removed) after the app was
+    /// started twice at login; never asked again ([`crate::login::remove_login_items`]).
+    pub login_items_checked: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +69,7 @@ impl Default for Settings {
             launch_at_login: false,
             require_device_auth: false,
             renewals_asked: Vec::new(),
+            login_items_checked: false,
         }
     }
 }
@@ -245,6 +249,7 @@ mod tests {
             launch_at_login: true,
             require_device_auth: true,
             renewals_asked: vec!["g1".into()],
+            login_items_checked: true,
         };
         assert!(!Settings::default().require_device_auth, "off by default");
         s.save(d.path()).expect("save");

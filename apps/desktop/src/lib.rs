@@ -9,6 +9,7 @@
 
 pub mod device_auth;
 pub mod home;
+pub mod instance;
 /// Presence (idle, sleep, screen lock) and the auto-lock settings, shared with the daemon.
 pub use tabelion_door::presence as idle;
 pub mod link;

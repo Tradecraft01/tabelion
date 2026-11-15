@@ -1,6 +1,6 @@
 # SPEC-09 acceptance: one sitting
 
-Run A → B → C before the merge, D after it. Each step: what to do, what you should see, a box. A failed box: note what you saw and go on; the fixes come as one batch.
+Run A → B → C → E before the merge, D after it. Each step: what to do, what you should see, a box. A failed box: note what you saw and go on; the fixes come as one batch.
 
 Sections A and B never touch your real data (`~/.tabelion`, its Keychain item, your apps' settings): `scripts/acceptance-fresh-home.sh` checks that at the end and says so.
 
@@ -126,4 +126,46 @@ Use a new macOS user (System Settings → Users & Groups → Add User), log in a
 
 **D6. Search recall.** Ask Claude "where do I work?" (and "¿Dónde trabajo?").
 - See: your job, from Tabelion, although the fact doesn't contain "work".
+- [ ] Pass
+
+## E. One app, one login item, one door path (on your Mac, with this PR's .dmg installed; about 15 minutes)
+
+Install the .dmg built from this branch over `/Applications/Tabelion.app` first. In Terminal:
+
+**E1. Reboot, count.** Restart the Mac and log in. Wait a minute.
+```sh
+pgrep -lf 'Tabelion.app/Contents/MacOS/tabelion-desktop'   # app processes
+pgrep -lf 'tabelion serve'                                  # daemons
+```
+- See: **one** Tabelion icon in the menu bar; one line from each command.
+- [ ] Pass
+
+**E2. A second launch.** With Tabelion running, close its window, then:
+```sh
+/Applications/Tabelion.app/Contents/MacOS/tabelion-desktop; echo "exit $?"
+```
+- See: `already running for …/.tabelion; brought it forward`, `exit 0`; Tabelion's window comes forward; still **one** icon and one line from each `pgrep` of E1.
+- [ ] Pass
+
+**E3. One start-at-login mechanism.**
+```sh
+ls ~/Library/LaunchAgents | grep -i tabelion
+osascript -e 'tell application "System Events" to get the name of every login item'
+```
+- See: `org.tabelion.desktop.plist` (with Settings → "Open Tabelion at login" on), and **no** `Tabelion` in the login items. Turn the switch off: the plist is gone; on: it is back.
+- Healing: System Settings → General → Login Items → "+" → add Tabelion (the old double state). Restart. See: one icon; macOS asks once whether Tabelion may control System Events → **OK**; the `osascript` line no longer lists Tabelion. Restart again: one icon, no question.
+- After C6 (uninstall): neither the plist nor a login item is left.
+- [ ] Pass
+
+**E4. The door path in client configs.**
+```sh
+python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/Library/Application Support/Claude/claude_desktop_config.json")))["mcpServers"]["tabelion"]["command"])'
+pgrep -lf 'tabelion door'
+```
+- See: `/Applications/Tabelion.app/Contents/MacOS/tabelion` in the config and in every door process (Claude Desktop restarted after Tabelion's first start), never `~/.cargo/bin`.
+- Repair: change that `command` to `~/.cargo/bin/tabelion` (full path) in the file, quit Tabelion and open it again: the command is the app's again, args and key unchanged; `tabelion doctor` shows no "launches … not the app's" warning.
+- [ ] Pass
+
+**E5. Two doors at once.** With Claude Desktop open, `pgrep -lf 'tabelion door'` may show two doors for `claude-desktop` (Claude Desktop starts its servers twice). Ask Claude two questions it has permission for, then `tabelion ledger verify`.
+- See: both answered; `OK: …` (one chain). A question it lacks permission for: **one** prompt. (Known defect until the fix lands: when both doors ask the same thing at the same instant, two prompts; see the PR.)
 - [ ] Pass

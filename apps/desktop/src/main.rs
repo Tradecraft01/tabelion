@@ -39,6 +39,10 @@ struct Core {
     last_activity: Mutex<Instant>,
     menu_requests: OnceLock<MenuItem<Wry>>,
     menu_lock: OnceLock<MenuItem<Wry>>,
+    /// When this app started (a second launch soon after means two login mechanisms).
+    started: Instant,
+    /// "Come forward" from a second launch (SIGUSR1), taken by the setup task.
+    forward: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
 }
 
 type Res<T> = Result<T, String>;
@@ -582,6 +586,8 @@ async fn run_cli(core: &Core, args: &[&str], stdin: Option<&str>) -> Res<String>
         .arg(&core.home)
         // The record marks owner decisions made through the CLI it runs as the app's.
         .env("TABELION_OWNER_CLIENT", "app")
+        // Client configs launch this app's own CLI, never a cargo one (owner's Mac, 2026-11-15).
+        .envs(home::bundled_cli().map(|b| ("TABELION_DOOR_BIN", b)))
         .stdin(if stdin.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -680,6 +686,16 @@ async fn uninstall_everything(app: AppHandle, destroy: bool, confirm: String) ->
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         login::set(&user_home, &exe, false).map_err(msg)?;
         done.push("Removed the login item.".to_owned());
+    }
+    // Also any "Open at Login" item someone added by hand (macOS asks once to allow it).
+    match tauri::async_runtime::spawn_blocking(login::remove_login_items).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => done.push(format!("Removed {n} macOS login item(s) for Tabelion.")),
+        _ => done.push(
+            "Couldn't check macOS's login items: if Tabelion is listed in System Settings → \
+             General → Login Items, remove it there."
+                .to_owned(),
+        ),
     }
     for c in onboarding::clients(&user_home) {
         let had_rule = c.client == "claude-code";
@@ -1007,6 +1023,38 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// At start: a moved app takes its login entry along, and every client entry for this home is
+/// pointed at this app's CLI (`tabelion repoint`): a config written by a `cargo install`ed CLI
+/// or an older copy of the app heals itself. Only from an app bundle: a development build
+/// never rewrites them.
+fn heal_login_and_clients(app: AppHandle) {
+    if home::bundled_cli().is_none() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        match login::heal(&tabelion_desktop::onboarding::user_home(), &exe) {
+            Ok(true) => tracing::info!("login entry now points at this app"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "could not update the login entry"),
+        }
+    }
+    tauri::async_runtime::spawn(async move {
+        let core = app.state::<Core>();
+        match run_cli(&core, &["repoint", "--json"], None).await {
+            Ok(out) => {
+                let v: Value =
+                    serde_json::from_str(out.lines().last().unwrap_or("{}")).unwrap_or_default();
+                let n = v["changed"].as_array().map_or(0, Vec::len);
+                let failed = v["failed"].as_array().map_or(0, Vec::len);
+                if n + failed > 0 {
+                    tracing::info!(changed = n, failed, "client entries repointed");
+                }
+            }
+            Err(_) => tracing::warn!("could not check the client entries"),
+        }
+    });
+}
+
 /// Put the app's signed CLI on PATH (`~/.local/bin/tabelion`) so terminal commands and client
 /// configs written by `--install` use a binary macOS keeps trusting (FRICTION-LOG 2026-11-05).
 fn link_bundled_cli() {
@@ -1023,9 +1071,110 @@ fn link_bundled_cli() {
     }
 }
 
+/// Show the main window where it was (a second launch asked this app to come forward).
+fn come_forward(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// A second launch within this long of our own start was started by the login too.
+const LOGIN_TWIN: Duration = Duration::from_secs(120);
+
+/// Each "come forward" from a second launch. Started twice at login (with our LaunchAgent on)
+/// means a second login mechanism: an "Open at Login" item. Remove it, once ever (macOS asks
+/// the owner once whether Tabelion may control System Events).
+async fn on_second_launch(app: &AppHandle) {
+    come_forward(app);
+    let core = app.state::<Core>();
+    let user_home = tabelion_desktop::onboarding::user_home();
+    if core.started.elapsed() > LOGIN_TWIN
+        || !login::is_set(&user_home)
+        || m(&core.settings).login_items_checked
+    {
+        return;
+    }
+    let found = tauri::async_runtime::spawn_blocking(login::remove_login_items).await;
+    match found {
+        Ok(Ok(n)) => tracing::info!(removed = n, "started twice at login; login items checked"),
+        Ok(Err(_)) | Err(_) => {
+            tracing::warn!("started twice at login; could not check login items")
+        }
+    }
+    let mut s = m(&core.settings).clone();
+    s.login_items_checked = true;
+    if s.save(&core.home).is_ok() {
+        *m(&core.settings) = s;
+    }
+}
+
+/// SIGUSR1 = "come forward" from a second launch, received on a thread of its own. It is
+/// listening before this returns, so the pid can be published after: a signal sent earlier
+/// would end the app. `None` if it can't listen (then no pid is published; a second launch
+/// just exits).
+fn listen_forward() -> Option<tokio::sync::mpsc::UnboundedReceiver<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("forward".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = ready.send(false);
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(mut sig) = signal(SignalKind::user_defined1()) else {
+                    let _ = ready.send(false);
+                    return;
+                };
+                let _ = ready.send(true);
+                while sig.recv().await.is_some() {
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+        })
+        .ok()?;
+    is_ready.recv().ok().filter(|ok| *ok).map(|_| rx)
+}
+
 fn main() {
     let home = match home::default_home() {
         Ok(h) => h,
+        Err(e) => {
+            eprintln!("tabelion-desktop: {e}");
+            std::process::exit(1);
+        }
+    };
+    // One app per home: a second launch brings this one forward and exits before it draws an
+    // icon or starts anything.
+    use tabelion_desktop::instance::{self, Instance};
+    let (_instance, forward) = match instance::acquire(&home) {
+        Ok(Instance::First(mut guard)) => {
+            let forward = listen_forward();
+            if forward.is_some() {
+                if let Err(e) = guard.publish(std::process::id()) {
+                    tracing::warn!(error = %e, "could not publish the app's pid");
+                }
+            }
+            (guard, forward)
+        }
+        Ok(Instance::Running(pid)) => {
+            let shown = pid.is_some_and(|p| instance::bring_forward(&home, p));
+            eprintln!(
+                "tabelion-desktop: already running for {}{}",
+                home.display(),
+                if shown { "; brought it forward" } else { "" }
+            );
+            std::process::exit(0);
+        }
         Err(e) => {
             eprintln!("tabelion-desktop: {e}");
             std::process::exit(1);
@@ -1047,6 +1196,8 @@ fn main() {
         last_activity: Mutex::new(Instant::now()),
         menu_requests: OnceLock::new(),
         menu_lock: OnceLock::new(),
+        started: Instant::now(),
+        forward: Mutex::new(forward),
     };
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1056,6 +1207,15 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray(app)?;
             link_bundled_cli();
+            heal_login_and_clients(app.handle().clone());
+            if let Some(mut rx) = m(&app.state::<Core>().forward).take() {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while rx.recv().await.is_some() {
+                        on_second_launch(&h).await;
+                    }
+                });
+            }
             let h = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let core = h.state::<Core>();

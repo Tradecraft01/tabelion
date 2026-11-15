@@ -733,3 +733,93 @@ fn init_json_rule_and_destroy() {
         .contains("Erased"));
     assert!(!e.dir().exists());
 }
+
+/// A client entry written by another binary (a `cargo install`ed CLI, an app since moved) is
+/// pointed at the installed app's CLI: only `command` changes; the key, args, the other servers
+/// and the pre-install backup stay. An entry for another home is not touched.
+#[test]
+fn repoint_moves_entries_to_the_apps_cli_and_keeps_everything_else() {
+    let e = Env::new();
+    e.init();
+    let cfg = e.claude_config();
+    std::fs::create_dir_all(cfg.parent().expect("dir")).expect("claude dir");
+    std::fs::write(&cfg, EXISTING).expect("existing config");
+    e.ok(&[
+        "agent",
+        "add",
+        "claude-desktop",
+        "--install",
+        "claude-desktop",
+        "--no-save",
+    ]);
+    let before: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).expect("cfg")).expect("json");
+    let bak = std::fs::read_to_string(cfg.with_extension("json.bak")).expect("backup");
+
+    let app_cli = e
+        .tmp
+        .path()
+        .join("Applications/Tabelion.app/Contents/MacOS/tabelion");
+    std::fs::create_dir_all(app_cli.parent().expect("dir")).expect("app dir");
+    std::fs::copy(env!("CARGO_BIN_EXE_tabelion"), &app_cli).expect("app cli");
+    let repoint = |json: bool| {
+        let mut c = e.cmd();
+        c.env("TABELION_DOOR_BIN", &app_cli).arg("repoint");
+        if json {
+            c.arg("--json");
+        }
+        let o = c.output().expect("run");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).expect("utf8")
+    };
+    let out: Value = serde_json::from_str(repoint(true).trim()).expect("json out");
+    assert_eq!(out["changed"][0]["client"], "claude-desktop", "{out}");
+    assert_eq!(out["failed"], json!([]));
+
+    let after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).expect("cfg")).expect("json");
+    let (b, a) = (
+        &before["mcpServers"]["tabelion"],
+        &after["mcpServers"]["tabelion"],
+    );
+    assert_eq!(a["command"], app_cli.display().to_string());
+    assert_eq!(a["args"], b["args"], "args unchanged");
+    assert_eq!(a["env"], b["env"], "agent key unchanged");
+    assert_eq!(
+        after["mcpServers"]["filesystem"],
+        before["mcpServers"]["filesystem"]
+    );
+    assert_eq!(after["globalShortcut"], "Alt+Space");
+    assert_eq!(
+        std::fs::read_to_string(cfg.with_extension("json.bak")).expect("backup"),
+        bak,
+        "the original stays the backup"
+    );
+    assert!(repoint(false).contains("already launches"), "idempotent");
+
+    // The repointed door works: the config's command, with the test environment.
+    let (name, key) = installed_agent(&cfg);
+    let base = e.cmd();
+    let mut c = std::process::Command::new(a["command"].as_str().expect("command"));
+    c.env_clear().stdin(std::process::Stdio::null());
+    for (k, v) in base.get_envs() {
+        if let Some(v) = v {
+            c.env(k, v);
+        }
+    }
+    let mut door = Client::spawn(c, Some((&name, &key)));
+    door.call("search_context", json!({"query": "x"}));
+    door.close();
+
+    // Uninstall still restores the original.
+    assert!(e.ok(&["uninstall", "claude-desktop"]).contains("restored"));
+    assert_eq!(std::fs::read_to_string(&cfg).expect("restored"), EXISTING);
+
+    // An entry for another home is not ours to change.
+    let cursor = e.cursor_config();
+    std::fs::create_dir_all(cursor.parent().expect("dir")).expect("cursor dir");
+    let other = r#"{"mcpServers": {"tabelion": {"command": "/x/tabelion", "args": ["door", "--dir", "/elsewhere", "--agent", "a"]}}}"#;
+    std::fs::write(&cursor, other).expect("w");
+    repoint(true);
+    assert_eq!(std::fs::read_to_string(&cursor).expect("r"), other);
+}

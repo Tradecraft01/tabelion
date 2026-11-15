@@ -282,6 +282,19 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
         } else {
             r.fail(&format!("{}: {}", c.name(), problems.join("; ")));
         }
+        // An installed app's CLI is what clients must launch (it matches the app's daemon and
+        // an update replaces it in place); anything else is repaired by `tabelion repoint`.
+        if let (Some(cmd), apps) = (f.command.as_deref(), signature::bundled_clis()) {
+            let cmd = canon(Path::new(cmd));
+            if !apps.is_empty() && !apps.iter().any(|a| canon(a) == cmd) {
+                r.warn(&format!(
+                    "{}: launches {}, not the app's {}. Fix: `tabelion repoint` (the app does it at start)",
+                    c.name(),
+                    tilde(&cmd),
+                    tilde(&apps[0])
+                ));
+            }
+        }
         if let Some((cmd, sig)) = unsigned {
             r.warn(&format!(
                 "{}: launches {}, which is {}: macOS asks for Keychain access on every door start \
