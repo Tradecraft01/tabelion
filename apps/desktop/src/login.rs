@@ -3,9 +3,11 @@
 //!
 //! This is the one start-at-login mechanism (owner's Mac, 2026-11-15: the LaunchAgent and an
 //! "Open at Login" item named Tabelion both started the app). No Tabelion code ever created such
-//! a login item (no `osascript`, System Events or `SMAppService` call in any commit), so one
-//! added by hand (Dock → Options → Open at Login, or System Settings) is removed by
-//! [`remove_login_items`] when the app sees itself started twice at login, and by uninstall.
+//! a login item (no `osascript`, System Events or `SMAppService` call in any commit). One added by
+//! hand is never removed silently: when the app is started twice at login (`instance.rs`),
+//! Settings and `doctor` say so and open [`LOGIN_ITEMS_PANE`]; only uninstall, at the owner's
+//! request, tries [`remove_login_items`]. Nothing here asks for an admin password
+//! (NEVER-BREAK §13).
 
 use std::path::{Path, PathBuf};
 
@@ -114,6 +116,10 @@ pub fn heal(user_home: &Path, exe: &Path) -> Result<bool, Error> {
     }
 }
 
+/// System Settings → General → Login Items & Extensions (opening it needs no permission).
+pub const LOGIN_ITEMS_PANE: &str =
+    "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+
 /// The AppleScript that deletes macOS "Open at Login" items for Tabelion and returns how many.
 pub const REMOVE_LOGIN_ITEMS: &str = r#"tell application "System Events"
   set found to (every login item whose name is "Tabelion" or path contains "/Tabelion.app")
@@ -122,8 +128,9 @@ pub const REMOVE_LOGIN_ITEMS: &str = r#"tell application "System Events"
   return n
 end tell"#;
 
-/// Remove "Open at Login" items for Tabelion (macOS; elsewhere none exist). macOS asks the
-/// owner once whether Tabelion may control System Events. Returns how many were removed.
+/// Remove "Open at Login" items for Tabelion (macOS; elsewhere none exist). Uninstall only:
+/// macOS asks the owner once whether Tabelion may control System Events (an automation
+/// consent, never an admin password). Returns how many were removed.
 pub fn remove_login_items() -> Result<u32, String> {
     if !cfg!(target_os = "macos") {
         return Ok(0);

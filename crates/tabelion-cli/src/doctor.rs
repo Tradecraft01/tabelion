@@ -27,6 +27,30 @@ fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// The app's LaunchAgent (`apps/desktop/src/login.rs`) and the marker its second launch leaves
+/// when the app is started twice at login (`apps/desktop/src/instance.rs`, `TWIN_MARKER`).
+const LOGIN_AGENT: &str = "Library/LaunchAgents/org.tabelion.desktop.plist";
+const LOGIN_TWIN: &str = "login-twin";
+
+/// Start at login (macOS): on or off, and whether something besides the LaunchAgent also starts
+/// Tabelion. Read from files only: nothing scripted, no permission asked (NEVER-BREAK §13).
+fn login_status(r: &Report, dir: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Ok(h) = crate::args::home() else { return };
+    let on = h.join(LOGIN_AGENT).is_file();
+    let twin = dir.join(LOGIN_TWIN).is_file();
+    match (on, twin) {
+        (true, true) => r.warn(
+            "start at login: Tabelion is also in macOS Login Items (started twice at login). \
+             Remove it in System Settings → General → Login Items & Extensions, under Open at Login",
+        ),
+        (true, false) => r.ok("start at login: on (LaunchAgent org.tabelion.desktop)"),
+        (false, _) => r.skip("start at login: off (Tabelion → Settings → Open Tabelion at login)"),
+    }
+}
+
 /// Check `$PATH` for this binary.
 pub fn on_path() -> (OnPath, PathBuf) {
     let me = std::env::current_exe()
@@ -203,6 +227,7 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
     }
 
     daemon_status(&mut r, dir).await;
+    login_status(&r, dir);
 
     let my_dir = canon(dir);
     for c in Client::ALL {

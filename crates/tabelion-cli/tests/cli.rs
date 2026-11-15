@@ -823,3 +823,26 @@ fn repoint_moves_entries_to_the_apps_cli_and_keeps_everything_else() {
     repoint(true);
     assert_eq!(std::fs::read_to_string(&cursor).expect("r"), other);
 }
+
+/// doctor says when Tabelion is started at login by something besides its LaunchAgent (the
+/// app leaves `login-twin` when that happens), from files only.
+#[test]
+fn doctor_reports_a_second_login_item() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let e = Env::new();
+    e.init();
+    assert!(e.ok(&["doctor"]).contains("start at login: off"));
+    let agents = e.home().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).expect("dir");
+    std::fs::write(agents.join("org.tabelion.desktop.plist"), "<plist/>").expect("plist");
+    let doc = e.ok(&["doctor"]);
+    assert!(doc.contains("start at login: on"), "{doc}");
+    std::fs::write(e.dir().join("login-twin"), "1").expect("marker");
+    let doc = e.ok(&["doctor"]);
+    assert!(
+        doc.contains("also in macOS Login Items") && doc.contains("All checks passed"),
+        "a warning, not a failure: {doc}"
+    );
+}

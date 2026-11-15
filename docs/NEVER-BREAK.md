@@ -57,3 +57,6 @@ If a change touches one of these, stop and write an ADR first.
 
 ## 12. No vendor preference
 - No code path treats any model vendor specially except import parsers and thin adapters.
+
+## 13. Install and first run
+- Nothing in the product (app, CLI, daemon, door, installers), the tests or the acceptance scripts ever triggers an administrator-password prompt or calls `sfltool` (ADR-0027). What would need elevation is done another way or not at all; the app says where to look instead.

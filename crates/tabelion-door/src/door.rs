@@ -341,6 +341,10 @@ pub struct Door<S: Store + KeyStore> {
     owner_names: Mutex<Option<Vec<String>>>,
     /// Duplicate index for write-back, rebuilt when the log moves (SPEC-09 §7).
     dups: Mutex<Option<crate::writeback::DupIndex>>,
+    /// One gate per agent around "is the same request pending? else store it", so concurrent
+    /// calls of one agent (Claude Desktop runs two doors; the daemon serves both) raise one
+    /// request, not one each (owner's Mac, 2026-11-15).
+    request_gates: Mutex<std::collections::HashMap<AgentId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl<S: Store + KeyStore> std::fmt::Debug for Door<S> {
@@ -385,6 +389,7 @@ where
             outcomes: tokio::sync::broadcast::channel(256).0,
             owner_names: Mutex::new(None),
             dups: Mutex::new(None),
+            request_gates: Mutex::new(std::collections::HashMap::new()),
         });
         door.precompute_packs().await;
         Ok(door)
@@ -1307,6 +1312,7 @@ where
             }
             (_, Some(_)) => {
                 let mut rx = self.outcomes.subscribe();
+                let gate = self.request_gate(req.agent_id).await;
                 let rid = match self.prepare_request(&req).await? {
                     Some(existing) => existing,
                     None => {
@@ -1314,6 +1320,7 @@ where
                         request_id
                     }
                 };
+                drop(gate);
                 let (status, hint) = match self.wait_for(rid, &mut rx).await {
                     Some(Waited::Approved) => ("granted", None),
                     Some(Waited::Denied) => ("denied", None),
@@ -1349,6 +1356,23 @@ where
             .and_then(|s| s.grants.get(&gid))
             .map(|g| g.expires_at);
         Some((gid, exp))
+    }
+
+    /// Hold `agent`'s request gate: from [`Self::prepare_request`] until the new request is
+    /// stored, so a second identical call of the same agent (any connection) finds it pending
+    /// and waits on it. `None` (no agent) needs no gate.
+    async fn request_gate(
+        &self,
+        agent: Option<AgentId>,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self
+            .request_gates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(agent?)
+            .or_default()
+            .clone();
+        Some(gate.lock_owned().await)
     }
 
     /// Before storing `req` (SPEC-07.2 §4): drop this agent's expired requests; reuse a
@@ -1630,6 +1654,7 @@ where
             matching,
         };
         let mut rx = self.outcomes.subscribe();
+        let gate = self.request_gate(req.agent_id).await;
         let (rid, new) = match self.prepare_request(&req).await {
             Ok(Some(existing)) => (existing, None),
             Ok(None) => (req.request_id, Some(req)),
@@ -1641,6 +1666,7 @@ where
                 return self.respond(who, tool, Err(f));
             }
         }
+        drop(gate);
         match self.wait_for(rid, &mut rx).await {
             Some(Waited::Approved) => {
                 let r = self.dispatch(who, session, tool, args).await;

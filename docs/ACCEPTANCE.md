@@ -144,17 +144,19 @@ pgrep -lf 'tabelion serve'                                  # daemons
 ```sh
 /Applications/Tabelion.app/Contents/MacOS/tabelion-desktop; echo "exit $?"
 ```
-- See: `already running for …/.tabelion; brought it forward`, `exit 0`; Tabelion's window comes forward; still **one** icon and one line from each `pgrep` of E1.
+- See (more than two minutes after login): `already running for …/.tabelion; brought it forward`, `exit 0`; Tabelion's window comes forward; still **one** icon and one line from each `pgrep` of E1. Within the first two minutes after login a second launch is taken as part of the login and exits silently.
 - [ ] Pass
 
-**E3. One start-at-login mechanism.**
+**E3. One start-at-login mechanism.** Nothing in these steps (or in Tabelion) asks for an admin password; if anything does, that is a failure (NEVER-BREAK §13).
 ```sh
 ls ~/Library/LaunchAgents | grep -i tabelion
 osascript -e 'tell application "System Events" to get the name of every login item'
 ```
 - See: `org.tabelion.desktop.plist` (with Settings → "Open Tabelion at login" on), and **no** `Tabelion` in the login items. Turn the switch off: the plist is gone; on: it is back.
-- Healing: System Settings → General → Login Items → "+" → add Tabelion (the old double state). Restart. See: one icon; macOS asks once whether Tabelion may control System Events → **OK**; the `osascript` line no longer lists Tabelion. Restart again: one icon, no question.
-- After C6 (uninstall): neither the plist nor a login item is left.
+- The old double state: System Settings → General → Login Items & Extensions → "+" under Open at Login → add Tabelion. Restart. See: **one** icon, and **no** Tabelion window opening by itself; Tabelion asks nothing.
+- Settings now shows, under the login switch, "Tabelion is also in macOS Login Items" and **Open Login Items**; the button opens System Settings at Login Items. `tabelion doctor` shows the same line as a warning. Remove Tabelion there (select it, −). Restart: one icon; after two minutes the line is gone from Settings (reopen Settings) and from `doctor`.
+- After C6 (uninstall): neither the plist nor a login item is left. If macOS asks whether Tabelion may control System Events (not a password) and you say no, uninstall says where to remove it by hand.
+- **Known gap:** turning Tabelion off under Login Items → "Allow in the Background" is not shown in Tabelion's switch (it stays on). The one source known to report it (`sfltool`) needs an admin password, which NEVER-BREAK §13 forbids. `launchctl print` was not confirmed to report it.
 - [ ] Pass
 
 **E4. The door path in client configs.**
@@ -167,5 +169,5 @@ pgrep -lf 'tabelion door'
 - [ ] Pass
 
 **E5. Two doors at once.** With Claude Desktop open, `pgrep -lf 'tabelion door'` may show two doors for `claude-desktop` (Claude Desktop starts its servers twice). Ask Claude two questions it has permission for, then `tabelion ledger verify`.
-- See: both answered; `OK: …` (one chain). A question it lacks permission for: **one** prompt. (Known defect until the fix lands: when both doors ask the same thing at the same instant, two prompts; see the PR.)
+- See: both answered; `OK: …` (one chain). A question it lacks permission for: **one** prompt, and after Allow, Claude's answer; `tabelion ledger tail` shows one `grant_requested` for it.
 - [ ] Pass

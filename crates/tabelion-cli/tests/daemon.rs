@@ -486,15 +486,10 @@ fn two_doors_for_one_agent_one_daemon_one_chain() {
     assert!(!log.contains("error"), "no errors (lock or other): {log}");
 }
 
-/// The same denied read raised by both doors of one agent at the same moment must be one
-/// pending request (one prompt), and one approval must complete both calls.
-///
-/// KNOWN DEFECT (2026-11-15), fails 3 of 3: the daemon checks for a pending request
-/// (`Door::prepare_request`) and stores the new one (`store_request`) without holding anything
-/// in between, so both calls find none and both store: two prompts. Fix proposed in the
-/// report, not built yet.
+/// The same denied read raised by both doors of one agent at the same moment is one pending
+/// request (one prompt, one `grant_requested` entry), and one approval completes both calls.
+/// Before the daemon's per-agent request gate this raised two prompts, 3 times out of 3.
 #[test]
-#[ignore = "known defect: two prompts for one question from two doors (see doc comment)"]
 fn two_doors_for_one_agent_one_prompt() {
     let (e, ka, _) = setup();
     e.ok(&["remember", "Dentist: Dr Ruiz", "--labels", "contact"]);
@@ -549,4 +544,12 @@ fn two_doors_for_one_agent_one_prompt() {
     }
     assert!(pending(&e).is_empty());
     assert!(e.ok(&["ledger", "verify"]).starts_with("OK:"));
+    let tail = e.ok(&["ledger", "tail", "-n", "40"]);
+    assert_eq!(
+        tail.lines()
+            .filter(|l| l.contains("grant_requested"))
+            .count(),
+        1,
+        "one ledger entry for the request:\n{tail}"
+    );
 }

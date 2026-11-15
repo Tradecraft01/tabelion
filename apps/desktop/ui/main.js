@@ -871,6 +871,10 @@ async function settings() {
       h("p", { class: "muted small", style: "margin:6px 0 0" }, "While locked, every agent call is refused and recorded.")),
     h("h2", {}, "Start"),
     h("div", { class: "card" }, check("launch_at_login", "Open Tabelion at login"),
+      // Started twice at login lately: a second mechanism the owner removes (nothing scripted).
+      s.also_login_item ? h("div", { class: "row", style: "margin:2px 0 8px 24px" },
+        h("span", { class: "muted small" }, "Tabelion is also in macOS Login Items"),
+        h("button", { onclick: (ev) => invoke("open_login_items").catch((e) => { ev.target.textContent = String(e); }) }, "Open Login Items")) : null,
       check("require_device_auth", "Ask for my Mac password or Touch ID to unlock"),
       h("p", { class: "muted small", style: "margin:6px 0 0" }, "Off by default: Tabelion then unlocks from your Keychain on its own. Typing your passphrase is always enough.")),
     h("h2", {}, "Redaction"),

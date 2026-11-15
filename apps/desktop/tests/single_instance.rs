@@ -12,18 +12,21 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tabelion_desktop::instance::{acquire, Instance};
+use tabelion_desktop::instance::{acquire, login_twin_seen, Holder, Instance, AGENT_LABEL};
 
-fn second_launch(home: &Path, user: &Path) -> std::process::Output {
+/// `by_agent`: launched as launchd launches it from our LaunchAgent.
+fn second_launch(home: &Path, user: &Path, by_agent: bool) -> std::process::Output {
     let start = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_tabelion-desktop"))
-        .env_clear()
+    let mut c = Command::new(env!("CARGO_BIN_EXE_tabelion-desktop"));
+    c.env_clear()
         .env("HOME", user)
         .env("TABELION_HOME", home)
         .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run the app");
+        .stdin(Stdio::null());
+    if by_agent {
+        c.env("XPC_SERVICE_NAME", AGENT_LABEL);
+    }
+    let out = c.output().expect("run the app");
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "a second launch exits at once"
@@ -62,9 +65,16 @@ fn a_second_launch_brings_the_running_app_forward_and_exits() {
     let mut app = start_stand_in(d.path());
     std::thread::sleep(Duration::from_millis(300)); // past exec, waiting in `stand_in`
     assert!(app.try_wait().expect("wait").is_none(), "stand-in runs");
-    guard.publish(app.id()).expect("publish");
+    // Started by hand, a while ago.
+    guard
+        .publish(&Holder {
+            pid: app.id(),
+            started_ms: now_ms() - 600_000,
+            by_login_agent: true,
+        })
+        .expect("publish");
 
-    let out = second_launch(&home, d.path());
+    let out = second_launch(&home, d.path(), false);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "exit 0: {err}");
     assert!(
@@ -102,13 +112,57 @@ fn a_second_launch_while_the_first_is_still_starting_just_exits() {
         panic!("fresh home");
     };
     // No pid published yet: nothing may be signalled (SIGUSR1 would end a starting app).
-    let out = second_launch(&home, d.path());
+    let out = second_launch(&home, d.path(), false);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(
         err.contains("already running") && !err.contains("brought"),
         "{err}"
     );
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Both login mechanisms at once: the second exits silently, without bringing the window
+/// forward (a window at every login is a bug), and leaves the marker Settings and doctor read.
+#[test]
+fn a_second_launch_at_login_exits_silently_and_leaves_the_marker() {
+    for (running_by_agent, me_by_agent) in [(true, false), (false, true)] {
+        let d = tempfile::tempdir().expect("tmp");
+        let home = d.path().join("home");
+        let Instance::First(mut guard) = acquire(&home).expect("lock") else {
+            panic!("fresh home");
+        };
+        let mut app = start_stand_in(d.path());
+        std::thread::sleep(Duration::from_millis(300));
+        guard
+            .publish(&Holder {
+                pid: app.id(),
+                started_ms: now_ms() - 3_000,
+                by_login_agent: running_by_agent,
+            })
+            .expect("publish");
+        let out = second_launch(&home, d.path(), me_by_agent);
+        assert!(out.status.success());
+        assert!(
+            out.stderr.is_empty(),
+            "silent: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            app.try_wait().expect("wait").is_none(),
+            "not brought forward ({running_by_agent}, {me_by_agent})"
+        );
+        assert!(login_twin_seen(&home).is_some(), "marker left");
+        let _ = app.kill();
+        let _ = app.wait();
+    }
 }
 
 fn libc_sigusr1() -> i32 {
