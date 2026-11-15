@@ -65,6 +65,10 @@ pub struct GrantRequest {
     /// Daemon connection the request came from ("allow once" binds to it; ADR-0012).
     #[serde(default)]
     pub session: Option<uuid::Uuid>,
+    /// Up to 5 matching accepted memories carrying a protected label the agent lacks: the
+    /// facts behind the prompt, shown to the owner only (ADR-0024 §4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matching: Vec<MemoryId>,
 }
 
 /// Owner's decision on a grant request.
@@ -159,11 +163,22 @@ enum Waited {
     Away,
 }
 
+/// What [`Door::owner_rerequest`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rerequest {
+    /// The agent holds the labels already: the waiting call completes.
+    Completed,
+    /// Replaced by a new request for the labels it lacks.
+    Replaced(uuid::Uuid),
+}
+
 /// Why a handler did not serve.
 enum Fail {
     Refused(DenyReason, Vec<Id>),
     /// Labels outside the canonical vocabulary (`unknown_label`, with the vocabulary as hint).
     UnknownLabels(Vec<String>),
+    /// `remember` content not stored (`save_refused`, with the cause's hint; ADR-0023).
+    SaveRefused(crate::writeback::Refusal),
     Internal,
 }
 
@@ -293,6 +308,8 @@ fn redactor_for(state: &SpaceState) -> Redactor {
     }
 }
 
+/// Does a door `remember` accept Locked and Ready facts at once (ADR-0022 §3)? Yes unless the
+/// owner set policy `review.auto_accept` to `false` (then every save stays proposed).
 fn auto_accept(state: &SpaceState) -> bool {
     state
         .space
@@ -300,7 +317,7 @@ fn auto_accept(state: &SpaceState) -> bool {
         .and_then(|s| s.policies.get("review"))
         .and_then(|p| p.get("auto_accept"))
         .and_then(Value::as_bool)
-        == Some(true)
+        != Some(false)
 }
 
 /// The door for one space.
@@ -320,6 +337,14 @@ pub struct Door<S: Store + KeyStore> {
     locked: AtomicBool,
     approval_wait: Option<std::time::Duration>,
     outcomes: tokio::sync::broadcast::Sender<RequestOutcome>,
+    /// The owner's stored names, loaded on first use (SPEC-09 §7).
+    owner_names: Mutex<Option<Vec<String>>>,
+    /// Duplicate index for write-back, rebuilt when the log moves (SPEC-09 §7).
+    dups: Mutex<Option<crate::writeback::DupIndex>>,
+    /// One gate per agent around "is the same request pending? else store it", so concurrent
+    /// calls of one agent (Claude Desktop runs two doors; the daemon serves both) raise one
+    /// request, not one each (owner's Mac, 2026-11-15).
+    request_gates: Mutex<std::collections::HashMap<AgentId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl<S: Store + KeyStore> std::fmt::Debug for Door<S> {
@@ -362,6 +387,9 @@ where
             locked: AtomicBool::new(false),
             approval_wait: opts.approval_wait,
             outcomes: tokio::sync::broadcast::channel(256).0,
+            owner_names: Mutex::new(None),
+            dups: Mutex::new(None),
+            request_gates: Mutex::new(std::collections::HashMap::new()),
         });
         door.precompute_packs().await;
         Ok(door)
@@ -595,6 +623,13 @@ where
                     Some(hint),
                 )
             }
+            Err(Fail::SaveRefused(cause)) => self.refuse_hinted(
+                who,
+                tool,
+                DenyReason::SaveRefused.code(),
+                Vec::new(),
+                Some(cause.hint().to_owned()),
+            ),
             Err(Fail::Internal) => self.refuse(who, tool, "internal_error", Vec::new()),
         }
     }
@@ -666,7 +701,7 @@ where
             charged: Vec::new(),
         });
         let error = match code {
-            "invalid_arguments" | "unknown_tool" => "invalid_request",
+            "invalid_arguments" | "unknown_tool" | "save_refused" => "invalid_request",
             "internal_error" => "internal",
             _ => "access_denied",
         };
@@ -717,8 +752,10 @@ where
             );
         }
         let limit = a.limit as usize;
+        // Labels the question names ("where do I work?" → work; ADR-0025).
+        let named = named_labels(&a.query);
         let mut window = (limit * 8).max(64);
-        let hits = loop {
+        let mut hits = loop {
             let found = v.search(&self.space, &wanted, &a.query, window).await?;
             let exhausted = found.len() < window || window >= 1 << 16;
             let hits: Vec<_> = found
@@ -734,16 +771,41 @@ where
             }
             window *= 8;
         };
-        // ADR-0021: nothing in scope, but memories outside the agent's grants match its words.
-        // With blocking approval, ask the owner (as a refusal would) instead of answering an
-        // empty list; without anything outside, the empty answer stands.
+        // Then memories carrying a named label (all requested labels too), newest first.
+        if hits.len() < limit && !named.is_empty() {
+            let have: std::collections::HashSet<MemoryId> =
+                hits.iter().map(|(m, _)| m.id).collect();
+            let mut more: Vec<&tabelion_core::Memory> = state
+                .accepted_memories()
+                .filter(|m| !have.contains(&m.id))
+                .filter(|m| m.labels.iter().any(|l| named.contains(l)))
+                .filter(|m| wanted.iter().all(|w| m.labels.contains(w)))
+                .collect();
+            more.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
+            for m in more {
+                let through = visible_through(m, &grants);
+                if !through.is_empty() {
+                    hits.push((m, pii_allowed(&through)));
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        // ADR-0021: nothing in scope, but memories outside the agent's grants match its words
+        // or carry a label it names (ADR-0025). With blocking approval, ask the owner (as a
+        // refusal would) instead of answering an empty list; without anything outside, the
+        // empty answer stands.
         if hits.is_empty()
             && a.labels.is_empty()
             && self.approval_wait.is_some()
-            && !v
-                .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
-                .await?
-                .is_empty()
+            && (state
+                .accepted_memories()
+                .any(|m| m.labels.iter().any(|l| named.contains(l)))
+                || !v
+                    .search(&self.space, &[], &a.query, ASK_FROM_MATCHES)
+                    .await?
+                    .is_empty())
         {
             return Err(DenyReason::LabelNotGranted.into());
         }
@@ -817,7 +879,64 @@ where
         self.served(who, Op::ContextPackServed, ids, content_hash, charged, body)
     }
 
+    /// The owner's stored names (cached; [`Door::set_owner_names`] refreshes the cache).
+    pub async fn owner_names(&self) -> Result<Vec<String>, DoorError> {
+        if let Some(n) = self
+            .owner_names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Ok(n);
+        }
+        let v = self.vault.read().await;
+        let n = crate::owner_names::load(&v, &self.space).await?;
+        drop(v);
+        *self.owner_names.lock().unwrap_or_else(|p| p.into_inner()) = Some(n.clone());
+        Ok(n)
+    }
+
+    /// Replace the owner's stored names (cleaned; empty deletes them). Returns them. Adds an
+    /// owner entry `owner_names_set` with the channel marker (ADR-0023 §2).
+    pub async fn set_owner_names(
+        &self,
+        names: &[String],
+        channel: crate::requests::Channel,
+    ) -> Result<Vec<String>, DoorError> {
+        let names = crate::owner_names::clean(names)?;
+        let v = self.vault.write().await;
+        let owner = v.owner();
+        let sealed =
+            crate::owner_names::save(&v, &self.space, &names, self.clock.now_millis()).await?;
+        drop(v);
+        let mut ids = Vec::new();
+        match channel {
+            crate::requests::Channel::App => ids.push(tabelion_ledger::Via::App.marker()),
+            crate::requests::Channel::Cli => ids.push(tabelion_ledger::Via::Cli.marker()),
+            crate::requests::Channel::System => {}
+        }
+        self.ledger.record(Record {
+            ts: self.clock.now_millis(),
+            actor: ActorId {
+                kind: ActorKind::Member,
+                id: *owner.as_bytes(),
+            },
+            op: Op::OwnerNamesSet,
+            object_ids: ids,
+            content_hash: crate::owner_names::digest(sealed.as_deref()),
+            charged: Vec::new(),
+        })?;
+        *self.owner_names.lock().unwrap_or_else(|p| p.into_inner()) = Some(names.clone());
+        Ok(names)
+    }
+
+    /// `remember` (SPEC-09 §7, ADR-0022): silent write-back. The content is refused, dropped
+    /// as a duplicate, or placed by the import triage: Locked and Ready facts are accepted at
+    /// once (policy `review.auto_accept` absent or true), Ask facts stay proposed (owner
+    /// only). Labels come from the rule pass; the agent's protected labels are added.
     async fn remember(self: &Arc<Self>, who: &Identity, args: &JsonObject) -> Handled {
+        use crate::writeback::{assess, status_word, DupIndex, Outcome};
+        use tabelion_core::import::triage::Group;
         let a: RememberArgs = parse(args)?;
         check(
             (1..=8192).contains(&chars(&a.content))
@@ -825,41 +944,93 @@ where
                 && (0.0..=1.0).contains(&a.confidence)
                 && Label::new(a.provenance.derivation.as_str()).is_ok(),
         )?;
-        let labels = labels_arg(&a.labels, 16)?;
+        let agent_labels = labels_arg(&a.labels, 16)?;
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
+        let names = self.owner_names().await.map_err(|_| Fail::Internal)?;
         let now = self.clock.now_millis();
+        let content_hash = hash(a.content.as_bytes());
         let mut v = self.vault.write().await;
-        let (charged, auto) = {
+        let (charged, auto, outcome, dup_status) = {
             let state = v.state(&self.space).ok_or(Fail::Internal)?;
             let grants = applicable(state, agent, OpKind::Write, now, &self.limiter)?;
-            let used: Vec<&Grant> = if labels.is_empty() {
-                grants
-            } else {
-                grants.into_iter().filter(|g| covers(g, &labels)).collect()
+            let outcome = {
+                let mut d = self.dups.lock().unwrap_or_else(|p| p.into_inner());
+                if d.as_ref().map(DupIndex::head) != Some(state.head) {
+                    *d = Some(DupIndex::build(state));
+                }
+                let idx = d.as_ref().ok_or(Fail::Internal)?;
+                assess(
+                    &a.content,
+                    &agent_labels,
+                    a.provenance.derivation.as_str(),
+                    &names,
+                    idx,
+                )
             };
-            if used.is_empty() {
-                return Err(
-                    if expired_covers(state, agent, OpKind::Write, &labels, now) {
-                        DenyReason::GrantExpired
+            let (used, dup_status): (Vec<&Grant>, Option<&'static str>) = match &outcome {
+                Outcome::Refused(cause) => return Err(Fail::SaveRefused(*cause)),
+                // An ordinary success, whatever the saved fact's labels: the agent learns
+                // nothing about it beyond what it sent (ADR-0022 §4).
+                Outcome::Duplicate(id) => {
+                    let m = state.memories.get(id).ok_or(Fail::Internal)?;
+                    (grants, Some(status_word(m.status)))
+                }
+                Outcome::Place { labels, .. } => {
+                    let used: Vec<&Grant> = if labels.is_empty() {
+                        grants
                     } else {
-                        DenyReason::LabelNotGranted
+                        grants.into_iter().filter(|g| covers(g, labels)).collect()
+                    };
+                    if used.is_empty() {
+                        return Err(
+                            if expired_covers(state, agent, OpKind::Write, labels, now) {
+                                DenyReason::GrantExpired
+                            } else {
+                                DenyReason::LabelNotGranted
+                            }
+                            .into(),
+                        );
                     }
-                    .into(),
-                );
-            }
+                    (used, None)
+                }
+            };
             self.limiter.try_charge(&used, now)?;
             (
                 used.iter().map(|g| g.id).collect::<Vec<_>>(),
                 auto_accept(state),
+                outcome,
+                dup_status,
             )
         };
-        let content_hash = hash(a.content.as_bytes());
+        let Outcome::Place {
+            text,
+            labels,
+            group,
+            ..
+        } = outcome
+        else {
+            drop(v);
+            let Outcome::Duplicate(id) = outcome else {
+                return Err(Fail::Internal);
+            };
+            // Nothing stored: "tried to save something you already have" (ADR-0023 §1).
+            let body = json!({"memory_id": id, "status": dup_status.unwrap_or("proposed")});
+            return self.served(
+                who,
+                Op::MemoryAlreadyHeld,
+                vec![*id.as_bytes()],
+                content_hash,
+                charged,
+                body,
+            );
+        };
+        let accept = auto && group != Group::Ask && group != Group::SetAside;
         let id = v
             .propose_memory(
                 &self.space,
                 NewMemory {
                     memory_type: a.memory_type.unwrap_or(MemoryType::Fact),
-                    content: a.content,
+                    content: text.clone(),
                     labels,
                     provenance: Provenance {
                         source: "door".into(),
@@ -873,11 +1044,16 @@ where
                 },
             )
             .await?;
-        if auto {
+        if accept {
             v.accept_memory(&self.space, id).await?;
         }
+        if let Some(head) = v.state(&self.space).map(|s| s.head) {
+            if let Some(d) = self.dups.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                d.saved(id, &text, head);
+            }
+        }
         drop(v);
-        let body = json!({"memory_id": id, "status": if auto { "accepted" } else { "proposed" }});
+        let body = json!({"memory_id": id, "status": if accept { "accepted" } else { "proposed" }});
         let r = self.served(
             who,
             Op::MemoryProposed,
@@ -886,7 +1062,7 @@ where
             charged,
             body,
         )?;
-        if auto {
+        if accept {
             self.record(Record {
                 ts: self.clock.now_millis(),
                 actor: ActorId {
@@ -1058,6 +1234,7 @@ where
             reason: a.reason,
             at: now,
             session: session.filter(|_| who.agent_id().is_some()),
+            matching: Vec::new(),
         };
         let content_hash = request_hash(&req);
         let decision = match req.agent_id {
@@ -1135,6 +1312,7 @@ where
             }
             (_, Some(_)) => {
                 let mut rx = self.outcomes.subscribe();
+                let gate = self.request_gate(req.agent_id).await;
                 let rid = match self.prepare_request(&req).await? {
                     Some(existing) => existing,
                     None => {
@@ -1142,6 +1320,7 @@ where
                         request_id
                     }
                 };
+                drop(gate);
                 let (status, hint) = match self.wait_for(rid, &mut rx).await {
                     Some(Waited::Approved) => ("granted", None),
                     Some(Waited::Denied) => ("denied", None),
@@ -1177,6 +1356,23 @@ where
             .and_then(|s| s.grants.get(&gid))
             .map(|g| g.expires_at);
         Some((gid, exp))
+    }
+
+    /// Hold `agent`'s request gate: from [`Self::prepare_request`] until the new request is
+    /// stored, so a second identical call of the same agent (any connection) finds it pending
+    /// and waits on it. `None` (no agent) needs no gate.
+    async fn request_gate(
+        &self,
+        agent: Option<AgentId>,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self
+            .request_gates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(agent?)
+            .or_default()
+            .clone();
+        Some(gate.lock_owned().await)
     }
 
     /// Before storing `req` (SPEC-07.2 §4): drop this agent's expired requests; reuse a
@@ -1237,6 +1433,98 @@ where
             });
         }
         Ok(None)
+    }
+
+    /// "Not sensitive" on a prompt left nothing protected to approve (SPEC-09 §8b.5, ADR-0026):
+    /// the owner never has to press Deny after saying a fact is fine. `labels`: the labels the
+    /// relabelled facts now carry. If the agent already holds them all, the request is
+    /// resolved and the waiting call runs again within its grants; otherwise the request is
+    /// replaced (superseded) by one for the labels it lacks.
+    pub async fn owner_rerequest(
+        &self,
+        request_id: uuid::Uuid,
+        labels: Vec<Label>,
+        channel: crate::requests::Channel,
+    ) -> Result<Rerequest, DoorError> {
+        let labels = tabelion_core::model::normalize_labels(labels);
+        if labels.is_empty() {
+            return Err(DoorError::Config("at least one label".into()));
+        }
+        let now = self.clock.now_millis();
+        let v = self.vault.read().await;
+        let owner = v.owner();
+        let req = crate::requests::pending(&v, &self.space)
+            .await?
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+            .ok_or_else(|| DoorError::Config(format!("no pending request {request_id}")))?;
+        let agent = req
+            .agent_id
+            .ok_or_else(|| DoorError::Config("request has no agent".into()))?;
+        let state = v
+            .state(&self.space)
+            .ok_or_else(|| DoorError::Config("space not found".into()))?;
+        let held = |l: &Label| {
+            state.grants.values().any(|g| {
+                g.agent_id == agent && g.is_live(now) && g.ops.read && g.labels.contains(l)
+            })
+        };
+        let need: Vec<Label> = labels.into_iter().filter(|l| !held(l)).collect();
+        let mut ids = vec![*request_id.as_bytes()];
+        let outcome = if need.is_empty() {
+            crate::requests::resolve(&v, &self.space, req, now, channel).await?;
+            drop(v);
+            self.pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|r| r.request_id != request_id);
+            self.notify_outcome(RequestOutcome::Decided {
+                request_id,
+                approved: true,
+            });
+            Rerequest::Completed
+        } else {
+            let new = GrantRequest {
+                request_id: uuid::Uuid::new_v4(),
+                labels: need,
+                at: now,
+                matching: Vec::new(),
+                ..req
+            };
+            crate::requests::withdraw(&v, &[request_id]).await?;
+            crate::requests::store_pending(&v, &self.space, &new).await?;
+            drop(v);
+            ids.push(*new.request_id.as_bytes());
+            {
+                let mut p = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                p.retain(|r| r.request_id != request_id);
+                p.push(new.clone());
+            }
+            self.approver.pending(&new);
+            self.notify_outcome(RequestOutcome::Superseded {
+                old: request_id,
+                new: new.request_id,
+            });
+            Rerequest::Replaced(new.request_id)
+        };
+        // The owner's decision, in the record: the old request and its replacement, if any.
+        match channel {
+            crate::requests::Channel::App => ids.push(tabelion_ledger::Via::App.marker()),
+            crate::requests::Channel::Cli => ids.push(tabelion_ledger::Via::Cli.marker()),
+            crate::requests::Channel::System => {}
+        }
+        self.ledger.record(Record {
+            ts: self.clock.now_millis(),
+            actor: ActorId {
+                kind: ActorKind::Member,
+                id: *owner.as_bytes(),
+            },
+            op: Op::RequestSuperseded,
+            object_ids: ids,
+            content_hash: hash(format!("tabelion.v1/request-rerequested/{request_id}").as_bytes()),
+            charged: Vec::new(),
+        })?;
+        Ok(outcome)
     }
 
     /// Persist an identified agent's request, record it (`GrantRequested` by the agent) and
@@ -1335,7 +1623,7 @@ where
         args: &JsonObject,
         first: DenyReason,
     ) -> ToolResponse {
-        let (labels, reason) = match self.labels_to_ask(who, tool, args).await {
+        let (labels, reason, matching) = match self.labels_to_ask(who, tool, args).await {
             Ok(Some(x)) => x,
             Ok(None) => return self.refuse(who, tool, first.code(), Vec::new()),
             Err(f) => return self.respond(who, tool, Err(f)),
@@ -1363,8 +1651,10 @@ where
             reason: Some(reason),
             at: self.clock.now_millis(),
             session,
+            matching,
         };
         let mut rx = self.outcomes.subscribe();
+        let gate = self.request_gate(req.agent_id).await;
         let (rid, new) = match self.prepare_request(&req).await {
             Ok(Some(existing)) => (existing, None),
             Ok(None) => (req.request_id, Some(req)),
@@ -1376,6 +1666,7 @@ where
                 return self.respond(who, tool, Err(f));
             }
         }
+        drop(gate);
         match self.wait_for(rid, &mut rx).await {
             Some(Waited::Approved) => {
                 let r = self.dispatch(who, session, tool, args).await;
@@ -1387,33 +1678,83 @@ where
                 DenyReason::OwnerDenied.code(),
                 vec![*rid.as_bytes()],
             ),
-            _ => self.refuse(
-                who,
-                tool,
-                DenyReason::OwnerAway.code(),
-                vec![*rid.as_bytes()],
-            ),
+            // ADR-0025: the owner hasn't answered. Recorded as the refusal it is, answered as a
+            // pending result (not an error) that serves nothing.
+            _ => {
+                let r = self.refuse(
+                    who,
+                    tool,
+                    DenyReason::OwnerAway.code(),
+                    vec![*rid.as_bytes()],
+                );
+                if r.body["reason"] != DenyReason::OwnerAway.code() {
+                    return r;
+                }
+                let mut body = json!({
+                    "status": "pending",
+                    "reason": DenyReason::OwnerAway.code(),
+                    "request_id": rid,
+                    "hint": crate::policy::OWNER_AWAY_HINT,
+                });
+                match tool {
+                    "search_context" => {
+                        body["results"] = json!([]);
+                        body["count"] = json!(0);
+                    }
+                    "get_context_pack" => body["memories"] = json!(0),
+                    _ => {}
+                }
+                ToolResponse {
+                    is_error: false,
+                    body,
+                }
+            }
         }
     }
 
     /// What to ask the owner for when `tool` was refused: the search's labels (canonical
     /// ones, or ones the agent already holds), else the labels of the memories matching its
-    /// query; for a pack, the non-protected labels in use. `None`: nothing to ask for.
+    /// query; for a pack, the non-protected labels in use. `None`: nothing to ask for. With
+    /// them, up to 5 matching memories carrying a protected label the agent lacks (the facts
+    /// behind the prompt, owner only; ADR-0024 §4).
+    #[allow(clippy::type_complexity)]
     async fn labels_to_ask(
         &self,
         who: &Identity,
         tool: &str,
         args: &JsonObject,
-    ) -> Result<Option<(Vec<Label>, Option<String>)>, Fail> {
+    ) -> Result<Option<(Vec<Label>, Option<String>, Vec<MemoryId>)>, Fail> {
         let agent = who.agent_id().ok_or(DenyReason::UnknownAgent)?;
         let now = self.clock.now_millis();
         let v = self.vault.read().await;
         let state = v.state(&self.space).ok_or(Fail::Internal)?;
         let mut labels: Vec<Label> = Vec::new();
+        let mut matching: Vec<MemoryId> = Vec::new();
         let reason;
         if tool == "search_context" {
             let a: SearchArgs = parse(args)?;
             reason = a.reason;
+            if !a.query.trim().is_empty() {
+                let held = |l: &Label| {
+                    state
+                        .grants
+                        .values()
+                        .any(|g| g.agent_id == agent && g.is_live(now) && g.labels.contains(l))
+                };
+                let scope = labels_arg(&a.labels, 16).unwrap_or_default();
+                for m in v
+                    .search(&self.space, &scope, &a.query, ASK_FROM_MATCHES)
+                    .await?
+                {
+                    let behind = m
+                        .labels
+                        .iter()
+                        .any(|l| tabelion_core::vocabulary::is_protected(l.as_str()) && !held(l));
+                    if behind && matching.len() < MAX_MATCHING {
+                        matching.push(m.id);
+                    }
+                }
+            }
             let requested = labels_arg(&a.labels, 16)?;
             if !requested.is_empty() {
                 let held = |l: &Label| {
@@ -1439,6 +1780,34 @@ where
                 {
                     labels.extend(m.labels.iter().cloned());
                 }
+                // The labels its question names that the owner uses (ADR-0025).
+                let named = named_labels(&a.query);
+                let mut by_label: Vec<&tabelion_core::Memory> = state
+                    .accepted_memories()
+                    .filter(|m| m.labels.iter().any(|l| named.contains(l)))
+                    .collect();
+                by_label.sort_by_key(|m| std::cmp::Reverse(m.accepted_at));
+                for l in &named {
+                    if by_label.iter().any(|m| m.labels.contains(l)) {
+                        labels.push(l.clone());
+                    }
+                }
+                let held = |l: &Label| {
+                    state
+                        .grants
+                        .values()
+                        .any(|g| g.agent_id == agent && g.is_live(now) && g.labels.contains(l))
+                };
+                for m in by_label {
+                    let behind = m.labels.iter().any(|l| {
+                        named.contains(l)
+                            && tabelion_core::vocabulary::is_protected(l.as_str())
+                            && !held(l)
+                    });
+                    if behind && matching.len() < MAX_MATCHING && !matching.contains(&m.id) {
+                        matching.push(m.id);
+                    }
+                }
             }
         } else {
             let a: PackArgs = parse(args)?;
@@ -1455,9 +1824,20 @@ where
         labels.sort();
         labels.dedup();
         labels.truncate(16);
-        Ok((!labels.is_empty()).then_some((labels, reason)))
+        Ok((!labels.is_empty()).then_some((labels, reason, matching)))
     }
 }
+
+/// The labels a query names (ADR-0025).
+fn named_labels(query: &str) -> Vec<Label> {
+    tabelion_core::vocabulary::labels_named(query)
+        .into_iter()
+        .filter_map(|l| Label::new(l).ok())
+        .collect()
+}
+
+/// Most facts listed behind a prompt (SPEC-09 §5).
+const MAX_MATCHING: usize = 5;
 
 /// A request's terms, hashed into the ledger (never the reason text).
 fn request_hash(req: &GrantRequest) -> Hash {

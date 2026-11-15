@@ -140,11 +140,20 @@ impl DoorBinary {
     }
 }
 
-/// Choose the door binary: `me` if it is signed, else the first signed candidate (the app's
-/// CLI), else `me`. `sig` is injected for tests.
+/// Is `p` the CLI bundled inside a `Tabelion.app` (`…/Tabelion.app/Contents/MacOS/tabelion`)?
+pub fn is_bundled(p: &Path) -> bool {
+    p.ends_with("Contents/MacOS/tabelion")
+        && p.components().any(|c| c.as_os_str() == "Tabelion.app")
+}
+
+/// Choose the door binary. A client config must launch the CLI of the installed app, which an
+/// app update replaces in place and which always matches the app's daemon, never a `cargo
+/// install`ed copy that drifts from it (owner's Mac, 2026-11-15). So: `me` when it is itself a
+/// signed app CLI; else the first signed candidate (an installed app's CLI); else `me` (signed
+/// or not: no app installed). `sig` is injected for tests.
 pub fn choose(me: &Path, candidates: &[PathBuf], sig: impl Fn(&Path) -> Signature) -> DoorBinary {
     let mine = sig(me);
-    if mine.is_stable() {
+    if mine.is_stable() && is_bundled(me) {
         return DoorBinary::ThisSigned(me.to_path_buf());
     }
     for c in candidates {
@@ -154,6 +163,9 @@ pub fn choose(me: &Path, candidates: &[PathBuf], sig: impl Fn(&Path) -> Signatur
                 instead_of: me.to_path_buf(),
             };
         }
+    }
+    if mine.is_stable() {
+        return DoorBinary::ThisSigned(me.to_path_buf());
     }
     DoorBinary::ThisUnsigned(me.to_path_buf(), mine)
 }
@@ -208,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn prefers_a_signed_binary_for_client_configs() {
+    fn client_configs_launch_the_installed_apps_cli_not_a_cargo_one() {
         let me = PathBuf::from("/u/.cargo/bin/tabelion");
         let app = PathBuf::from("/Applications/Tabelion.app/Contents/MacOS/tabelion");
         let signed = |p: &Path| {
@@ -225,11 +237,22 @@ mod tests {
                 instead_of: me.clone()
             }
         );
-        // A signed `me` wins over everything.
+        // A signed cargo `me` still gives way to the installed app's CLI.
         let all = |_: &Path| parse(true, DEV_ID);
         assert_eq!(
             choose(&me, std::slice::from_ref(&app), all),
-            DoorBinary::ThisSigned(me.clone())
+            DoorBinary::Signed {
+                path: app.clone(),
+                instead_of: me.clone()
+            }
+        );
+        // No app installed: a signed `me`.
+        assert_eq!(choose(&me, &[], all), DoorBinary::ThisSigned(me.clone()));
+        // The app's own CLI (another copy, e.g. ~/Applications) is itself.
+        let other = PathBuf::from("/Users/u/Applications/Tabelion.app/Contents/MacOS/tabelion");
+        assert_eq!(
+            choose(&other, std::slice::from_ref(&app), all),
+            DoorBinary::ThisSigned(other.clone())
         );
         // Nothing signed anywhere: this binary, with what it is.
         let none = |_: &Path| Signature::Unsigned;

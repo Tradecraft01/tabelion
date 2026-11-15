@@ -210,8 +210,11 @@ impl Client {
     }
 
     /// Wait for the door process to exit (after the daemon went away); returns success.
+    /// Reads its stdout to the end first: unread answers to a pipelined burst can fill the
+    /// pipe (64 KB on Linux), and a door blocked writing never exits.
     pub fn wait_exit(mut self) -> bool {
         drop(self.child.stdin.take());
+        std::io::copy(&mut self.out, &mut std::io::sink()).expect("drain stdout");
         self.child.wait().expect("wait").success()
     }
 

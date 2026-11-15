@@ -7,6 +7,11 @@
 //! (`pii > health > finance > family > contact > other`). The data is unlocked once and one
 //! owner connection carries every decision.
 //!
+//! A proposal that likely duplicates or conflicts with another memory gets three more keys
+//! (SPEC-09 §7b.1): **o** keep the old one (the new one is rejected), **p** replace it, **b**
+//! keep both (accept). Enter takes the default: replace for an update that adds information,
+//! keep the old one otherwise.
+//!
 //! `tabelion review session` does the same off a terminal, reading keys from stdin (whitespace
 //! between keys is ignored; after `l` or `t o` the next line is the labels or the name).
 
@@ -17,7 +22,7 @@ use anyhow::Result;
 use serde_json::json;
 use tabelion_core::import::attribution::Tag;
 use tabelion_core::import::sensitivity::{group_of, group_rank};
-use tabelion_core::import::Likely;
+use tabelion_core::import::{adds_content, Likely};
 use tabelion_core::{Label, MemoryId, MemoryStatus};
 
 use crate::args::{parse_labels, Args};
@@ -47,8 +52,14 @@ pub enum Key {
     Quit,
     /// `?` or `h`.
     Help,
-    /// Enter: the default action (skip, for a likely duplicate or a conflict).
+    /// Enter: the default action (for a likely duplicate or a conflict).
     Enter,
+    /// `o`: keep the old one (reject this one).
+    KeepOld,
+    /// `p`: replace the old one with this one.
+    Replace,
+    /// `b`: keep both (accept this one).
+    Both,
     /// Anything else.
     Other,
 }
@@ -66,6 +77,9 @@ pub fn key_of(b: u8) -> Key {
         b'q' | b'Q' | 0x03 | 0x04 | 0x1b => Key::Quit,
         b'?' | b'h' | b'H' => Key::Help,
         b'\r' | b'\n' => Key::Enter,
+        b'o' | b'O' => Key::KeepOld,
+        b'p' | b'P' => Key::Replace,
+        b'b' | b'B' => Key::Both,
         _ => Key::Other,
     }
 }
@@ -83,7 +97,7 @@ struct Item {
     origin: Option<String>,
     confidence: f32,
     /// Likely duplicate of, or conflict with, another memory (SPEC-08 §5).
-    dup: Option<(Likely, String)>,
+    dup: Option<(Likely, crate::review::Other)>,
     done: bool,
 }
 
@@ -121,11 +135,11 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
         let st = v
             .state(&crate::unlock::space(&cfg, &v))
             .ok_or_else(|| anyhow::anyhow!("space not found"))?;
-        let accepted: Vec<(String, &str)> = st
+        let accepted: Vec<(MemoryId, &str)> = st
             .memories
             .values()
             .filter(|m| m.status == MemoryStatus::Accepted)
-            .filter_map(|m| Some((short(&m.id), m.content.as_deref()?)))
+            .filter_map(|m| Some((m.id, m.content.as_deref()?)))
             .collect();
         let waiting = crate::review::pending(st);
         let mut flags = crate::review::likely_flags(&accepted, &waiting);
@@ -164,6 +178,11 @@ pub async fn session(dir: &Path, a: &Args, max_pos: usize) -> Result<()> {
     let mut owner = Owner::open(dir).await?;
     let mut input = stdin_input();
     run(&mut items, &mut owner, input.as_mut()).await
+}
+
+/// A likely duplicate that adds information: the default is to replace the old one.
+fn update(it: &Item) -> bool {
+    matches!(&it.dup, Some((Likely::Duplicate, o)) if adds_content(&it.text, &o.text))
 }
 
 fn flush() -> Result<()> {
@@ -214,19 +233,27 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
             it.confidence,
             match &it.dup {
                 None => String::new(),
-                Some((Likely::Duplicate, id)) =>
-                    format!("  {}", yellow(&format!("likely duplicate of {id}"))),
-                Some((Likely::Conflict, id)) =>
-                    format!("  {}", yellow(&format!("conflicts with {id}"))),
+                Some((Likely::Duplicate, o)) if update(it) =>
+                    format!("  {}", yellow(&format!("updates {}", short(&o.id)))),
+                Some((Likely::Duplicate, o)) => format!(
+                    "  {}",
+                    yellow(&format!("likely duplicate of {}", short(&o.id)))
+                ),
+                Some((Likely::Conflict, o)) =>
+                    format!("  {}", yellow(&format!("conflicts with {}", short(&o.id)))),
             }
         );
         println!("  {}", clean(&it.text));
+        if let Some((_, o)) = &it.dup {
+            println!("  {} {}", dim("before:"), clean(&o.text));
+        }
         print!(
             "{} ",
-            dim(if it.dup.is_some() {
-                "[a/r/l/A/R/t/S/q] (Enter skips)"
-            } else {
-                "[a/r/l/A/R/t/s/q]"
+            dim(match &it.dup {
+                Some(_) if update(it) =>
+                    "o keep old · p replace (Enter) · b keep both · [a/r/l/s/q]",
+                Some(_) => "o keep old (Enter) · p replace · b keep both · [a/r/l/s/q]",
+                None => "[a/r/l/A/R/t/s/q]",
             })
         );
         flush()?;
@@ -394,12 +421,55 @@ async fn run(items: &mut [Item], owner: &mut Owner, input: &mut dyn Input) -> Re
                 println!("q");
                 break;
             }
-            Key::Enter if items[i].dup.is_some() => {
-                t.skipped += 1;
-                println!("skipped");
+            k @ (Key::Enter | Key::KeepOld | Key::Replace | Key::Both)
+                if items[i].dup.is_some() =>
+            {
+                let choice = match k {
+                    Key::Enter if update(&items[i]) => Key::Replace,
+                    Key::Enter => Key::KeepOld,
+                    k => k,
+                };
+                let done = match choice {
+                    Key::Replace => {
+                        let old = items[i].dup.as_ref().map(|(_, o)| o.id);
+                        match owner
+                            .call(json!({"op": "replace", "memory_id": items[i].id, "old_id": old}))
+                            .await
+                        {
+                            Ok(_) => {
+                                t.accepted += 1;
+                                println!("{}", green("replaced the old one"));
+                                true
+                            }
+                            Err(e) => {
+                                println!("{} {e:#}", yellow("not done:"));
+                                false
+                            }
+                        }
+                    }
+                    Key::Both => {
+                        let ok = decide(owner, &items[i], true, None).await;
+                        if ok {
+                            t.accepted += 1;
+                            println!("{}", green("kept both"));
+                        }
+                        ok
+                    }
+                    _ => {
+                        let ok = decide(owner, &items[i], false, None).await;
+                        if ok {
+                            t.rejected += 1;
+                            println!("{}", yellow("kept the old one (this one rejected)"));
+                        }
+                        ok
+                    }
+                };
+                items[i].done = done;
                 i += 1;
             }
-            Key::Help | Key::Other | Key::Enter => println!("{}", dim(KEYS)),
+            Key::Help | Key::Other | Key::Enter | Key::KeepOld | Key::Replace | Key::Both => {
+                println!("{}", dim(KEYS))
+            }
         }
     }
     let left = items.iter().filter(|x| !x.done).count();

@@ -27,6 +27,30 @@ fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// The app's LaunchAgent (`apps/desktop/src/login.rs`) and the marker its second launch leaves
+/// when the app is started twice at login (`apps/desktop/src/instance.rs`, `TWIN_MARKER`).
+const LOGIN_AGENT: &str = "Library/LaunchAgents/org.tabelion.desktop.plist";
+const LOGIN_TWIN: &str = "login-twin";
+
+/// Start at login (macOS): on or off, and whether something besides the LaunchAgent also starts
+/// Tabelion. Read from files only: nothing scripted, no permission asked (NEVER-BREAK §13).
+fn login_status(r: &Report, dir: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Ok(h) = crate::args::home() else { return };
+    let on = h.join(LOGIN_AGENT).is_file();
+    let twin = dir.join(LOGIN_TWIN).is_file();
+    match (on, twin) {
+        (true, true) => r.warn(
+            "start at login: Tabelion is also in macOS Login Items (started twice at login). \
+             Remove it in System Settings → General → Login Items & Extensions, under Open at Login",
+        ),
+        (true, false) => r.ok("start at login: on (LaunchAgent org.tabelion.desktop)"),
+        (false, _) => r.skip("start at login: off (Tabelion → Settings → Open Tabelion at login)"),
+    }
+}
+
 /// Check `$PATH` for this binary.
 pub fn on_path() -> (OnPath, PathBuf) {
     let me = std::env::current_exe()
@@ -186,11 +210,24 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
                 Ok(None) => r.ok("ledger: none yet (created when an agent first connects)"),
                 Err(e) => r.fail(&format!("ledger: {e}")),
             }
+            // SPEC-09 §6: the owner's corrections; the first number should stay 0.
+            match tabelion_door::corrections::load(&v, &space(&cfg, &v)).await {
+                Ok(c) => {
+                    let line = crate::dry_run::corrections_line(&c);
+                    if c.ready_to_sensitive > 0 {
+                        r.warn(&line);
+                    } else {
+                        r.ok(&line);
+                    }
+                }
+                Err(e) => r.warn(&format!("corrections: {e:#}")),
+            }
         }
         Err(e) => r.fail(&format!("cannot open your data: {e:#}")),
     }
 
     daemon_status(&mut r, dir).await;
+    login_status(&r, dir);
 
     let my_dir = canon(dir);
     for c in Client::ALL {
@@ -205,11 +242,7 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             r.skip(&format!(
                 "{}: not connected (tabelion agent add <name> --install {})",
                 c.name(),
-                if c == Client::Cursor {
-                    "cursor"
-                } else {
-                    "claude-desktop"
-                }
+                c.flag()
             ));
             continue;
         };
@@ -252,17 +285,13 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             ),
             Identity::Unknown => problems.push(format!(
                 "the key does not match agent {agent:?}; run `tabelion agent rekey {agent} --install {}`",
-                if c == Client::Cursor { "cursor" } else { "claude-desktop" }
+                c.flag()
             )),
         }
         if f.has_passphrase {
             problems.push("the entry contains TABELION_PASSPHRASE; remove it".into());
         }
-        let flag = if c == Client::Cursor {
-            "cursor"
-        } else {
-            "claude-desktop"
-        };
+        let flag = c.flag();
         if problems.is_empty() {
             let which = match f.command.as_deref() {
                 Some(cmd) if canon(Path::new(cmd)) != me => {
@@ -277,6 +306,19 @@ pub async fn doctor(dir: &Path, a: &Args) -> Result<()> {
             ));
         } else {
             r.fail(&format!("{}: {}", c.name(), problems.join("; ")));
+        }
+        // An installed app's CLI is what clients must launch (it matches the app's daemon and
+        // an update replaces it in place); anything else is repaired by `tabelion repoint`.
+        if let (Some(cmd), apps) = (f.command.as_deref(), signature::bundled_clis()) {
+            let cmd = canon(Path::new(cmd));
+            if !apps.is_empty() && !apps.iter().any(|a| canon(a) == cmd) {
+                r.warn(&format!(
+                    "{}: launches {}, not the app's {}. Fix: `tabelion repoint` (the app does it at start)",
+                    c.name(),
+                    tilde(&cmd),
+                    tilde(&apps[0])
+                ));
+            }
         }
         if let Some((cmd, sig)) = unsigned {
             r.warn(&format!(

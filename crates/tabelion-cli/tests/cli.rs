@@ -235,9 +235,16 @@ fn pending_lists_agent_proposals_and_forget_requests() {
         .expect("key");
     let tea = id_in_first_row(&e.ok(&["list"]));
     let mut door = Client::spawn(e.cmd(), Some(("cursor", &key)));
+    // Inferred: triaged to Ask, so it waits for review (SPEC-09 §7).
     let r = door.call(
         "remember",
-        json!({"content": "Likes oolong", "labels": ["food"], "provenance": {"derivation": "verbatim"}}),
+        json!({"content": "I drink oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "inferred"}}),
+    );
+    assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
+    // About someone else: kept for the owner, locked (owner's review of phase 1).
+    let r = door.call(
+        "remember",
+        json!({"content": "Laura drinks oolong tea every afternoon", "labels": ["food"], "provenance": {"derivation": "verbatim"}}),
     );
     assert_eq!(r["structuredContent"]["status"], "proposed", "{r}");
     let full_tea = e.ok(&["show", &tea]);
@@ -253,14 +260,14 @@ fn pending_lists_agent_proposals_and_forget_requests() {
 
     let p = e.ok(&["list", "--pending"]);
     assert!(
-        p.contains("door:cursor") && p.contains("new") && p.contains("Likes oolong"),
+        p.contains("door:cursor") && p.contains("new") && p.contains("I drink oolong"),
         "{p}"
     );
     assert!(
         p.contains("forget?") && p.contains("Prefers green tea"),
         "{p}"
     );
-    assert!(e.ok(&["list"]).contains("2 waiting for your review"));
+    assert!(e.ok(&["list"]).contains("3 waiting for your review"));
     assert!(e.ok(&["show", &tea]).contains("requested by cursor"));
     e.ok(&["forget", &tea, "--yes"]);
     assert!(!e.ok(&["list", "--pending"]).contains("green tea"));
@@ -578,4 +585,264 @@ fn uninstall_restores_a_config_that_had_no_mcp_servers_and_keeps_later_edits() {
     let after: Value =
         serde_json::from_str(&std::fs::read_to_string(e.cursor_config()).expect("r")).expect("j");
     assert_eq!(after, json!({"theme": "light"}));
+}
+
+// ---- SPEC-09 §7: silent write-back ----
+
+/// The save question is answered once at connect time: `--save` issues the save grant
+/// (write only, every canonical label, 10 years, 6 a minute); without a terminal or a flag the
+/// agent cannot save; `agent save` allows it later.
+#[test]
+fn saving_is_decided_once_when_the_agent_is_connected() {
+    let e = Env::new();
+    e.init();
+    let out = e.ok(&["agent", "add", "claude-desktop", "--print", "--save"]);
+    assert!(
+        out.contains("claude-desktop may save what it learns about you"),
+        "{out}"
+    );
+    let g = e.ok(&["grants", "--agent", "claude-desktop"]);
+    assert!(
+        g.contains("write") && g.contains("credentials") && g.contains("work"),
+        "{g}"
+    );
+    assert!(!g.contains("read"), "write only: {g}");
+
+    let out = e.ok(&["agent", "add", "cursor"]);
+    assert!(out.contains("cursor cannot save facts"), "{out}");
+    assert!(!e.ok(&["grants", "--agent", "cursor"]).contains("write"));
+    let out = e.ok(&["agent", "save", "cursor"]);
+    assert!(
+        out.contains("cursor may save what it learns about you"),
+        "{out}"
+    );
+    assert!(e.ok(&["grants", "--agent", "cursor"]).contains("write"));
+    e.fails(&["agent", "add", "x", "--save", "--no-save"], 2);
+}
+
+#[test]
+fn me_shows_sets_and_clears_the_owners_names() {
+    let e = Env::new();
+    e.init();
+    assert!(e.ok(&["me"]).contains("No names stored"));
+    let out = e.ok(&["me", "set", "Iker Pascual", "  Iker "]);
+    assert!(out.contains("Your names: 'Iker Pascual', 'Iker'."), "{out}");
+    assert!(e.ok(&["me"]).contains("'Iker Pascual'"));
+    assert!(e.ok(&["me", "clear"]).contains("No names stored"));
+    e.fails(&["me", "set"], 2);
+}
+
+/// SPEC-09 §11: connecting shows the instruction that makes the client ask Tabelion first;
+/// Claude Code gets it in ~/.claude/CLAUDE.md only with consent, between markers that
+/// `uninstall` removes, leaving the owner's own rules.
+#[test]
+fn the_setup_instruction_is_shown_and_written_for_claude_code_with_consent() {
+    let e = Env::new();
+    e.init();
+    for d in ["Library/Application Support/Claude", ".config/Claude"] {
+        std::fs::create_dir_all(e.home().join(d)).expect("client dir");
+    }
+    let out = e.ok(&[
+        "agent",
+        "add",
+        "desk",
+        "--install",
+        "claude-desktop",
+        "--no-save",
+    ]);
+    assert!(
+        out.contains("call Tabelion's search_context first") && out.contains("Settings → Profile"),
+        "{out}"
+    );
+    let rules = e.home().join(".claude/CLAUDE.md");
+    std::fs::create_dir_all(rules.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&rules, "# Mine\n\nBe brief.\n").expect("write");
+    // Off a terminal and without --rule, nothing is written.
+    let out = e.ok(&[
+        "agent",
+        "add",
+        "code",
+        "--install",
+        "claude-code",
+        "--no-save",
+    ]);
+    assert!(out.contains("Not written"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&rules).expect("r"),
+        "# Mine\n\nBe brief.\n"
+    );
+    let cfg = std::fs::read_to_string(e.home().join(".claude.json")).expect("claude.json");
+    assert!(cfg.contains("\"tabelion\""), "{cfg}");
+    let out = e.ok(&[
+        "agent",
+        "rekey",
+        "code",
+        "--install",
+        "claude-code",
+        "--rule",
+    ]);
+    assert!(out.contains("Added to"), "{out}");
+    let t = std::fs::read_to_string(&rules).expect("r");
+    assert!(
+        t.starts_with("# Mine\n\nBe brief.\n") && t.contains("tabelion:begin"),
+        "{t}"
+    );
+    let out = e.ok(&["uninstall", "claude-code"]);
+    assert!(out.contains("Removed Tabelion's instruction"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&rules).expect("r"),
+        "# Mine\n\nBe brief.\n"
+    );
+}
+
+/// SPEC-09 §8: the app's first run sets up through `init --json` (one JSON line with the
+/// recovery code); `rule` and `destroy` (§8b) for the app's connect step and uninstall.
+#[test]
+fn init_json_rule_and_destroy() {
+    let e = Env::new();
+    let out = e.ok(&["init", "--json"]);
+    let j: serde_json::Value = serde_json::from_str(out.trim()).expect("one json line");
+    assert_eq!(j["passphrase"], true);
+    assert_eq!(
+        j["recovery_code"]
+            .as_str()
+            .expect("words")
+            .split_whitespace()
+            .count(),
+        12
+    );
+    assert!(e.dir().join("keyfile.json").is_file());
+    // --keychain-only needs the Keychain, which tests turn off.
+    let other = Env::new();
+    other.fails(&["init", "--keychain-only"], 1);
+    assert!(!other.dir().join("keyfile.json").exists());
+
+    let rules = e.home().join(".claude/CLAUDE.md");
+    assert!(e.ok(&["rule", "add", "claude-code"]).contains("added"));
+    assert!(std::fs::read_to_string(&rules)
+        .expect("r")
+        .contains("search_context"));
+    assert!(e.ok(&["rule", "remove", "claude-code"]).contains("removed"));
+    e.fails(&["rule", "add", "cursor"], 1);
+
+    e.fails(&["destroy"], 2);
+    e.fails(&["destroy", "--confirm", "yes"], 2);
+    assert!(e.dir().exists(), "nothing erased without the word");
+    assert!(e
+        .ok(&["destroy", "--confirm", "destroy"])
+        .contains("Erased"));
+    assert!(!e.dir().exists());
+}
+
+/// A client entry written by another binary (a `cargo install`ed CLI, an app since moved) is
+/// pointed at the installed app's CLI: only `command` changes; the key, args, the other servers
+/// and the pre-install backup stay. An entry for another home is not touched.
+#[test]
+fn repoint_moves_entries_to_the_apps_cli_and_keeps_everything_else() {
+    let e = Env::new();
+    e.init();
+    let cfg = e.claude_config();
+    std::fs::create_dir_all(cfg.parent().expect("dir")).expect("claude dir");
+    std::fs::write(&cfg, EXISTING).expect("existing config");
+    e.ok(&[
+        "agent",
+        "add",
+        "claude-desktop",
+        "--install",
+        "claude-desktop",
+        "--no-save",
+    ]);
+    let before: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).expect("cfg")).expect("json");
+    let bak = std::fs::read_to_string(cfg.with_extension("json.bak")).expect("backup");
+
+    let app_cli = e
+        .tmp
+        .path()
+        .join("Applications/Tabelion.app/Contents/MacOS/tabelion");
+    std::fs::create_dir_all(app_cli.parent().expect("dir")).expect("app dir");
+    std::fs::copy(env!("CARGO_BIN_EXE_tabelion"), &app_cli).expect("app cli");
+    let repoint = |json: bool| {
+        let mut c = e.cmd();
+        c.env("TABELION_DOOR_BIN", &app_cli).arg("repoint");
+        if json {
+            c.arg("--json");
+        }
+        let o = c.output().expect("run");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).expect("utf8")
+    };
+    let out: Value = serde_json::from_str(repoint(true).trim()).expect("json out");
+    assert_eq!(out["changed"][0]["client"], "claude-desktop", "{out}");
+    assert_eq!(out["failed"], json!([]));
+
+    let after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).expect("cfg")).expect("json");
+    let (b, a) = (
+        &before["mcpServers"]["tabelion"],
+        &after["mcpServers"]["tabelion"],
+    );
+    assert_eq!(a["command"], app_cli.display().to_string());
+    assert_eq!(a["args"], b["args"], "args unchanged");
+    assert_eq!(a["env"], b["env"], "agent key unchanged");
+    assert_eq!(
+        after["mcpServers"]["filesystem"],
+        before["mcpServers"]["filesystem"]
+    );
+    assert_eq!(after["globalShortcut"], "Alt+Space");
+    assert_eq!(
+        std::fs::read_to_string(cfg.with_extension("json.bak")).expect("backup"),
+        bak,
+        "the original stays the backup"
+    );
+    assert!(repoint(false).contains("already launches"), "idempotent");
+
+    // The repointed door works: the config's command, with the test environment.
+    let (name, key) = installed_agent(&cfg);
+    let base = e.cmd();
+    let mut c = std::process::Command::new(a["command"].as_str().expect("command"));
+    c.env_clear().stdin(std::process::Stdio::null());
+    for (k, v) in base.get_envs() {
+        if let Some(v) = v {
+            c.env(k, v);
+        }
+    }
+    let mut door = Client::spawn(c, Some((&name, &key)));
+    door.call("search_context", json!({"query": "x"}));
+    door.close();
+
+    // Uninstall still restores the original.
+    assert!(e.ok(&["uninstall", "claude-desktop"]).contains("restored"));
+    assert_eq!(std::fs::read_to_string(&cfg).expect("restored"), EXISTING);
+
+    // An entry for another home is not ours to change.
+    let cursor = e.cursor_config();
+    std::fs::create_dir_all(cursor.parent().expect("dir")).expect("cursor dir");
+    let other = r#"{"mcpServers": {"tabelion": {"command": "/x/tabelion", "args": ["door", "--dir", "/elsewhere", "--agent", "a"]}}}"#;
+    std::fs::write(&cursor, other).expect("w");
+    repoint(true);
+    assert_eq!(std::fs::read_to_string(&cursor).expect("r"), other);
+}
+
+/// doctor says when Tabelion is started at login by something besides its LaunchAgent (the
+/// app leaves `login-twin` when that happens), from files only.
+#[test]
+fn doctor_reports_a_second_login_item() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let e = Env::new();
+    e.init();
+    assert!(e.ok(&["doctor"]).contains("start at login: off"));
+    let agents = e.home().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).expect("dir");
+    std::fs::write(agents.join("org.tabelion.desktop.plist"), "<plist/>").expect("plist");
+    let doc = e.ok(&["doctor"]);
+    assert!(doc.contains("start at login: on"), "{doc}");
+    std::fs::write(e.dir().join("login-twin"), "1").expect("marker");
+    let doc = e.ok(&["doctor"]);
+    assert!(
+        doc.contains("also in macOS Login Items") && doc.contains("All checks passed"),
+        "a warning, not a failure: {doc}"
+    );
 }

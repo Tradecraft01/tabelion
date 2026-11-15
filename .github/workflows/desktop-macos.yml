@@ -6,14 +6,12 @@ name: desktop-macos
 # step is never retried.
 # macOS minutes cost 10x Linux ones: it runs on main, on PRs that touch the app or its
 # packaging, and by hand (workflow_dispatch) on a PR that changes the door or the app protocol.
+# CI cost (owner's decision 2026-11-13): pushes to main and manual runs only, never PR pushes.
+# The desktop app is built and tested locally before each PR push; before a merge this runs once
+# by hand on the final commit: gh workflow run desktop-macos.yml --ref <branch>.
 on:
   push:
     branches: [main]
-  pull_request:
-    paths:
-      - "apps/desktop/**"
-      - "scripts/package-macos.sh"
-      - ".github/workflows/desktop-macos.yml"
   workflow_dispatch:
 # A PR's newer push cancels its older run. Every other run (a push to main, a manual run) has
 # a group of its own, keyed by commit: GitHub keeps only one pending run per group, so a shared

@@ -28,6 +28,10 @@
       <div id="labels"></div>
       <div class="muted small hidden" id="hidden-note">Emails and phone numbers will be hidden.</div>
     </div>
+    <div class="what hidden" id="facts-wrap">
+      <div class="label">Locked facts it matched (only you see these)</div>
+      <div class="facts" id="facts"></div>
+    </div>
     <div class="what">
       <div class="label">For</div>
       <div id="ttl-chips"></div>
@@ -37,6 +41,7 @@
     <div class="actions">
       <button class="left" id="deny">Deny</button>
       <button id="once" title="Until this client disconnects, at most an hour">Allow once</button>
+      <button id="always" class="hidden" title="A standing grant for these everyday labels, until you revoke it in Agents">Always for this app</button>
       <button class="primary" id="allow"></button>
     </div>
   </div>

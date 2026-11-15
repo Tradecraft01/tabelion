@@ -26,20 +26,32 @@ pub enum Client {
     ClaudeDesktop,
     /// Cursor.
     Cursor,
+    /// Claude Code (user-scoped MCP servers in `~/.claude.json`; SPEC-09 §11).
+    ClaudeCode,
 }
 
 impl Client {
     /// Every supported client.
-    pub const ALL: [Client; 2] = [Client::ClaudeDesktop, Client::Cursor];
+    pub const ALL: [Client; 3] = [Client::ClaudeDesktop, Client::Cursor, Client::ClaudeCode];
 
     /// Parse a command-line name.
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "claude-desktop" | "claude" => Ok(Client::ClaudeDesktop),
             "cursor" => Ok(Client::Cursor),
+            "claude-code" => Ok(Client::ClaudeCode),
             _ => Err(usage(format!(
-                "unknown client {s:?}; use claude-desktop or cursor"
+                "unknown client {s:?}; use claude-desktop, cursor or claude-code"
             ))),
+        }
+    }
+
+    /// The command-line name (`claude-desktop`, `cursor`, `claude-code`).
+    pub fn flag(self) -> &'static str {
+        match self {
+            Client::ClaudeDesktop => "claude-desktop",
+            Client::Cursor => "cursor",
+            Client::ClaudeCode => "claude-code",
         }
     }
 
@@ -48,6 +60,7 @@ impl Client {
         match self {
             Client::ClaudeDesktop => "Claude Desktop",
             Client::Cursor => "Cursor",
+            Client::ClaudeCode => "Claude Code",
         }
     }
 
@@ -63,6 +76,7 @@ impl Client {
                 .unwrap_or_else(|| h.join(".config"))
                 .join("Claude/claude_desktop_config.json"),
             Client::Cursor => h.join(".cursor/mcp.json"),
+            Client::ClaudeCode => h.join(".claude.json"),
         })
     }
 }
@@ -255,6 +269,66 @@ pub fn uninstall(client: Client) -> Result<Uninstalled> {
     }
     write_atomic(&path, &render(&without)?)?;
     Ok(Uninstalled::Removed)
+}
+
+/// What [`repoint`] did to one client's config.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Repointed {
+    /// No `tabelion` entry, or one for another Tabelion home: left alone.
+    NotOurs,
+    /// It already launches `exe`.
+    Already,
+    /// Its `command` was `from` and is now `exe`; args and the agent key are unchanged.
+    Changed {
+        /// The previous command, if it had one.
+        from: Option<String>,
+    },
+}
+
+fn same_dir(a: &str, b: &Path) -> bool {
+    let a = Path::new(a);
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Point `client`'s existing `tabelion` entry for the home `dir` at `exe`, changing only its
+/// `command` (the app's CLI after a move, or instead of a `cargo install`ed one). An entry for
+/// another home is not ours to change. No backup is written: `<file>.bak` stays the original
+/// from before Tabelion's first install, so `uninstall` can still restore it.
+pub fn repoint(client: Client, exe: &Path, dir: &Path) -> Result<Repointed> {
+    let path = client.config_path()?;
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Repointed::NotOurs),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", tilde(&path))),
+    };
+    let Some(found) = inspect(client)? else {
+        return Ok(Repointed::NotOurs);
+    };
+    if !found.runs_door || !found.dir.as_deref().is_some_and(|d| same_dir(d, dir)) {
+        return Ok(Repointed::NotOurs);
+    }
+    let want = exe.display().to_string();
+    if found.command.as_deref() == Some(want.as_str()) {
+        return Ok(Repointed::Already);
+    }
+    let mut top = parse_object(&text, &tilde(&path))?;
+    let raw = top.get("mcpServers").context("mcpServers")?;
+    let mut servers = parse_object(raw.get(), "mcpServers")?;
+    let raw = servers.get(ENTRY).context("mcpServers.tabelion")?;
+    // Raw members keep their order and text; only `command` is new.
+    let mut entry: Ordered = parse_object(raw.get(), "mcpServers.tabelion")?;
+    entry.insert(
+        "command".to_owned(),
+        RawValue::from_string(serde_json::to_string(&want)?)?,
+    );
+    servers.insert(ENTRY.to_owned(), object_at_depth(&entry, 2)?);
+    top.insert("mcpServers".to_owned(), object_at_depth(&servers, 1)?);
+    let out = render(&top)?;
+    serde_json::from_str::<Value>(&out).context("internal: repointed config is not valid JSON")?;
+    write_atomic(&path, &out)?;
+    Ok(Repointed::Changed {
+        from: found.command,
+    })
 }
 
 /// Our entry as found in a client config (for `doctor`). Never carries the key itself.

@@ -39,6 +39,11 @@ struct Core {
     last_activity: Mutex<Instant>,
     menu_requests: OnceLock<MenuItem<Wry>>,
     menu_lock: OnceLock<MenuItem<Wry>>,
+    /// When this app started (Unix ms) and whether our LaunchAgent started it (at login).
+    started_ms: i64,
+    by_login_agent: bool,
+    /// "Come forward" from a second launch (SIGUSR1), taken by the setup task.
+    forward: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
 }
 
 type Res<T> = Result<T, String>;
@@ -262,6 +267,14 @@ async fn unlock_all(app: &AppHandle, passphrase: Option<String>) -> Result<(), E
     match passphrase.as_deref() {
         Some(p) => s.with_passphrase(p)?,
         None => {
+            // Optional (off by default): the Mac password or Touch ID before the Keychain.
+            if home::Settings::load(&core.home).require_device_auth
+                && !tabelion_desktop::device_auth::confirm("unlock Tabelion").await
+            {
+                return Err(Error::Unlock(
+                    "Unlock was not confirmed. Try again, or enter your passphrase.".into(),
+                ));
+            }
             if !(s.try_keychain()? || s.try_environment()?) {
                 return Err(Error::Unlock(
                     "Enter your passphrase to unlock Tabelion.".into(),
@@ -295,6 +308,7 @@ async fn app_state(core: State<'_, Core>) -> Res<Value> {
     Ok(json!({
         "setup": g.is_some(),
         "setup_error": *m(&core.setup_error),
+        "keychain_available": tabelion_desktop::session::keychain_enabled(),
         "unlocked": g.as_ref().is_some_and(Session::is_open),
         "via": g.as_ref().and_then(Session::via),
         "has_passphrase": g.as_ref().is_some_and(Session::has_passphrase),
@@ -412,7 +426,11 @@ async fn record_entries(
 ) -> Res<Vec<views::EntryView>> {
     let (entries, _) = chain(&core).await.map_err(msg)?;
     let cfg = home::door_config(&core.home).map_err(msg)?;
-    Ok(views::entries(&entries, &cfg, &actor_key, &day, offset_min))
+    let v = reader(&core).await.map_err(msg)?;
+    let st = v.state(&views::space(&cfg, &v));
+    Ok(views::entries(
+        &entries, &cfg, st, &actor_key, &day, offset_min,
+    ))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -555,15 +573,37 @@ async fn cli(core: &Core, args: &[&str]) -> Res<String> {
         return Err(Error::Locked.to_string());
     }
     core.touch();
+    run_cli(core, args, None).await
+}
+
+/// Run the CLI on this home (no unlock needed: first run, uninstall). `stdin`: a line to hand
+/// it (the new passphrase), never argv or disk.
+async fn run_cli(core: &Core, args: &[&str], stdin: Option<&str>) -> Res<String> {
+    use tokio::io::AsyncWriteExt as _;
     let bin = home::find_cli().ok_or("The `tabelion` command isn't installed.")?;
-    let out = tokio::process::Command::new(bin)
+    let mut child = tokio::process::Command::new(bin)
         .args(args)
         .arg("--dir")
         .arg(&core.home)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
+        // The record marks owner decisions made through the CLI it runs as the app's.
+        .env("TABELION_OWNER_CLIENT", "app")
+        // Client configs launch this app's own CLI, never a cargo one (owner's Mac, 2026-11-15).
+        .envs(home::bundled_cli().map(|b| ("TABELION_DOOR_BIN", b)))
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| e.to_string())?;
+    if let (Some(line), Some(mut w)) = (stdin, child.stdin.take()) {
+        let mut buf = zeroize::Zeroizing::new(line.as_bytes().to_vec());
+        buf.push(b'\n');
+        w.write_all(&buf).await.map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -578,25 +618,294 @@ fn client_arg(client: &str) -> Res<&'static str> {
     match client {
         "claude-desktop" => Ok("claude-desktop"),
         "cursor" => Ok("cursor"),
+        "claude-code" => Ok("claude-code"),
         _ => Err("unknown client".into()),
     }
 }
 
+// ---- first run and uninstall (SPEC-09 §8, §8b) ----
+
+/// First run: create the home (a passphrase, or the Keychain only), then unlock it and start
+/// the daemon. Returns the recovery code to show once.
 #[tauri::command]
-async fn install(core: State<'_, Core>, agent: String, client: String, new: bool) -> Res<String> {
+async fn setup_home(app: AppHandle, passphrase: Option<String>) -> Res<Value> {
+    let core = app.state::<Core>();
+    if core.session.lock().await.is_some() {
+        return Err("Tabelion is already set up.".into());
+    }
+    let pass = passphrase.filter(|p| !p.is_empty());
+    if pass.as_ref().is_some_and(|p| p.chars().count() < 8) {
+        return Err("The passphrase needs at least 8 characters.".into());
+    }
+    let out = match &pass {
+        Some(p) => run_cli(&core, &["init", "--json"], Some(p)).await?,
+        None => run_cli(&core, &["init", "--json", "--keychain-only"], None).await?,
+    };
+    let j: Value = serde_json::from_str(out.lines().last().unwrap_or_default())
+        .map_err(|_| "Setup did not finish.".to_owned())?;
+    let s = Session::new(&core.home).map_err(msg)?;
+    *core.session.lock().await = Some(s);
+    *m(&core.setup_error) = None;
+    unlock_all(&app, pass).await.map_err(msg)?;
+    Ok(json!({"recovery_code": j["recovery_code"], "keychain": j["keychain"]}))
+}
+
+/// "What should agents call you?" (SPEC-09 §8b.1): the owner's stored names.
+#[tauri::command]
+async fn set_owner_names(core: State<'_, Core>, names: Vec<String>) -> Res<Value> {
+    owner(&core, json!({"op": "owner_names_set", "names": names})).await
+}
+
+/// The clients on this Mac and whether each is connected.
+#[tauri::command]
+async fn clients() -> Res<Vec<tabelion_desktop::onboarding::ClientView>> {
+    Ok(tabelion_desktop::onboarding::clients(
+        &tabelion_desktop::onboarding::user_home(),
+    ))
+}
+
+/// Write the "ask Tabelion first" rule into Claude Code's rules file (with the owner's click).
+#[tauri::command]
+async fn write_rule(core: State<'_, Core>, client: String) -> Res<String> {
+    let c = client_arg(&client)?;
+    cli(&core, &["rule", "add", c]).await
+}
+
+/// Clean uninstall (SPEC-09 §8b.3): the login item, every client's config entry and any rule
+/// Tabelion wrote, the CLI link; with `destroy` and the typed word "destroy", the data folder
+/// and its Keychain key too. Returns what was done, one line each.
+#[tauri::command]
+async fn uninstall_everything(app: AppHandle, destroy: bool, confirm: String) -> Res<Vec<String>> {
+    use tabelion_desktop::onboarding;
+    let core = app.state::<Core>();
+    if destroy && confirm.trim() != "destroy" {
+        return Err("Type destroy to erase your data, or keep it.".into());
+    }
+    let mut done = Vec::new();
+    let user_home = onboarding::user_home();
+    if login::is_set(&user_home) {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        login::set(&user_home, &exe, false).map_err(msg)?;
+        done.push("Removed the login item.".to_owned());
+    }
+    // Also any "Open at Login" item someone added by hand: only here, at the owner's request
+    // (macOS asks once whether Tabelion may control System Events; never an admin password).
+    match tauri::async_runtime::spawn_blocking(login::remove_login_items).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => done.push(format!("Removed Tabelion from macOS Login Items ({n}).")),
+        _ => done.push(
+            "Couldn't check macOS Login Items. Open System Settings → General → Login Items & \
+             Extensions and, if Tabelion is under “Open at Login”, select it and click −."
+                .to_owned(),
+        ),
+    }
+    let _ = std::fs::remove_file(core.home.join(tabelion_desktop::instance::TWIN_MARKER));
+    for c in onboarding::clients(&user_home) {
+        let had_rule = c.client == "claude-code";
+        if c.connected || had_rule && c.detected {
+            match run_cli(&core, &["uninstall", c.client], None).await {
+                Ok(out) => done.extend(out.lines().map(str::to_owned)),
+                Err(e) => done.push(format!("{}: {e}", c.name)),
+            }
+        }
+    }
+    if onboarding::unlink_cli(&user_home.join(".local/bin")).unwrap_or(false) {
+        done.push("Removed ~/.local/bin/tabelion.".to_owned());
+    }
+    if destroy {
+        let _ = lock_all(&app).await;
+        *core.session.lock().await = None;
+        let out = run_cli(&core, &["destroy", "--confirm", "destroy"], None).await?;
+        done.push(out);
+    } else {
+        done.push(format!(
+            "Kept your data in {} (delete that folder to erase it).",
+            core.home.display()
+        ));
+    }
+    done.push("Now quit Tabelion and move it to the Trash.".to_owned());
+    Ok(done)
+}
+
+/// Connect a client. A new agent is asked once whether it may save what it learns
+/// (SPEC-09 §7): `save` true issues the write-only save grant, false issues none.
+#[tauri::command]
+async fn install(
+    core: State<'_, Core>,
+    agent: String,
+    client: String,
+    new: bool,
+    save: Option<bool>,
+) -> Res<String> {
     let c = client_arg(&client)?;
     let verb = if new { "add" } else { "rekey" };
-    cli(&core, &["agent", verb, &agent, "--install", c]).await
+    let mut args = vec!["agent", verb, &agent, "--install", c];
+    if new {
+        args.push(if save == Some(true) {
+            "--save"
+        } else {
+            "--no-save"
+        });
+    }
+    cli(&core, &args).await
+}
+
+/// Let an agent save what it learns (the save grant), after it was connected without.
+#[tauri::command]
+async fn allow_saving(core: State<'_, Core>, agent: String) -> Res<String> {
+    cli(&core, &["agent", "save", &agent]).await
+}
+
+/// The wizard's import (SPEC-09 §3): quick setup through the CLI (`--quick --json`). `path`:
+/// a dropped file or folder; none opens the picker. Returns `None` when nothing was picked.
+#[tauri::command]
+async fn quick_import(
+    app: AppHandle,
+    path: Option<String>,
+    folder: bool,
+    conversations: bool,
+) -> Res<Option<Value>> {
+    let core = app.state::<Core>();
+    let path = match path {
+        Some(p) => PathBuf::from(p),
+        None => match pick(&app, None, folder).await {
+            Some(p) => p,
+            None => return Ok(None),
+        },
+    };
+    let p = path.display().to_string();
+    let mut args = vec!["import", p.as_str(), "--quick", "--json"];
+    if conversations {
+        args.push("--conversations");
+    }
+    let out = cli(&core, &args).await?;
+    let last = out.lines().last().unwrap_or_default();
+    let mut v: Value = serde_json::from_str(last)
+        .map_err(|_| "The import did not finish; nothing it found is shared.".to_owned())?;
+    // The wizard imports the same file again after "Whose is this?" (SPEC-09 §8b.4).
+    v["path"] = json!(p);
+    Ok(Some(v))
+}
+
+/// "Whose is this?" (SPEC-09 §8b.4): the owner's decisions for sources the import held back
+/// (`tag`: me, other, roleplay; `name` only with other). Saved like the CLI's attribution
+/// decisions; the next import applies them.
+#[tauri::command]
+async fn decide_whose(core: State<'_, Core>, decisions: Vec<Value>) -> Res<Value> {
+    owner(
+        &core,
+        json!({"op": "attribution_set", "decisions": decisions}),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn import(app: AppHandle) -> Res<Option<String>> {
-    let core = app.state::<Core>();
-    let Some(path) = pick(&app, None, false).await else {
-        return Ok(None);
+async fn replace(
+    core: State<'_, Core>,
+    id: String,
+    old_id: String,
+    labels: Option<Vec<String>>,
+) -> Res<Value> {
+    owner(
+        &core,
+        json!({"op": "replace", "memory_id": id, "old_id": old_id, "labels": labels}),
+    )
+    .await
+}
+
+/// TTL of a standing grant for a protected label, set in settings (SPEC-09 §9, ADR-0026).
+const PROTECTED_STANDING_SECS: u64 = 90 * 86_400;
+
+/// "Always allow <label>" for one agent, from settings only (SPEC-09 §9): a read grant on one
+/// protected label for 90 days. Never offered in the prompt.
+#[tauri::command]
+async fn allow_protected(core: State<'_, Core>, agent_id: String, label: String) -> Res<Value> {
+    if !tabelion_core::vocabulary::is_protected(&label) {
+        return Err(
+            "Everyday labels are allowed from the prompt (\"Always for this app\").".into(),
+        );
+    }
+    owner(
+        &core,
+        json!({"op": "grant", "agent_id": agent_id, "labels": [label],
+               "ops": {"read": true, "write": false, "act": false},
+               "ttl_secs": PROTECTED_STANDING_SECS}),
+    )
+    .await
+}
+
+/// The "Keep it?" answer for a protected standing grant ending within 7 days (asked once).
+#[tauri::command]
+async fn renewal_answer(
+    core: State<'_, Core>,
+    grant_id: String,
+    agent_id: String,
+    label: String,
+    keep: bool,
+) -> Res<Value> {
+    let r = if keep {
+        allow_protected(core.clone(), agent_id, label).await?
+    } else {
+        json!({})
     };
-    let p = path.display().to_string();
-    cli(&core, &["import", &p]).await.map(Some)
+    let mut s = m(&core.settings).clone();
+    if !s.renewals_asked.contains(&grant_id) {
+        s.renewals_asked.push(grant_id);
+    }
+    s.save(&core.home).map_err(msg)?;
+    *m(&core.settings) = s;
+    Ok(r)
+}
+
+/// After "Not sensitive" left nothing protected (SPEC-09 §8b.5): complete the call or replace
+/// the request with one for the facts' new labels. Never a Deny.
+#[tauri::command]
+async fn rerequest(app: AppHandle, request_id: String, labels: Vec<String>) -> Res<Value> {
+    let core = app.state::<Core>();
+    let r = owner(
+        &core,
+        json!({"op": "rerequest", "request_id": request_id, "labels": labels}),
+    )
+    .await?;
+    if r["completed"] == true {
+        if let Ok(id) = request_id.parse::<uuid::Uuid>() {
+            m(&core.pending).retain(|x| x.request_id != id);
+        }
+        emit_state(&app);
+        hide_prompt_if_done(&app);
+    }
+    Ok(r)
+}
+
+/// Memories by id (the facts behind a prompt, SPEC-09 §5): read here, never over the socket.
+#[tauri::command]
+async fn memories(core: State<'_, Core>, ids: Vec<String>) -> Res<Vec<views::MemoryView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    let mut out = Vec::new();
+    for id in ids.iter().take(5) {
+        if let Some(m) = views::memory(&v, &cfg, id, now_ms()).map_err(msg)? {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// "N sensitive facts saved today, locked" (owner's review of phase 1).
+#[tauri::command]
+async fn saved_locked_today(core: State<'_, Core>, offset_min: i32) -> Res<Vec<views::MemoryView>> {
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::saved_locked_today(&v, &cfg, now_ms(), offset_min).map_err(msg)
+}
+
+/// "Shared for the first time" (SPEC-09 §4).
+#[tauri::command]
+async fn first_shared(core: State<'_, Core>) -> Res<Vec<views::FirstShared>> {
+    let (entries, _) = chain(&core).await.map_err(msg)?;
+    let v = reader(&core).await.map_err(msg)?;
+    let cfg = home::door_config(&core.home).map_err(msg)?;
+    views::first_shared(&entries, &v, &cfg, now_ms()).map_err(msg)
 }
 
 #[tauri::command]
@@ -641,8 +950,11 @@ async fn settings(core: State<'_, Core>) -> Res<Value> {
         .unwrap_or_default();
     let mut s = m(&core.settings).clone();
     s.launch_at_login = login::is_set(&user_home);
+    // Started twice at login lately: Tabelion is also in macOS Login Items (instance.rs).
+    let also_login_item =
+        s.launch_at_login && tabelion_desktop::instance::login_twin_seen(&core.home).is_some();
     Ok(
-        json!({"settings": s, "redaction": redaction, "shown_in": shown_in, "home": core.home.display().to_string()}),
+        json!({"settings": s, "redaction": redaction, "shown_in": shown_in, "home": core.home.display().to_string(), "also_login_item": also_login_item}),
     )
 }
 
@@ -657,6 +969,21 @@ async fn save_settings(core: State<'_, Core>, settings: Settings) -> Res<()> {
     settings.save(&core.home).map_err(msg)?;
     *m(&core.settings) = settings;
     Ok(())
+}
+
+/// Open System Settings at Login Items, where the owner removes a second "Open at Login" entry.
+/// Opening a settings pane needs no permission; nothing is scripted.
+#[tauri::command]
+async fn open_login_items() -> Res<()> {
+    std::process::Command::new("/usr/bin/open")
+        .arg(login::LOGIN_ITEMS_PANE)
+        .status()
+        .map_err(|e| e.to_string())
+        .and_then(|s| {
+            s.success()
+                .then_some(())
+                .ok_or_else(|| "Couldn't open System Settings.".to_owned())
+        })
 }
 
 // ---- shell ----
@@ -693,14 +1020,9 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, e| {
             let app = app.clone();
             match e.id.as_ref() {
-                "requests" => {
-                    let has = !m(&app.state::<Core>().pending).is_empty();
-                    if has {
-                        show_prompt(&app);
-                    } else {
-                        open_main(&app, "requests");
-                    }
-                }
+                // Always the main window's Requests screen, even with a prompt open (SPEC-09
+                // §14): the prompt stays where it is; the list is where every request waits.
+                "requests" => open_main(&app, "requests"),
                 "lock" => {
                     tauri::async_runtime::spawn(async move {
                         let core = app.state::<Core>();
@@ -722,6 +1044,54 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// At start: a moved app takes its login entry along, and every client entry for this home is
+/// pointed at this app's CLI (`tabelion repoint`): a config written by a `cargo install`ed CLI
+/// or an older copy of the app heals itself. Only from an app bundle: a development build
+/// never rewrites them.
+fn heal_login_and_clients(app: AppHandle) {
+    if home::bundled_cli().is_none() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        match login::heal(&tabelion_desktop::onboarding::user_home(), &exe) {
+            Ok(true) => tracing::info!("login entry now points at this app"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "could not update the login entry"),
+        }
+    }
+    tauri::async_runtime::spawn(async move {
+        let core = app.state::<Core>();
+        match run_cli(&core, &["repoint", "--json"], None).await {
+            Ok(out) => {
+                let v: Value =
+                    serde_json::from_str(out.lines().last().unwrap_or("{}")).unwrap_or_default();
+                let n = v["changed"].as_array().map_or(0, Vec::len);
+                let failed = v["failed"].as_array().map_or(0, Vec::len);
+                if n + failed > 0 {
+                    tracing::info!(changed = n, failed, "client entries repointed");
+                }
+            }
+            Err(_) => tracing::warn!("could not check the client entries"),
+        }
+    });
+}
+
+/// Started by the LaunchAgent: if no second launch came within the login window, a login-twin
+/// marker from an earlier login is stale (the other mechanism was removed) and goes.
+fn forget_old_twin(app: AppHandle) {
+    let core = app.state::<Core>();
+    if !core.by_login_agent {
+        return;
+    }
+    let (home, started) = (core.home.clone(), core.started_ms);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(tabelion_desktop::instance::LOGIN_TWIN).await;
+        if tabelion_desktop::instance::clear_stale_login_twin(&home, started) {
+            tracing::info!("no second start at this login; login-twin marker cleared");
+        }
+    });
+}
+
 /// Put the app's signed CLI on PATH (`~/.local/bin/tabelion`) so terminal commands and client
 /// configs written by `--install` use a binary macOS keeps trusting (FRICTION-LOG 2026-11-05).
 fn link_bundled_cli() {
@@ -738,9 +1108,93 @@ fn link_bundled_cli() {
     }
 }
 
+/// Show the main window where it was (a second launch asked this app to come forward).
+fn come_forward(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// SIGUSR1 = "come forward" from a second launch, received on a thread of its own. It is
+/// listening before this returns, so the pid can be published after: a signal sent earlier
+/// would end the app. `None` if it can't listen (then no pid is published; a second launch
+/// just exits).
+fn listen_forward() -> Option<tokio::sync::mpsc::UnboundedReceiver<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("forward".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = ready.send(false);
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(mut sig) = signal(SignalKind::user_defined1()) else {
+                    let _ = ready.send(false);
+                    return;
+                };
+                let _ = ready.send(true);
+                while sig.recv().await.is_some() {
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+        })
+        .ok()?;
+    is_ready.recv().ok().filter(|ok| *ok).map(|_| rx)
+}
+
 fn main() {
     let home = match home::default_home() {
         Ok(h) => h,
+        Err(e) => {
+            eprintln!("tabelion-desktop: {e}");
+            std::process::exit(1);
+        }
+    };
+    // One app per home: a second launch brings this one forward and exits before it draws an
+    // icon or starts anything.
+    use tabelion_desktop::instance::{self, Holder, Instance};
+    let started_ms = now_ms();
+    let by_login_agent = instance::started_by_login_agent();
+    let (_instance, forward) = match instance::acquire(&home) {
+        Ok(Instance::First(mut guard)) => {
+            let forward = listen_forward();
+            if forward.is_some() {
+                let me = Holder {
+                    pid: std::process::id(),
+                    started_ms,
+                    by_login_agent,
+                };
+                if let Err(e) = guard.publish(&me) {
+                    tracing::warn!(error = %e, "could not publish the app's pid");
+                }
+            }
+            (guard, forward)
+        }
+        Ok(Instance::Running(holder)) => {
+            // Started by the login (twice): exit silently, leave the marker for Settings and
+            // doctor. Started by the owner: bring the running app forward.
+            if instance::is_login_twin(holder.as_ref(), by_login_agent, started_ms) {
+                instance::mark_login_twin(&home, started_ms);
+                std::process::exit(0);
+            }
+            let shown = holder.is_some_and(|h| instance::bring_forward(&home, h.pid));
+            eprintln!(
+                "tabelion-desktop: already running for {}{}",
+                home.display(),
+                if shown { "; brought it forward" } else { "" }
+            );
+            std::process::exit(0);
+        }
         Err(e) => {
             eprintln!("tabelion-desktop: {e}");
             std::process::exit(1);
@@ -762,6 +1216,9 @@ fn main() {
         last_activity: Mutex::new(Instant::now()),
         menu_requests: OnceLock::new(),
         menu_lock: OnceLock::new(),
+        started_ms,
+        by_login_agent,
+        forward: Mutex::new(forward),
     };
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -771,6 +1228,16 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray(app)?;
             link_bundled_cli();
+            heal_login_and_clients(app.handle().clone());
+            forget_old_twin(app.handle().clone());
+            if let Some(mut rx) = m(&app.state::<Core>().forward).take() {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while rx.recv().await.is_some() {
+                        come_forward(&h);
+                    }
+                });
+            }
             let h = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let core = h.state::<Core>();
@@ -822,15 +1289,30 @@ fn main() {
             relabel,
             accept,
             reject,
+            replace,
+            memories,
+            first_shared,
+            saved_locked_today,
+            quick_import,
+            decide_whose,
+            rerequest,
+            allow_protected,
+            renewal_answer,
+            allow_saving,
+            setup_home,
+            set_owner_names,
+            clients,
+            write_rule,
+            uninstall_everything,
             revoke,
             set_redaction,
             agents,
             install,
-            import,
             export_markdown,
             check_recovery,
             settings,
             save_settings,
+            open_login_items,
         ])
         .build(tauri::generate_context!());
     match app {

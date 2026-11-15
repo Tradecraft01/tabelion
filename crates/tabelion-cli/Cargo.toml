@@ -14,6 +14,7 @@ tabelion-door = { path = "../tabelion-door" }
 tabelion-ledger = { path = "../tabelion-ledger" }
 anyhow.workspace = true
 tracing.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 indexmap = { version = "2", features = ["serde"] }
 uuid = "1"

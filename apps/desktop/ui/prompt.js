@@ -12,6 +12,11 @@ let state = {};
 const SETTLE_MS = 700;
 let settledAt = 0;
 let shownId = null;
+let facts = [];          // locked facts behind the prompt (owner only), as memory views
+let relabelled = new Set(); // labels the facts the owner called "not sensitive" now carry
+// Everyday labels: the only ones "Always for this app" is offered for (SPEC-09 §5).
+const GENERAL = ["work", "projects", "preferences", "food", "travel", "contact"];
+const isGeneral = (l) => GENERAL.includes(l);
 
 // TTL chips: 10 min, 1 h and the agent's ask, never longer than the ask (a TTL can only
 // shorten). The shortest is suggested (selected), so a one-off question gets a short grant.
@@ -49,6 +54,10 @@ function renderButtons() {
   $("allow").textContent = `Allow for ${shortSpan(ttl)}`;
   $("allow").disabled = locked || kept.size === 0;
   $("once").disabled = locked || kept.size === 0;
+  // "Always" only when every label kept is an everyday one; never for protected labels.
+  const always = kept.size > 0 && [...kept].every(isGeneral);
+  $("always").classList.toggle("hidden", !always);
+  $("always").disabled = locked;
   if (locked) {
     clear($("hint"), "Unlock Tabelion to allow. ", h("button", { class: "link", onclick: () => invoke("show_main", { section: "unlock" }) }, "Unlock…"));
   } else if (kept.size === 0) {
@@ -70,7 +79,10 @@ function render(list) {
     shownId = current.request_id;
     kept = new Set(current.labels);
     ttl = ttlChoices(current)[0];
+    facts = [];
+    relabelled = new Set();
     settle();
+    loadFacts(current);
   }
   $("agent").textContent = current.agent || "An agent";
   const more = list.length > 1 ? ` · 1 of ${list.length} waiting` : "";
@@ -95,6 +107,64 @@ function render(list) {
   renderButtons();
 }
 
+// The locked facts that raised this prompt: read by the app itself, shown only here.
+async function loadFacts(req) {
+  facts = [];
+  renderFacts();
+  if (!req.matching || !req.matching.length) return;
+  try {
+    const got = await invoke("memories", { ids: req.matching });
+    if (current && current.request_id === req.request_id) {
+      facts = got;
+      renderFacts();
+    }
+  } catch (_) { /* locked: the facts stay hidden */ }
+}
+
+function renderFacts() {
+  $("facts-wrap").classList.toggle("hidden", !facts.length);
+  clear($("facts"), facts.map((m) => {
+    const general = m.labels.filter(isGeneral);
+    const pick = h("select", { title: "The everyday label it gets instead" },
+      GENERAL.map((l) => h("option", { value: l, selected: l === (general[0] || "preferences") }, l)));
+    return h("div", { class: "fact" },
+      h("div", {}, h("div", { class: "text selectable" }, m.content), h("div", {}, chips(m.labels))),
+      h("div", { class: "row", style: "flex-wrap:nowrap" }, general.length ? null : pick,
+        twoTap(h("button", { title: "Relabel this fact only; the label itself stays locked" }), "Not sensitive", "Relabel it", () => notSensitive(m, general.length ? general : [pick.value]))));
+  }));
+}
+
+// "This isn't sensitive" (SPEC-09 §5): relabel that one fact to everyday labels, then drop
+// from the request any protected label no listed fact still carries.
+async function notSensitive(m, labels) {
+  try {
+    await invoke("relabel", { id: m.id, labels });
+  } catch (e) {
+    $("hint").textContent = String(e);
+    return;
+  }
+  facts = facts.filter((f) => f.id !== m.id);
+  labels.forEach((l) => relabelled.add(l));
+  for (const l of [...kept]) {
+    if (!isGeneral(l) && !facts.some((f) => f.labels.includes(l))) kept.delete(l);
+  }
+  // Nothing protected left behind this request: never ask for Deny (SPEC-09 §8b.5). The
+  // call completes if the agent may already read the new labels; otherwise the request is
+  // replaced by one for them.
+  if (!facts.length && ![...kept].some((l) => !isGeneral(l))) {
+    try {
+      const r = await invoke("rerequest", { requestId: current.request_id, labels: [...relabelled] });
+      $("hint").textContent = r.completed
+        ? "Done: it may already read that, so it gets its answer."
+        : "Now it only asks for everyday labels.";
+    } catch (e) {
+      $("hint").textContent = String(e);
+    }
+  }
+  render(await invoke("pending"));
+  renderFacts();
+}
+
 async function refresh() {
   try {
     state = await invoke("app_state");
@@ -117,6 +187,10 @@ async function answer(decision) {
 
 $("deny").addEventListener("click", () => answer("deny"));
 $("once").addEventListener("click", () => answer({ allow_once: narrowed() ? { labels: [...kept] } : {} }));
+$("always").addEventListener("click", () => {
+  if (![...kept].every(isGeneral)) return;
+  answer({ always: narrowed() ? { labels: [...kept] } : {} });
+});
 $("allow").addEventListener("click", () => {
   const labels = narrowed() ? [...kept] : null;
   answer({ allow: { ttl_secs: ttl, labels } });

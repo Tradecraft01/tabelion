@@ -13,7 +13,9 @@ use tabelion_door::{DecidedRequest, DoorConfig, NS_LEDGER};
 
 use crate::args::{tilde, usage, Args};
 use crate::client::Owner;
-use crate::clients::{self, Client, Uninstalled};
+use std::io::IsTerminal as _;
+
+use crate::clients::{self, Client, Repointed, Uninstalled};
 use crate::memories::agent_name;
 use crate::ui::{by_prefix, clean, dim, excerpt, green, now_ms, short, span, table, utc, yellow};
 use crate::unlock::{config, open_vault, save_config, space};
@@ -74,9 +76,46 @@ async fn usage_count(v: &Vault<SqliteStore>, g: &Grant) -> Result<String> {
     })
 }
 
-/// `tabelion agent add <name> [--install CLIENT | --print]` and `agent rekey <name> …`.
-pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
-    a.only(&["install", "print"], 3)?;
+/// The save grant (ADR-0022 §1): write only, the canonical vocabulary, 10 years, 6 a minute.
+pub const SAVE_TTL_SECS: u64 = 10 * 365 * 86_400;
+/// Saves a minute under the save grant.
+pub const SAVE_RATE_PER_MIN: u32 = 6;
+
+/// The question asked once when an agent is connected (SPEC-09 §7).
+pub fn save_question(name: &str) -> String {
+    format!(
+        "Let {name} save what it learns about you. Saved facts stay locked until you allow reading."
+    )
+}
+
+/// Issue the save grant to `name` (an owner decision, recorded like any grant).
+pub async fn issue_save_grant(dir: &Path, name: &str) -> Result<String> {
+    let cfg = config(dir)?;
+    let agent = agent_by_name(&cfg, name)?;
+    let r = Owner::open(dir)
+        .await?
+        .call(json!({
+            "op": "grant", "agent_id": agent, "labels": tabelion_core::vocabulary::CANONICAL,
+            "ops": {"read": false, "write": true, "act": false},
+            "ttl_secs": SAVE_TTL_SECS,
+            "limits": {"rate_per_min": SAVE_RATE_PER_MIN, "budget": null, "count": null},
+        }))
+        .await?;
+    Ok(r["grant_id"].as_str().unwrap_or("").to_owned())
+}
+
+/// `tabelion agent add <name> [--install CLIENT | --print] [--save | --no-save]` and
+/// `agent rekey <name> …`. On a terminal, adding an agent asks the save question once
+/// (SPEC-09 §7); `--save` / `--no-save` answer it; without a terminal and without a flag the
+/// agent cannot save.
+pub async fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
+    a.only(
+        &["install", "print", "save", "no-save", "rule", "no-rule"],
+        3,
+    )?;
+    if a.has("save") && a.has("no-save") {
+        return Err(usage("use either --save or --no-save"));
+    }
     let name = a.need(2, "agent name, e.g. claude-desktop")?;
     let client = a.flag("install").map(Client::parse).transpose()?;
     if client.is_some() && a.has("print") {
@@ -140,17 +179,112 @@ pub fn agent_add(dir: &Path, a: &Args, rekey: bool) -> Result<()> {
     }
     if rekey {
         println!("The previous key no longer works; grants are unchanged.");
-    } else if !a.has("print") {
-        println!(
-            "{}",
-            dim(&format!(
-                "It can see nothing yet. Grant access, e.g.: tabelion grant {name} --labels food --read"
-            ))
-        );
+    } else {
+        let save = if a.has("save") {
+            true
+        } else if a.has("no-save") || a.has("print") || !std::io::stdin().is_terminal() {
+            false
+        } else {
+            println!("{} [y/N]", save_question(name));
+            crate::keys::confirm(crate::keys::stdin_input().as_mut())?
+        };
+        if save {
+            let id = issue_save_grant(dir, name).await?;
+            println!(
+                "{name} may save what it learns about you (grant {}); saved facts stay locked until you allow reading.",
+                short(&id)
+            );
+        } else if !a.has("print") {
+            println!(
+                "{}",
+                dim(&format!(
+                    "{name} cannot save facts. Allow it later: tabelion agent save {name}"
+                ))
+            );
+        }
+        if !a.has("print") {
+            println!(
+                "{}",
+                dim(&format!(
+                    "It can read nothing yet. Grant access, e.g.: tabelion grant {name} --labels food --read"
+                ))
+            );
+        }
+    }
+    if !a.has("print") {
+        setup_instruction(client, a)?;
     }
     if !cfg!(target_os = "macos") {
         println!("(Linux/CI: the door also needs TABELION_PASSPHRASE in its environment.)");
     }
+    Ok(())
+}
+
+/// The setup instruction (SPEC-09 §11): shown with where to paste it (copied on a Mac
+/// terminal); for Claude Code, written into `~/.claude/CLAUDE.md` with the owner's consent
+/// (`--rule` / `--no-rule` answer it; off a terminal, nothing is written).
+fn setup_instruction(client: Option<Client>, a: &Args) -> Result<()> {
+    use crate::rules::{copy, rules_path, where_to_paste, write_rule, SETUP_TEXT};
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    println!();
+    println!("So it asks Tabelion first, give it this instruction:");
+    println!("  {SETUP_TEXT}");
+    if let Some(path) = client.map(rules_path).transpose()?.flatten() {
+        let yes = if a.has("rule") {
+            true
+        } else if a.has("no-rule") || !tty {
+            false
+        } else {
+            println!(
+                "Add it to {} (between Tabelion markers)? [y/N]",
+                tilde(&path)
+            );
+            crate::keys::confirm(crate::keys::stdin_input().as_mut())?
+        };
+        if yes {
+            if write_rule(&path)? {
+                println!(
+                    "{} {} (`tabelion uninstall claude-code` removes it).",
+                    green("Added to"),
+                    tilde(&path)
+                );
+            } else {
+                println!("Already in {}.", tilde(&path));
+            }
+        } else {
+            println!(
+                "{}",
+                dim(&format!(
+                    "Not written. To add it later: tabelion agent rekey <name> --install claude-code --rule, or paste it into {}.",
+                    tilde(&path)
+                ))
+            );
+        }
+        return Ok(());
+    }
+    let c = client.unwrap_or(Client::ClaudeDesktop);
+    let copied = tty && copy(SETUP_TEXT);
+    println!(
+        "Paste it into {}{}.",
+        where_to_paste(c),
+        if copied {
+            " (it is on your clipboard)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// `tabelion agent save <name>`: the save question answered yes after connecting.
+pub async fn agent_save(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&[], 3)?;
+    let name = a.need(2, "agent name (see `tabelion agents`)")?;
+    let id = issue_save_grant(dir, name).await?;
+    println!(
+        "{name} may save what it learns about you (grant {}); saved facts stay locked until you allow reading.",
+        short(&id)
+    );
     Ok(())
 }
 
@@ -162,7 +296,7 @@ fn door_binary_note(bin: &crate::signature::DoorBinary) {
         DoorBinary::Signed { path, instead_of } => println!(
             "{}",
             dim(&format!(
-                "It launches the signed {} (this {} is not signed), so macOS keeps Keychain trust across updates.",
+                "It launches the app's {} instead of this {}, so the door always matches the app and keeps Keychain trust across updates.",
                 tilde(path),
                 tilde(instead_of)
             ))
@@ -178,11 +312,65 @@ fn door_binary_note(bin: &crate::signature::DoorBinary) {
     }
 }
 
+/// `tabelion repoint [--json]`: every client entry for this home launches the door binary
+/// `--install` would write (the installed app's CLI). Only `command` changes; the agent key and
+/// args stay. The app runs this at every start, so a moved app or a config written by a
+/// `cargo install`ed CLI heals itself.
+pub fn repoint(dir: &Path, a: &Args) -> Result<()> {
+    a.only(&["json"], 1)?;
+    let bin = crate::signature::door_binary(&exe()?);
+    let mut changed = Vec::new();
+    let mut failed = Vec::new();
+    for c in Client::ALL {
+        match clients::repoint(c, bin.path(), dir) {
+            Ok(Repointed::Changed { from }) => changed.push((c, from)),
+            Ok(Repointed::Already | Repointed::NotOurs) => {}
+            Err(e) => failed.push((c, format!("{e:#}"))),
+        }
+    }
+    if a.has("json") {
+        println!(
+            "{}",
+            json!({
+                "door": bin.path().display().to_string(),
+                "changed": changed.iter().map(|(c, from)| json!({"client": c.flag(), "from": from})).collect::<Vec<_>>(),
+                "failed": failed.iter().map(|(c, e)| json!({"client": c.flag(), "error": e})).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        for (c, from) in &changed {
+            println!(
+                "{}: now launches {} (was {}). Quit and reopen it to use it.",
+                c.name(),
+                tilde(bin.path()),
+                from.as_deref()
+                    .map(|f| tilde(Path::new(f)))
+                    .unwrap_or_else(|| "none".into())
+            );
+        }
+        for (c, e) in &failed {
+            println!("{}: {e}", c.name());
+        }
+        if changed.is_empty() && failed.is_empty() {
+            println!(
+                "Every connected app already launches {}.",
+                tilde(bin.path())
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `tabelion uninstall <client>`
 pub fn uninstall(a: &Args) -> Result<()> {
     a.only(&[], 2)?;
-    let c = Client::parse(a.need(1, "client: claude-desktop or cursor")?)?;
+    let c = Client::parse(a.need(1, "client: claude-desktop, cursor or claude-code")?)?;
     let path = c.config_path()?;
+    if let Some(rules) = crate::rules::rules_path(c)? {
+        if crate::rules::remove_rule(&rules)? {
+            println!("Removed Tabelion's instruction from {}.", tilde(&rules));
+        }
+    }
     match clients::uninstall(c)? {
         Uninstalled::NotInstalled => println!("Tabelion is not installed in {}.", c.name()),
         Uninstalled::RestoredBackup(b) => println!(

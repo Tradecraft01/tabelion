@@ -24,6 +24,7 @@ const VALUE_FLAGS: &[&str] = &[
     "from",
     "tag",
     "extractor",
+    "confirm",
 ];
 /// Flags that don't.
 const BOOL_FLAGS: &[&str] = &[
@@ -39,6 +40,13 @@ const BOOL_FLAGS: &[&str] = &[
     "once",
     "conversations",
     "dry-run",
+    "quick",
+    "json",
+    "save",
+    "no-save",
+    "rule",
+    "keychain-only",
+    "no-rule",
     "by-label",
     "verbose",
 ];

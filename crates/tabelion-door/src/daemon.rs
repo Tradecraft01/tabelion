@@ -758,6 +758,42 @@ where
             request_id,
             decision: DecisionMsg::AllowOnce { labels },
         } => return allow_once(shared, id, request_id, labels, channel).await,
+        OpCall::Decide {
+            request_id,
+            decision: DecisionMsg::Always { labels },
+        } => door
+            .owner_decide(request_id, OwnerDecision::Always { labels }, channel)
+            .await
+            .and_then(|d| serde_json::to_value(d).map_err(|_| DoorError::Corrupt("decision"))),
+        OpCall::QuickSetup { accept, counts } => {
+            if accept.len() > 5000 {
+                return err(id, "invalid", "at most 5000 facts per call");
+            }
+            door.owner_quick_setup(accept, counts, channel)
+                .await
+                .map(|n| json!({"accepted": n}))
+        }
+        OpCall::Replace {
+            memory_id,
+            old_id,
+            labels,
+        } => door
+            .owner_replace(memory_id, old_id, labels)
+            .await
+            .map(|m| json!({"memory_id": m})),
+        OpCall::Rerequest { request_id, labels } => door
+            .owner_rerequest(request_id, labels, channel)
+            .await
+            .map(|r| match r {
+                crate::door::Rerequest::Completed => json!({"completed": true}),
+                crate::door::Rerequest::Replaced(id) => {
+                    json!({"completed": false, "request_id": id})
+                }
+            }),
+        OpCall::Corrections => door
+            .owner_corrections()
+            .await
+            .and_then(|c| serde_json::to_value(c).map_err(|_| DoorError::Corrupt("corrections"))),
         OpCall::Import { items } => {
             if items.len() > 1000 {
                 return err(id, "invalid", "at most 1000 candidates per call");
@@ -796,6 +832,11 @@ where
             )
             .await
             .map(|n| json!({"saved": n})),
+        OpCall::OwnerNamesGet => door.owner_names().await.map(|n| json!({"names": n})),
+        OpCall::OwnerNamesSet { names } => door
+            .set_owner_names(&names, channel)
+            .await
+            .map(|n| json!({"names": n})),
         OpCall::ClearAttribution => door
             .owner_clear_attribution()
             .await

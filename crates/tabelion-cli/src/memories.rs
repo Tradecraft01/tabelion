@@ -164,13 +164,18 @@ pub async fn show(dir: &Path, a: &Args) -> Result<()> {
             .as_deref()
             .map_or_else(|| dim("(destroyed)"), clean),
     );
+    // A memories file has no per-fact time (ts 0): no date rather than 1970 (SPEC-09 §7b).
+    let when = if p.ts > 0 {
+        format!(" · {}", utc(p.ts))
+    } else {
+        String::new()
+    };
     kv(
         "source",
         format!(
-            "{} · derivation {} · {}",
+            "{} · derivation {}{when}",
             source(&cfg, m),
             clean(&p.derivation),
-            utc(p.ts)
         ),
     );
     if let Some(r) = &p.origin_ref {

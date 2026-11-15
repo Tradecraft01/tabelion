@@ -29,9 +29,12 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
 uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+robius-authentication = "0.3.1"

@@ -1,0 +1,21 @@
+# ADR 0024 — Quick setup and prompt changes: op 27, the quick-setup marker, "Always for this app"
+Date: 2026-11-13 · Status: accepted (SPEC-09 §3–§6, "ADRs expected": wizard marker and decision entry; standing grant from the prompt) · Touches: NEVER-BREAK §3 (ledger code and reserved id, add-only per ADR-0008 §4), ipc.v1 (additive). No event-schema change, no `tabelion.v1` change.
+
+## Context
+SPEC-09 §3 places imported facts with no review: Locked and Ready are accepted by Tabelion, the owner answers only the Ask cards. The record must tell which facts the owner decided and which Tabelion placed, and that the owner chose quick setup. §5 adds "Always for this app" to the prompt, a grant longer than the agent asked for (today the prompt can only shorten), and "This isn't sensitive" for the facts that raised a prompt. §6 counts the owner's corrections.
+
+## Decision
+1. **Op 27 `quick_setup`**: one owner entry per quick-setup import, before its accepts. `object_ids = [channel marker]`, `content_hash = SHA-256("tabelion.v1/quick-setup/{locked}/{ready}/{ask}/{set_aside}/{skipped}")` (counts only).
+2. **Reserved id `tabelion:via-qck`** (ADR-0018 form: byte 8 lacks the UUID variant bits): the channel marker of a `memory_accepted` entry for a fact Tabelion placed in Locked or Ready during quick setup. Actor = the owner (they chose quick setup); `Via::Quick`, shown as "placed by Tabelion". The owner's own answers in the wizard carry `via-app` (or `via-cli`), so the two are told apart. Proposals keep their existing entries.
+3. **"Always for this app"**: a new owner decision `always {labels?}`. It issues an ordinary standing grant (`GrantIssued`, owner) for the requested operations and labels (or a non-empty subset), **TTL 10 years** (the save grant's, ADR-0022 §1: a grant without expiry would be an event-schema change), no limits beyond the request's. The daemon refuses it unless **every granted label is general** (canonical and not protected); the prompt never offers it otherwise. The decided-request record gains `always: true` (KeyStore, serde default); Requests shows "Always".
+4. **Facts behind a prompt.** When a search asks the owner (ADR-0019), the request record keeps the ids of up to 5 matching accepted memories carrying a protected label the agent lacks (`matching`, KeyStore, owner only). `RequestMsg` gains `matching: [memory id]` (ipc additive). The app reads their text from its own reader; no text crosses the socket. "Not sensitive" is the existing `relabel` op on one fact; the prompt then drops from the kept labels any protected label no listed fact still carries.
+5. **Owner IPC ops (additive)**: `import` answers `item_ids` (one per item: the proposal's id, or `null` when skipped); `quick_setup {accept: [{memory_id, supersedes?}], counts}` records op 27 and accepts each (with `supersedes`: the new fact replaces the old, as 6.); `replace {memory_id, old_id, labels?}`: accept a proposal in place of an accepted memory (the proposal is re-proposed with `provenance.supersedes = old_id`, accepted, and the old one forgotten with `reason: relabel`, as relabel does today); `corrections` returns §6 counters.
+6. **Corrections (§6)**: counted locally in the KeyStore (`corrections`, `<space>/counts`, numbers only, sealed like other records) when the owner gives an accepted memory without a protected label a protected one (`ready_to_sensitive`), accepts a proposal with a protected label it did not carry (`ask_to_sensitive`), or removes every protected label from an accepted memory (`not_sensitive`). No ledger entry of its own: the relabel or accept already has one.
+
+## Consequences
+- Older verifiers decode op 27 as `Other(27)` and show `via-qck` as an ordinary id; chains verify. Pinned in `serialization_fixture.rs`.
+- An "Always" grant serves general labels to that agent until revoked (Agents lists it); protected labels never get one from the prompt (SPEC-09 §9 adds them in settings, phase 2).
+- The owner can grant longer than the agent asked; recorded as the owner's decision (`GrantIssued` by the owner, `always` in the record).
+
+## Migration path
+None: add-only ledger code and reserved id; new serde-defaulted fields in KeyStore records; additive IPC fields and ops.

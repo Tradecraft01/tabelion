@@ -178,6 +178,38 @@ fn likely_sharing(x: &Words, y: &Words, common: usize) -> Option<Likely> {
     }
 }
 
+/// Does `new` add content words or numbers that `old` lacks (a new role, a date, a value)?
+/// A likely duplicate that adds nothing is skipped silently; one that adds something is asked
+/// about as an update (SPEC-09 §1, owner's decision of 2026-11-13).
+pub fn adds_content(new: &str, old: &str) -> bool {
+    let (n, o) = (words(new), words(old));
+    !n.content.is_subset(&o.content) || !n.numbers.is_subset(&o.numbers)
+}
+
+/// Subject pronouns a repaired fact replaces with the owner's name (EN, ES).
+const REPAIRED: &[&str] = &[
+    "he", "she", "they", "his", "her", "their", "him", "them", "él", "ella", "su", "sus",
+];
+
+/// Is `new` the same sentence as `old` apart from a repaired subject ("He works at …" →
+/// "Aitor works at …", "His sister …" → "Aitor's sister …")? Accepting it then supersedes the
+/// old one automatically (SPEC-09 §7b.1).
+pub fn repairs_subject(new: &str, old: &str) -> bool {
+    let n: Vec<String> = normalize(new).split(' ').map(str::to_owned).collect();
+    let o: Vec<String> = normalize(old).split(' ').map(str::to_owned).collect();
+    let Some((first, rest)) = o.split_first() else {
+        return false;
+    };
+    if !REPAIRED.contains(&first.as_str()) || rest.is_empty() || n.len() <= rest.len() {
+        return false;
+    }
+    let (head, tail) = n.split_at(n.len() - rest.len());
+    tail == rest
+        && (1..=4).contains(&head.len())
+        && !head.iter().any(|w| REPAIRED.contains(&w.as_str()))
+        && new.trim().chars().next().is_some_and(char::is_uppercase)
+}
+
 /// The first of `others` (`(id, text)`) that `text` likely duplicates or conflicts with.
 pub fn first_likely<'a, I: Clone + 'a>(
     text: &str,
@@ -273,6 +305,53 @@ impl<I: Clone> LikelyIndex<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repaired_subject_is_the_same_fact() {
+        assert!(repairs_subject(
+            "Aitor works as a designer at Hiru Labs",
+            "He works as a designer at Hiru Labs"
+        ));
+        assert!(repairs_subject(
+            "Aitor's sister lives in Bilbao",
+            "His sister lives in Bilbao"
+        ));
+        assert!(
+            !repairs_subject(
+                "Aitor Pascual prefers aisle seats",
+                "They prefer aisle seats"
+            ),
+            "the verb changed too"
+        );
+        assert!(!repairs_subject(
+            "Aitor works as a designer at Hiru Labs in Bilbao",
+            "He works as a designer at Hiru Labs"
+        ));
+        assert!(!repairs_subject(
+            "He works at Hiru Labs",
+            "He works at Hiru Labs"
+        ));
+        assert!(!repairs_subject(
+            "Laura works at Hiru",
+            "Aitor works at Hiru"
+        ));
+        assert!(!repairs_subject("aitor works at Hiru", "He works at Hiru"));
+    }
+
+    #[test]
+    fn adds_content_tells_an_update_from_a_repeat() {
+        let old = "Aitor Zubia is a senior data engineer at Txalaparta Analytics in Donostia";
+        assert!(adds_content(
+            "Aitor was promoted to Lead Data Engineer in 2024",
+            old
+        ));
+        let old = "Aitor joined the company in 2021 after five years at a consultancy in Bilbao";
+        assert!(!adds_content("Aitor joined the company in 2021", old));
+        assert!(
+            adds_content("Aitor joined the company in 2022", old),
+            "a number"
+        );
+    }
 
     #[test]
     fn normalize_and_jaccard() {

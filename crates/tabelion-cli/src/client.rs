@@ -172,7 +172,13 @@ impl Owner {
     /// `TABELION_PASSPHRASE` let the daemon unlock itself; otherwise the passphrase is asked
     /// here (checked against the key file) and handed to the daemon's stdin.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let role = json!({"role": "owner"});
+        // The desktop app runs the CLI for imports; it says so, so the record marks its
+        // decisions `app` (ADR-0018: the channel is self-declared, never a permission).
+        let role = if std::env::var("TABELION_OWNER_CLIENT").as_deref() == Ok("app") {
+            json!({"role": "owner", "client": "app"})
+        } else {
+            json!({"role": "owner"})
+        };
         if let Some(s) = connect(dir).await {
             if let Ok((r, w)) = hello(s, role.clone()).await {
                 return Ok(Self { r, w, next: 1 });

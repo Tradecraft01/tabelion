@@ -40,6 +40,9 @@ pub const CLOCK_ADJUSTED_ID: Id = *b"tabelion:clk-adj";
 pub const VIA_APP_ID: Id = *b"tabelion:via-app";
 /// Reserved object id: the owner's entry was made through the CLI (ADR-0018). Frozen.
 pub const VIA_CLI_ID: Id = *b"tabelion:via-cli";
+/// Reserved object id: a fact Tabelion placed during quick setup, accepted on the owner's
+/// choice of quick setup (ADR-0024). Frozen; same non-UUID form.
+pub const VIA_QUICK_ID: Id = *b"tabelion:via-qck";
 
 /// Reserved object ids carrying an `AttributionSet` tag (ADR-0018). Frozen.
 pub const ATTRIBUTION_ME_ID: Id = *b"tabelion:attr-me";
@@ -55,6 +58,8 @@ pub enum Via {
     App,
     /// The CLI.
     Cli,
+    /// Placed by Tabelion during quick setup (ADR-0024).
+    Quick,
 }
 
 impl Via {
@@ -63,14 +68,16 @@ impl Via {
         match self {
             Via::App => VIA_APP_ID,
             Via::Cli => VIA_CLI_ID,
+            Via::Quick => VIA_QUICK_ID,
         }
     }
 
-    /// Display name (`app`, `cli`).
+    /// Display name (`app`, `cli`, `quick`).
     pub fn name(self) -> &'static str {
         match self {
             Via::App => "app",
             Via::Cli => "cli",
+            Via::Quick => "quick",
         }
     }
 }
@@ -217,6 +224,15 @@ ops! {
     /// A newer request from the same agent replaced a pending one (ADR-0019): actor
     /// `System`, `object_ids = [old request, new request]`.
     RequestSuperseded = 24, "request_superseded";
+    /// Door: an agent's `remember` stored nothing because the fact is already held (ADR-0023):
+    /// `object_ids = [existing memory]`.
+    MemoryAlreadyHeld = 25, "memory_already_held";
+    /// The owner changed their names (ADR-0023): `content_hash` = the sealed record's hash,
+    /// never a name; `object_ids = [channel marker]`.
+    OwnerNamesSet = 26, "owner_names_set";
+    /// The owner chose quick setup for an import (ADR-0024): `content_hash` over the counts
+    /// placed, `object_ids = [channel marker]`.
+    QuickSetup = 27, "quick_setup";
 }
 
 /// One ledger entry. Field set frozen by NEVER-BREAK §3.
@@ -270,6 +286,7 @@ impl LedgerEntry {
         match self.before_clock().last() {
             Some(id) if *id == VIA_APP_ID => Some(Via::App),
             Some(id) if *id == VIA_CLI_ID => Some(Via::Cli),
+            Some(id) if *id == VIA_QUICK_ID => Some(Via::Quick),
             _ => None,
         }
     }
@@ -577,9 +594,13 @@ mod tests {
         assert_eq!((e.via(), e.objects()), (Some(Via::Cli), &[][..]));
         e.object_ids = vec![VIA_CLI_ID, [2; 16]];
         assert_eq!(e.via(), None, "only as the last id before the clock marker");
+        e.object_ids = vec![[4; 16], VIA_QUICK_ID];
+        assert_eq!((e.via(), e.objects()), (Some(Via::Quick), &[[4; 16]][..]));
+        assert_eq!(Via::Quick.name(), "quick");
         for m in [
             VIA_APP_ID,
             VIA_CLI_ID,
+            VIA_QUICK_ID,
             ATTRIBUTION_ME_ID,
             ATTRIBUTION_OTHER_ID,
             ATTRIBUTION_ROLEPLAY_ID,

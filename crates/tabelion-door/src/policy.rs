@@ -56,6 +56,8 @@ pub enum DenyReason {
     OwnerDenied,
     /// A label outside the canonical vocabulary (ADR-0019); the hint lists the vocabulary.
     UnknownLabel,
+    /// `remember` content Tabelion will not store (ADR-0023); the hint gives the cause.
+    SaveRefused,
 }
 
 impl DenyReason {
@@ -76,6 +78,7 @@ impl DenyReason {
             DenyReason::OwnerAway => "owner_away",
             DenyReason::OwnerDenied => "owner_denied",
             DenyReason::UnknownLabel => "unknown_label",
+            DenyReason::SaveRefused => "save_refused",
         }
     }
 }
@@ -97,8 +100,69 @@ pub fn hint_for(code: &str) -> Option<&'static str> {
     .then_some(REQUEST_HINT)
 }
 
-/// The hint when the owner hasn't decided within the wait (ADR-0019).
-pub const OWNER_AWAY_HINT: &str = "the owner has not decided yet; ask again later";
+/// Every refusal reason the door records (`tabelion.v1/refused/{tool}/{reason}`).
+pub const REASONS: &[&str] = &[
+    "unknown_agent",
+    "no_grant",
+    "op_not_granted",
+    "label_not_granted",
+    "not_in_scope",
+    "rate_limited",
+    "count_exhausted",
+    "invalid_arguments",
+    "unknown_tool",
+    "locked",
+    "grant_expired",
+    "owner_away",
+    "owner_denied",
+    "unknown_label",
+    "save_refused",
+    "internal_error",
+    "ledger_unavailable",
+    "daemon_restarted",
+];
+
+/// The tool names a refusal entry may carry (`unknown` for a name outside the contract).
+pub const REFUSED_TOOLS: &[&str] = &[
+    "search_context",
+    "get_context_pack",
+    "remember",
+    "forget",
+    "log_action",
+    "request_grant",
+    "unknown",
+];
+
+/// The content hash of a refusal entry (`SHA-256("tabelion.v1/refused/{tool}/{reason}")`).
+pub fn refusal_hash(tool: &str, reason: &str) -> [u8; 32] {
+    libsodium_rs::crypto_hash::sha256::hash(
+        format!("tabelion.v1/refused/{tool}/{reason}").as_bytes(),
+    )
+}
+
+/// The tool and reason of an `access_denied` ledger entry, from its content hash (the record
+/// keeps only the hash; SPEC-09 §13 shows the reason in words). `None` if it matches none.
+pub fn refusal_of(content_hash: &[u8; 32]) -> Option<(&'static str, &'static str)> {
+    static TABLE: std::sync::OnceLock<HashMap<[u8; 32], (&'static str, &'static str)>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let mut m = HashMap::new();
+            for t in REFUSED_TOOLS {
+                for r in REASONS {
+                    m.insert(refusal_hash(t, r), (*t, *r));
+                }
+            }
+            m
+        })
+        .get(content_hash)
+        .copied()
+}
+
+/// The hint when the owner hasn't decided within the wait (ADR-0019; worded by ADR-0025).
+pub const OWNER_AWAY_HINT: &str = "The owner has not answered yet. Tell them to approve it \
+in Tabelion, then ask again. Do not call request_grant for this and do not look for this fact in \
+other sources.";
 
 /// The fixed hint on refusals a grant would fix. Never data.
 pub const REQUEST_HINT: &str = "Call request_grant now with the labels and operations you need; \
@@ -292,6 +356,35 @@ pub fn applicable<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_entry_says_its_reason() {
+        let h = libsodium_rs::crypto_hash::sha256::hash(
+            b"tabelion.v1/refused/search_context/owner_away",
+        );
+        assert_eq!(refusal_of(&h), Some(("search_context", "owner_away")));
+        assert_eq!(refusal_of(&[0; 32]), None);
+        // Every DenyReason code is in the table.
+        for r in [
+            DenyReason::UnknownAgent,
+            DenyReason::NoGrant,
+            DenyReason::OpNotGranted,
+            DenyReason::LabelNotGranted,
+            DenyReason::NotInScope,
+            DenyReason::RateLimited,
+            DenyReason::CountExhausted,
+            DenyReason::InvalidArguments,
+            DenyReason::UnknownTool,
+            DenyReason::Locked,
+            DenyReason::GrantExpired,
+            DenyReason::OwnerAway,
+            DenyReason::OwnerDenied,
+            DenyReason::UnknownLabel,
+            DenyReason::SaveRefused,
+        ] {
+            assert!(REASONS.contains(&r.code()), "{}", r.code());
+        }
+    }
     use tabelion_core::{Limits, MemberId, Ops, SpaceId};
 
     fn l(s: &str) -> Label {

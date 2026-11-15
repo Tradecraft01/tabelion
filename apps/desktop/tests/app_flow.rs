@@ -287,24 +287,55 @@ async fn day_two_request_prompt_allow_search_record() {
     let (rec, _) = record_of(&h, &s).await;
     assert_eq!(rec.agents, 1);
     assert_eq!(rec.week.reads, 1);
-    assert_eq!(rec.week.denied, 1);
+    assert_eq!(
+        (
+            rec.week.refused,
+            rec.week.denied_by_you,
+            rec.week.unanswered
+        ),
+        (1, 0, 0),
+        "refused automatically: no permission yet"
+    );
     assert_eq!(rec.week.requests, 1);
-    assert!(rec.week.owner >= 1, "the owner's approval is an entry");
+    assert!(rec.week.settings >= 1, "the owner's approval is an entry");
     let row = rec
         .rows
         .iter()
         .find(|r| r.actor == "claude-desktop")
         .expect("agent row");
-    assert_eq!((row.counts.reads, row.counts.denied), (1, 1));
-    // No memory text anywhere in the record view or its entries.
+    assert_eq!((row.counts.reads, row.counts.refused), (1, 1));
+    // No memory text anywhere in the record view or its entries; entries say it in words.
     let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
     let (_, entries) = record_of(&h, &s).await;
-    let detail = views::entries(&entries, &cfg, &row.actor_key, &row.day, 0);
+    let v = s.reader().await.expect("reader");
+    let st = v.state(&views::space(&cfg, &v));
+    let detail = views::entries(&entries, &cfg, st, &row.actor_key, &row.day, 0);
     assert_eq!(
         detail.len() as u64,
-        row.counts.reads + row.counts.denied + row.counts.requests
+        row.counts.reads + row.counts.refused + row.counts.requests
     );
-    let all = serde_json::to_string(&(&rec, &detail)).expect("json");
+    let said: Vec<&str> = detail.iter().map(|e| e.text.as_str()).collect();
+    assert!(
+        said.contains(&"Refused automatically: no permission yet")
+            && said.contains(&"Searched: 1 memory shown")
+            && said.contains(&"Asked for access"),
+        "{said:?}"
+    );
+    let mine = rec
+        .rows
+        .iter()
+        .find(|r| r.actor == "You")
+        .expect("owner row");
+    let owner_detail = views::entries(&entries, &cfg, st, &mine.actor_key, &mine.day, 0);
+    assert!(
+        owner_detail
+            .iter()
+            .any(|e| e.text == "Allowed claude-desktop to read contact for 10 minutes"),
+        "{:?}",
+        owner_detail.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+    drop(v);
+    let all = serde_json::to_string(&(&rec, &detail, &owner_detail)).expect("json");
     for needle in ["Ana", "600 123", "phone", "to text"] {
         assert!(!all.contains(needle), "record leaks {needle:?}");
     }
@@ -402,7 +433,7 @@ async fn lock_fails_door_calls_closed_and_records_them() {
         );
     }
     let (after, _) = record_of(&h, &s).await;
-    assert_eq!(after.week.denied, before.week.denied + 2);
+    assert_eq!(after.week.refused, before.week.refused + 2);
     assert_eq!(
         after.week.requests, before.week.requests,
         "no request while locked"
@@ -449,7 +480,8 @@ async fn context_and_agents_screens() {
     let r = agent
         .tool(
             "remember",
-            json!({"content": "Ana prefers WhatsApp", "labels": ["contact"], "provenance": {"derivation": "verbatim"}}),
+            // Inferred: triaged to Ask, so it waits for review (SPEC-09 §7).
+            json!({"content": "I live in Getxo near the beach", "labels": ["contact"], "provenance": {"derivation": "inferred"}}),
         )
         .await;
     assert_eq!(r["status"], "proposed", "{r}");
@@ -462,6 +494,35 @@ async fn context_and_agents_screens() {
     assert_eq!(c.labels[0].label.as_str(), "contact");
     assert_eq!(c.review.len(), 1);
     assert_eq!(c.review[0].actor, "claude-desktop");
+    assert_eq!(
+        c.review[0].saved_by.as_deref(),
+        Some("claude-desktop"),
+        "saved by <agent>"
+    );
+    assert!(c.review[0].ts.is_some());
+    assert!(c.memories[0].saved_by.is_none(), "added by the owner");
+    drop(v);
+    // Shared for the first time (SPEC-09 §4): the phone number, once the agent reads it.
+    let (_, entries) = record_of(&h, &s).await;
+    let v = s.reader().await.expect("reader");
+    assert!(views::first_shared(&entries, &v, &cfg, now)
+        .expect("first")
+        .is_empty());
+    drop(v);
+    let r = agent
+        .tool("search_context", json!({"query": "phone"}))
+        .await;
+    assert_eq!(r["count"], 1, "{r}");
+    let (_, entries) = record_of(&h, &s).await;
+    let v = s.reader().await.expect("reader");
+    let first = views::first_shared(&entries, &v, &cfg, tabelion_desktop::now_ms()).expect("first");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].memory.content, SECRET);
+    assert_eq!(first[0].agent, "claude-desktop");
+    let week_later = tabelion_desktop::now_ms() + views::FIRST_SHARED_MS + 1;
+    assert!(views::first_shared(&entries, &v, &cfg, week_later)
+        .expect("first")
+        .is_empty());
     // Contact details per label (ADR-0020): `contact` by default; protected labels never offered.
     let shown = views::shown_in(&v, &cfg).expect("shown_in");
     assert_eq!(shown.shown, ["contact"]);
@@ -521,4 +582,94 @@ async fn context_and_agents_screens() {
         .expect("agents")[0]
         .expired
         .is_empty());
+}
+
+/// The inbox (SPEC-09 §7b.1): a proposal close to an accepted memory shows it and how
+/// ("update": default replace); replacing it supersedes the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_inbox_offers_replace_for_an_update() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    let old = owner_call(
+        &h.dir,
+        json!({"op": "remember", "content": "Aitor joined Hiru Labs in 2021", "labels": ["work"]}),
+    )
+    .await
+    .expect("remember");
+    let out = owner_call(
+        &h.dir,
+        json!({"op": "import", "items": [{
+            "content": "Aitor joined Hiru Labs in 2021 as lead designer",
+            "labels": ["work"], "source": "import:claude:memories",
+            "origin_ref": "memories/m1", "ts": 0, "confidence": 0.8}]}),
+    )
+    .await
+    .expect("import");
+    let new = out["item_ids"][0].as_str().expect("id").to_owned();
+    let v = s.reader().await.expect("reader");
+    let c = views::context(&v, &cfg, None, tabelion_desktop::now_ms()).expect("context");
+    let item = c.review.iter().find(|m| m.id == new).expect("in the inbox");
+    let other = item.other.as_ref().expect("close to the old one");
+    assert_eq!(other.kind, "update");
+    assert_eq!(other.id, old["memory_id"].as_str().expect("id"));
+    assert_eq!(other.content, "Aitor joined Hiru Labs in 2021");
+    assert!(item.ts.is_none(), "a memories file has no date: never 1970");
+    drop(v);
+    owner_call(
+        &h.dir,
+        json!({"op": "replace", "memory_id": new, "old_id": other.id}),
+    )
+    .await
+    .expect("replace");
+    let v = s.reader().await.expect("reader");
+    let c = views::context(&v, &cfg, Some("work"), tabelion_desktop::now_ms()).expect("context");
+    assert_eq!(c.memories.len(), 1);
+    assert_eq!(
+        c.memories[0].content,
+        "Aitor joined Hiru Labs in 2021 as lead designer"
+    );
+    assert_eq!(c.memories[0].supersedes.as_deref(), Some(other.id.as_str()));
+    assert!(c.review.is_empty());
+}
+
+/// Owner's review of phase 1: what an agent saved today and Tabelion locked is one quiet line
+/// on the Record (no prompt); a harmless save is not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sensitive_facts_saved_today_are_listed_quietly() {
+    let h = home_with_daemon().await;
+    let s = unlocked(&h);
+    let cfg = tabelion_desktop::home::door_config(&h.dir).expect("cfg");
+    owner_call(
+        &h.dir,
+        json!({"op": "grant", "agent_id": cfg.agents[0].agent_id,
+               "labels": tabelion_core::vocabulary::CANONICAL,
+               "ops": {"read": false, "write": true, "act": false}, "ttl_secs": 3600}),
+    )
+    .await
+    .expect("save grant");
+    let mut agent = Agent::connect(&h).await;
+    for t in [
+        "I have been seeing a psychologist for anxiety since 2024",
+        "I drink oolong tea every afternoon",
+    ] {
+        let r = agent
+            .tool(
+                "remember",
+                json!({"content": t, "provenance": {"derivation": "verbatim"}}),
+            )
+            .await;
+        assert_eq!(r["status"], "accepted", "{r}");
+    }
+    owner_call(&h.dir, json!({"op": "flush"}))
+        .await
+        .expect("flush");
+    let v = s.reader().await.expect("reader");
+    let now = tabelion_desktop::now_ms();
+    let today = views::saved_locked_today(&v, &cfg, now, 0).expect("today");
+    assert_eq!(today.len(), 1, "{today:?}");
+    assert!(today[0].content.contains("psychologist"));
+    assert_eq!(today[0].saved_by.as_deref(), Some("claude-desktop"));
+    let tomorrow = views::saved_locked_today(&v, &cfg, now + 2 * 86_400_000, 0).expect("t");
+    assert!(tomorrow.is_empty());
 }

@@ -447,3 +447,109 @@ fn a_home_on_a_long_path_gets_a_short_socket_and_a_symlink() {
         "socket and link removed on stop"
     );
 }
+
+/// Claude Desktop starts its MCP server twice: two door processes for the same agent on the
+/// same home at once (owner's Mac, 2026-11-15). Both share the one daemon (the single writer):
+/// their interleaved calls make one verified chain, with no lock error and no second daemon.
+#[test]
+fn two_doors_for_one_agent_one_daemon_one_chain() {
+    let (e, ka, _) = setup();
+    e.ok(&["stop"]);
+    let before = ledger_entries(&e);
+    let a = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    let b = Client::spawn(e.cmd(), Some(("claude-desktop", &ka)));
+    let run = |mut c: Client, tag: &'static str| {
+        thread::spawn(move || {
+            for i in 0..200 {
+                let r = if i % 2 == 0 {
+                    c.call("search_context", json!({"query": "tea"}))
+                } else {
+                    c.call("log_action", json!({"description": format!("{tag} {i}")}))
+                };
+                assert_eq!(r["isError"], false, "{tag} call {i}: {r}");
+            }
+            c.close();
+        })
+    };
+    let (ta, tb) = (run(a, "a"), run(b, "b"));
+    ta.join().expect("door a");
+    tb.join().expect("door b");
+    assert_eq!(daemons(&e), 1, "one daemon for both doors");
+    assert_eq!(
+        ledger_entries(&e),
+        before + 400,
+        "one verified chain, no fork"
+    );
+    let log = std::fs::read_to_string(e.dir().join("daemon.log"))
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(!log.contains("error"), "no errors (lock or other): {log}");
+}
+
+/// The same denied read raised by both doors of one agent at the same moment is one pending
+/// request (one prompt, one `grant_requested` entry), and one approval completes both calls.
+/// Before the daemon's per-agent request gate this raised two prompts, 3 times out of 3.
+#[test]
+fn two_doors_for_one_agent_one_prompt() {
+    let (e, ka, _) = setup();
+    e.ok(&["remember", "Dentist: Dr Ruiz", "--labels", "contact"]);
+    e.ok(&["stop"]);
+    // The daemon is started by the first door, with a wait long enough to approve in.
+    let door = || {
+        let mut c = e.cmd();
+        c.env("TABELION_APPROVAL_WAIT", "30");
+        c
+    };
+    let a = Client::spawn(door(), Some(("claude-desktop", &ka)));
+    let b = Client::spawn(door(), Some(("claude-desktop", &ka)));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let ask = |mut c: Client| {
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            let r = c.call("search_context", json!({"query": "dentist"}));
+            c.close();
+            r
+        })
+    };
+    let (ra, rb) = (ask(a), ask(b));
+    let pending = |e: &Env| {
+        e.ok(&["requests"])
+            .lines()
+            .filter(|l| l.contains("claude-desktop"))
+            .map(|l| l.split_whitespace().next().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..200 {
+        if !pending(&e).is_empty() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    thread::sleep(std::time::Duration::from_millis(500)); // the second call has arrived too
+    let rows = pending(&e);
+    assert_eq!(
+        rows.len(),
+        1,
+        "one prompt for one question:\n{}",
+        e.ok(&["requests"])
+    );
+    e.ok(&["approve", &rows[0]]);
+    for r in [ra.join().expect("a"), rb.join().expect("b")] {
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            r["structuredContent"]["count"], 1,
+            "both calls completed: {r}"
+        );
+    }
+    assert!(pending(&e).is_empty());
+    assert!(e.ok(&["ledger", "verify"]).starts_with("OK:"));
+    let tail = e.ok(&["ledger", "tail", "-n", "40"]);
+    assert_eq!(
+        tail.lines()
+            .filter(|l| l.contains("grant_requested"))
+            .count(),
+        1,
+        "one ledger entry for the request:\n{tail}"
+    );
+}

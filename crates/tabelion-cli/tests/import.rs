@@ -283,7 +283,7 @@ fn pending_texts(e: &Env) -> String {
 fn import_v2_memories_attribution_and_sensitivity() {
     let e = Env::new();
     e.init();
-    // auto with no model answering: the heuristic, and a note.
+    // auto with no model answering: the heuristic, and no note about models (SPEC-09 §7b).
     let o = e
         .cmd()
         .args(["import", &v2("export/manifest.json")])
@@ -299,7 +299,10 @@ fn import_v2_memories_attribution_and_sensitivity() {
     );
     assert!(out.contains("Conversations were not read"), "{out}");
     assert!(out.contains("Extractor: heuristic_v1."), "{out}");
-    assert!(err.contains("no local model answered"), "{err}");
+    assert!(
+        !err.contains("local model") && !out.contains("local model"),
+        "a model is mentioned only when asked for: {out}\n{err}"
+    );
     assert!(
         out.contains("19 candidate memories proposed")
             && out.contains("about Jordan, who has a job of their own"),
@@ -609,8 +612,9 @@ fn verbose_reports_token_counts_per_request() {
     );
 }
 
-/// SPEC-08 §1: `--dry-run` lists every candidate with its labels and why, proposes nothing,
-/// writes no event and no ledger entry, and ignores (but counts) rejection fingerprints.
+/// SPEC-08 §1, SPEC-09 §2: `--dry-run` lists every candidate under its triage group with its
+/// labels and why, proposes nothing, writes no event and no ledger entry, and skips (and
+/// counts) texts rejected before.
 #[test]
 fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     let e = Env::new();
@@ -626,11 +630,23 @@ fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     assert!(out.contains("pii←email"), "the detector behind pii: {out}");
     assert!(out.contains("Dry run: nothing was proposed"), "{out}");
     assert!(out.contains("Rejected before: 0"), "{out}");
+    assert!(
+        out.contains("→ protected label: health"),
+        "why it is locked: {out}"
+    );
+    assert!(out.contains("Veto: rules."), "which veto ran: {out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("locked ")
+            && l.contains(", ready ")
+            && l.contains(", ask ")
+            && l.contains(", skipped ")),
+        "the summary line: {out}"
+    );
     assert!(e.ok(&["review", "list"]).contains("Nothing waiting"));
     assert_eq!(ledger_now(&e), ledger, "no ledger entry");
 
-    // After a real import and one rejection: the rejected text is shown, counted and not
-    // dropped; everything else is an exact duplicate of a waiting proposal.
+    // After a real import and one rejection: the rejected text is shown, counted and skipped;
+    // everything else is an exact duplicate of a waiting proposal.
     e.ok(&["import", &zip, "--extractor", "heuristic"]);
     let id = id_of(&pending_texts(&e), "penicillin");
     e.ok(&["review", "reject", &id]);
@@ -638,10 +654,15 @@ fn dry_run_writes_nothing_and_counts_ignored_rejections() {
     let ledger = ledger_now(&e);
     let out = e.ok(&["import", &zip, "--extractor", "heuristic", "--dry-run"]);
     assert!(out.contains("Alex is allergic to penicillin"), "{out}");
-    assert!(out.contains("[rejected before: ignored]"), "{out}");
+    assert!(out.contains("[rejected before: skipped]"), "{out}");
     assert!(out.contains("Rejected before: 1"), "{out}");
     assert!(out.contains("[duplicate of proposal "), "{out}");
-    assert!(out.contains("(0 would be proposed)"), "{out}");
+    // Only the fact held back for attribution (about Jordan) is new: the veto locks it
+    // ("hospital"), and a real import still asks about Jordan before proposing it.
+    assert!(
+        out.contains("locked 1, ready 0, ask 0, set aside 0, skipped 19"),
+        "{out}"
+    );
     assert!(out.contains("[asked about first: about Jordan"), "{out}");
     assert_eq!(pending_texts(&e), waiting);
     assert_eq!(ledger_now(&e), ledger, "no ledger entry");
@@ -847,4 +868,275 @@ fn the_document_subject_is_you_and_every_drop_is_listed() {
         "{out}"
     );
     assert!(pending_texts(&e).contains("Aitor drinks green tea"));
+}
+
+/// SPEC-09 §7: "Treating '<Name>' as you" stores the name, and a save by an agent that says
+/// "<Name> …" is then the owner's (accepted), while another named person waits for review.
+#[test]
+fn the_imported_subject_becomes_the_owners_name_at_the_door() {
+    let e = Env::new();
+    e.init();
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert!(
+        out.contains("Saved 'Aitor Zubia' as one of your names"),
+        "{out}"
+    );
+    assert!(e.ok(&["me"]).contains("'Aitor Zubia'"));
+    // A second import adds nothing.
+    let out = e.ok(&["import", &zip, "--extractor", "heuristic"]);
+    assert!(!out.contains("Saved 'Aitor Zubia'"), "{out}");
+
+    e.ok(&["agent", "add", "claude-desktop", "--print", "--save"]);
+    let key = e
+        .ok(&["agent", "rekey", "claude-desktop", "--print"])
+        .lines()
+        .skip_while(|l| !l.starts_with("Agent key for"))
+        .nth(1)
+        .map(|l| l.trim().to_owned())
+        .expect("key");
+    let mut door = Client::spawn(e.cmd(), Some(("claude-desktop", &key)));
+    let save = |door: &mut Client, t: &str| {
+        door.call(
+            "remember",
+            serde_json::json!({"content": t, "provenance": {"derivation": "verbatim"}}),
+        )["structuredContent"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(
+        save(&mut door, "Aitor prefers aisle seats on long flights"),
+        "accepted"
+    );
+    assert_eq!(
+        save(&mut door, "I cook a vegetarian dinner on Fridays"),
+        "accepted"
+    );
+    assert_eq!(
+        save(&mut door, "Laura cooks pasta every Sunday evening"),
+        "proposed",
+        "another person's fact waits for the owner"
+    );
+    door.close();
+    let list = e.ok(&["list"]);
+    assert!(
+        list.contains("Aitor cooks a vegetarian dinner on Fridays"),
+        "normalised: {list}"
+    );
+}
+
+/// SPEC-09 §3 (`--quick`, the wizard's engine): Locked and Ready are accepted with no
+/// question, nothing sensitive is Ready, Ask and set-aside facts wait, the choice is one ledger
+/// entry, and a fact repairing an older fact's subject replaces it (§7b.1).
+#[test]
+fn quick_setup_places_without_homework() {
+    let e = Env::new();
+    e.init();
+    e.ok(&[
+        "remember",
+        "He works mostly in Python and dbt, and he reviews the team's pull requests every morning",
+        "--labels",
+        "work",
+    ]);
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let out = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--quick",
+        "--json",
+    ]);
+    let last = out.lines().last().expect("json line");
+    let j: serde_json::Value = serde_json::from_str(last).expect("json");
+    let q = &j["quick"];
+    let n = |k: &str| q["counts"][k].as_u64().expect("count");
+    assert_eq!(
+        (n("locked"), n("ready"), n("ask"), n("set_aside")),
+        (10, 9, 6, 4),
+        "{last}"
+    );
+    assert!(n("ask") <= 6, "at most a handful of questions");
+    assert_eq!(j["held"], 1, "Mikel's job waits for attribution");
+    assert_eq!(j["treated_as_you"][0], "Aitor Zubia");
+    let protected = |f: &serde_json::Value| {
+        f["labels"]
+            .as_array()
+            .expect("labels")
+            .iter()
+            .any(|l| tabelion_core::vocabulary::is_protected(l.as_str().expect("label")))
+    };
+    for f in q["ready"].as_array().expect("ready") {
+        assert!(!protected(f), "nothing sensitive is ready: {f}");
+    }
+    for f in q["locked"].as_array().expect("locked") {
+        assert!(protected(f), "{f}");
+    }
+    let update = q["ask"]
+        .as_array()
+        .expect("ask")
+        .iter()
+        .find(|f| f["flag"] == "update")
+        .expect("the promotion is asked about");
+    assert_eq!(update["suggest"], "replace");
+    assert!(update["other"]["id"].is_string());
+    assert!(
+        j["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("4 summaries of past chats set aside"),
+        "{j}"
+    );
+    assert_eq!(q["replaced"], 1, "{last}");
+
+    // Accepted: what Tabelion placed, and the repaired subject in place of "He …".
+    let list = e.ok(&["list"]);
+    assert!(list.contains("Aitor works mostly in Python"), "{list}");
+    assert!(!list.contains("He works mostly in Python"), "{list}");
+    assert!(list.contains("Aitor drinks green tea"), "{list}");
+    let waiting = e.ok(&["review", "list"]);
+    assert!(
+        waiting.contains("promoted to Lead Data Engineer"),
+        "{waiting}"
+    );
+    let ledger = ledger_now(&e);
+    assert_eq!(ledger.matches("quick_setup").count(), 1, "{ledger}");
+
+    // Again: nothing new; every fact is already held.
+    let out = e.ok(&[
+        "import",
+        &zip,
+        "--extractor",
+        "heuristic",
+        "--quick",
+        "--json",
+    ]);
+    let j: serde_json::Value =
+        serde_json::from_str(out.lines().last().expect("line")).expect("json");
+    let c = &j["quick"]["counts"];
+    assert_eq!(
+        (c["locked"].as_u64(), c["ready"].as_u64(), c["ask"].as_u64()),
+        (Some(0), Some(0), Some(0)),
+        "{j}"
+    );
+    assert!(e.out(&["import", &zip, "--json"]).status.code() == Some(2));
+}
+
+/// The fixture folder `dir_name` zipped as `name` in `dir` (paths kept).
+fn folder_zip(dir: &std::path::Path, dir_name: &str, name: &str) -> String {
+    use std::io::Write as _;
+    let root = std::path::PathBuf::from(fixture(dir_name));
+    let path = dir.join(name);
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&path).expect("create"));
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("dir") {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let rel = p.strip_prefix(&root).expect("rel").display().to_string();
+            z.start_file(
+                format!("memory-export/{rel}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start");
+            z.write_all(&std::fs::read(&p).expect("read"))
+                .expect("write");
+        }
+    }
+    z.finish().expect("finish");
+    path.display().to_string()
+}
+
+/// Owner's review of phase 1: Claude's Markdown memory export. Each bullet is one fact,
+/// verbatim; summaries are not; path and title hint labels; protected detectors still run.
+#[test]
+fn claude_markdown_memory_export() {
+    let e = Env::new();
+    e.init();
+    let zip = folder_zip(&e.dir(), "markdown_export", "memory-export.zip");
+    let out = e.ok(&["import", &zip, "--dry-run"]);
+    assert!(
+        out.contains("Read a Claude memory export (Markdown): 7 files, 14 facts."),
+        "{out}"
+    );
+    assert!(!out.contains("This summary is not a fact"), "{out}");
+    assert!(!out.contains("Aitor's younger sister."), "{out}");
+    let line = |needle: &str| -> String {
+        let lines: Vec<&str> = out.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} missing: {out}"));
+        format!("{}\n{}", lines[i], lines.get(i + 1).copied().unwrap_or(""))
+    };
+    for (bullet, label) in [
+        ("Tiene una hipoteca con Kutxabank", "finance"),
+        ("Ahorra el 20% de su sueldo", "finance"),
+        ("Takes ibuprofen only when", "health"),
+        ("Ane es la hermana pequeña de Aitor", "family"),
+        ("Ane runs a bike workshop", "contact"),
+        ("Owns the nightly ingestion jobs", "work"),
+        ("Txori lets climbers book a slot", "projects"),
+        ("El dominio se pagó con la cuenta", "pii"),
+        ("Prefers short answers with the code first", "preferences"),
+    ] {
+        let l = line(bullet);
+        assert!(l.contains(label), "{bullet} → {label}: {l}");
+    }
+    // Quick setup: nothing protected is ready.
+    let out = e.ok(&["import", &zip, "--quick", "--json"]);
+    let j: serde_json::Value =
+        serde_json::from_str(out.lines().last().expect("line")).expect("json");
+    for f in j["quick"]["ready"].as_array().expect("ready") {
+        assert!(
+            !f["labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .any(|l| { tabelion_core::vocabulary::is_protected(l.as_str().expect("label")) }),
+            "{f}"
+        );
+    }
+    let c = &j["quick"]["counts"];
+    let placed = ["locked", "ready", "ask", "set_aside"]
+        .iter()
+        .map(|k| c[k].as_u64().expect("n"))
+        .sum::<u64>();
+    assert_eq!(placed + c["skipped"].as_u64().expect("n"), 14, "{j}");
+}
+
+/// SPEC-09 §8b.4: `--quick --json` lists the sources it held back ("Whose is this?" in the
+/// app); once decided, the next import places or drops them and lists none.
+#[test]
+fn quick_json_lists_sources_to_decide() {
+    let e = Env::new();
+    e.init();
+    let zip = fixture_zip(&e.dir(), "memories_shape_v2.json");
+    let run = |extra: &[&str]| -> serde_json::Value {
+        let mut a = vec![
+            "import",
+            zip.as_str(),
+            "--extractor",
+            "heuristic",
+            "--quick",
+            "--json",
+        ];
+        a.extend_from_slice(extra);
+        let out = e.ok(&a);
+        serde_json::from_str(out.lines().last().expect("line")).expect("json")
+    };
+    let j = run(&[]);
+    let w = j["whose"].as_array().expect("whose");
+    assert_eq!(w.len(), 1, "{j}");
+    assert_eq!(w[0]["origin"], "memories/shape#about:mikel");
+    assert_eq!(w[0]["count"], 1);
+    assert!(w[0]["facts"][0].as_str().expect("fact").contains("Mikel"));
+    assert!(w[0]["reasons"][0].as_str().expect("why").contains("Mikel"));
+    let j = run(&["--tag", "memories/shape#about:mikel=other:Mikel"]);
+    assert_eq!(j["whose"].as_array().expect("whose").len(), 0, "{j}");
+    assert_eq!(j["held"], 0);
 }

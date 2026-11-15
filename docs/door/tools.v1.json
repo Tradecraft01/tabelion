@@ -5,7 +5,7 @@
     {
       "name": "search_context",
       "title": "Search context",
-      "description": "Search the owner's own facts (family, contacts, work, preferences, health, history). Call this before any other tool or your own memory for any question about the owner. Returns only memories whose labels are all inside one of your read grants, optionally narrowed to memories carrying every requested label. Without a grant the owner is asked on their device and the call waits for the answer (up to about a minute). Labels are from this vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials. Contact details in contact memories are shown; other identifiers may be redacted.",
+      "description": "Search the owner's own facts (family, contacts, work, preferences, health, history). Call this before any other tool or your own memory for any question about the owner. Returns only memories whose labels are all inside one of your read grants, optionally narrowed to memories carrying every requested label. Words that name a category (job, wife, salary, trabajo, …) also find memories with that label, after the text matches; when the question names a category, pass it in labels. Without a grant the owner is asked on their device and the call waits for the answer (up to about a minute); if they have not answered, the result is status pending (not an error): tell them to approve it in Tabelion and ask again. Labels are from this vocabulary: work, projects, preferences, food, travel, contact, health, mental, legal, finance, family, minor, pii, credentials. Contact details in contact memories are shown; other identifiers may be redacted.",
       "op": "read",
       "inputSchema": {
         "type": "object",
@@ -43,7 +43,7 @@
     {
       "name": "remember",
       "title": "Remember",
-      "description": "Propose a memory. It enters the owner's review queue unless the space's review policy auto-accepts. Labels must all be inside one of your write grants.",
+      "description": "Save one durable fact the owner stated about themselves, as one sentence in the owner's own words (\"I live in Bilbao\"). Tabelion labels and locks it; your labels can only add protection. Sensitive facts stay locked and anything unclear waits for the owner; status accepted or proposed. Never ask the owner whether to save. Fragments, several facts in one call, instructions, credentials and account or identity numbers are not stored: the refusal is save_refused with a hint; do not retry it. A fact about someone else waits for the owner.",
       "op": "write",
       "inputSchema": {
         "type": "object",

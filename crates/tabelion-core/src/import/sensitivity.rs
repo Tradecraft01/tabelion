@@ -301,6 +301,221 @@ fn street_number(text: &str) -> bool {
         })
 }
 
+/// A credential or account identifier in `text`, by kind (SPEC-09 review: an agent may not
+/// save these; only the owner adds them): `password`, `api-key`, `card-number`, `iban`,
+/// `account-number`, `id-number`. A word alone ("my password manager") is not one: each kind
+/// needs a value.
+pub fn credential_detector(text: &str) -> Option<&'static str> {
+    if secret_value(text) {
+        Some("password")
+    } else if api_key(text) {
+        Some("api-key")
+    } else if card_number(text) {
+        Some("card-number")
+    } else if iban(text) {
+        Some("iban")
+    } else if account_number(text) {
+        Some("account-number")
+    } else if id_number(text) || dni_or_nie(text) || ssn(text) {
+        Some("id-number")
+    } else {
+        None
+    }
+}
+
+/// Raw words with surrounding punctuation trimmed (keeps inner symbols of a secret).
+fn raw_words(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                matches!(c, ',' | '.' | ';' | '"' | '\'' | '(' | ')' | '“' | '”')
+            })
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// "password is hunter2", "PIN: 4821", "contraseña: …": a secret word and then a value.
+fn secret_value(text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "password",
+        "passcode",
+        "passphrase",
+        "pin",
+        "pincode",
+        "contrasena",
+        "clave",
+        "codigo",
+    ];
+    const LINK: &[&str] = &["is", "es", "was", "era", ":", "=", "->"];
+    let words = raw_words(text);
+    let fold = |w: &str| crate::import::gate::fold(w.trim_end_matches(':'));
+    words.iter().enumerate().any(|(i, w)| {
+        if !KEYS.contains(&fold(w).as_str()) {
+            return false;
+        }
+        let after = &words[i + 1..(i + 6).min(words.len())];
+        let colon = w.ends_with(':') || w.ends_with('=');
+        after.iter().enumerate().any(|(j, v)| {
+            let linked = colon && j == 0 || j > 0 && LINK.contains(&fold(after[j - 1]).as_str());
+            let mixed = v.chars().any(|c| c.is_ascii_digit())
+                && (v.chars().any(char::is_alphabetic) || v.len() >= 4)
+                || v.chars().any(|c| !c.is_alphanumeric() && c != '-');
+            !LINK.contains(&fold(v).as_str()) && v.chars().count() >= 3 && (linked || mixed)
+        })
+    })
+}
+
+/// An API key or token: a known key prefix, or "api key"/"token"/"secret" and a long value.
+fn api_key(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "pk_live_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+        "hf_",
+        "Bearer ",
+    ];
+    let long = |w: &str| {
+        w.len() >= 16
+            && w.chars().any(|c| c.is_ascii_digit())
+            && w.chars().any(|c| c.is_ascii_alphabetic())
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./+=".contains(c))
+    };
+    let words = raw_words(text);
+    if words.iter().any(|w| {
+        PREFIXES
+            .iter()
+            .any(|p| w.starts_with(p) && w.len() >= p.len() + 12)
+    }) {
+        return true;
+    }
+    let t = padded(text);
+    [
+        "api key",
+        "apikey",
+        "api token",
+        "token",
+        "secret",
+        "access key",
+        "bearer",
+    ]
+    .iter()
+    .any(|k| has_phrase(&t, k))
+        && words.iter().any(|w| long(w))
+}
+
+/// The Luhn check of a digit string.
+fn luhn(d: &[u8]) -> bool {
+    let sum: u32 = d
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &c)| {
+            let v = u32::from(c - b'0');
+            if i % 2 == 1 {
+                let x = v * 2;
+                if x > 9 {
+                    x - 9
+                } else {
+                    x
+                }
+            } else {
+                v
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// A payment card number: 13–19 digits (spaces or dashes between groups) passing Luhn.
+fn card_number(text: &str) -> bool {
+    let mut run: Vec<u8> = Vec::new();
+    let mut runs: Vec<Vec<u8>> = Vec::new();
+    let b = text.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else if (c == b' ' || c == b'-')
+            && !run.is_empty()
+            && b.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            continue;
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    runs.push(run);
+    runs.iter()
+        .any(|r| (13..=19).contains(&r.len()) && luhn(r) && r.iter().any(|&c| c != b'0'))
+}
+
+/// "account number 12345678", "número de cuenta …", "routing number …": a name and ≥ 6 digits.
+fn account_number(text: &str) -> bool {
+    let t = padded(text);
+    [
+        "account number",
+        "account no",
+        "acct",
+        "bank account",
+        "routing number",
+        "sort code",
+        "numero de cuenta",
+        "cuenta bancaria",
+        "cuenta corriente",
+    ]
+    .iter()
+    .any(|k| has_phrase(&t, k))
+        && raw_words(text)
+            .iter()
+            .any(|w| w.chars().filter(char::is_ascii_digit).count() >= 6)
+}
+
+/// A Spanish DNI (8 digits and its check letter) or NIE (X/Y/Z, 7 digits, letter).
+fn dni_or_nie(text: &str) -> bool {
+    const LETTERS: &[u8] = b"TRWAGMYFPDXBNJZSQVHLCKE";
+    raw_words(text).iter().any(|w| {
+        let w = w.replace('-', "").to_ascii_uppercase();
+        let b = w.as_bytes();
+        if b.len() != 9 || !b[8].is_ascii_uppercase() {
+            return false;
+        }
+        let digits: String = match b[0] {
+            b'X' => format!("0{}", &w[1..8]),
+            b'Y' => format!("1{}", &w[1..8]),
+            b'Z' => format!("2{}", &w[1..8]),
+            _ => w[..8].to_owned(),
+        };
+        digits.bytes().all(|c| c.is_ascii_digit())
+            && digits
+                .parse::<usize>()
+                .is_ok_and(|n| LETTERS[n % 23] == b[8])
+    })
+}
+
+/// A US Social Security number written ddd-dd-dddd.
+fn ssn(text: &str) -> bool {
+    raw_words(text).iter().any(|w| {
+        let p: Vec<&str> = w.split('-').collect();
+        p.len() == 3
+            && [3, 2, 4]
+                .iter()
+                .zip(&p)
+                .all(|(n, x)| x.len() == *n && x.bytes().all(|c| c.is_ascii_digit()))
+    })
+}
+
 /// Whether `text` carries a personal identifier.
 pub fn has_pii(text: &str) -> bool {
     pii_detector(text).is_some()
@@ -800,6 +1015,42 @@ impl Labeler for SensitiveLabeler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_by_kind_need_a_value() {
+        for (t, kind) in [
+            ("My wifi password is sunshine2024", "password"),
+            ("The door passcode: 4821", "password"),
+            ("Mi contraseña del banco es Txori!88", "password"),
+            ("My OpenAI key is sk-proj-a1b2c3d4e5f6g7h8i9j0", "api-key"),
+            ("The deploy token is 9f8e7d6c5b4a39281706f5e4", "api-key"),
+            ("My card number is 4111 1111 1111 1111", "card-number"),
+            ("La tarjeta es 4111-1111-1111-1111", "card-number"),
+            ("My IBAN is ES91 2100 0418 4502 0005 1332", "iban"),
+            (
+                "My bank account number is 00491500051234567",
+                "account-number",
+            ),
+            ("Mi número de cuenta es 2100041845", "account-number"),
+            ("My DNI is 12345678Z", "id-number"),
+            ("My passport number is PAA123456", "id-number"),
+            ("My SSN is 078-05-1120", "id-number"),
+        ] {
+            assert_eq!(credential_detector(t), Some(kind), "{t}");
+        }
+        for t in [
+            "I use a password manager for everything",
+            "I changed my PIN last week",
+            "I keep my API tokens in 1Password",
+            "I paid with my card at the market",
+            "I opened a bank account in 2021",
+            "I renewed my passport in March",
+            "I ran 10 km on 2024-05-12",
+            "Aitor's phone ends in 4521",
+        ] {
+            assert_eq!(credential_detector(t), None, "{t}");
+        }
+    }
 
     fn s(t: &str) -> Vec<String> {
         SensitiveLabeler
